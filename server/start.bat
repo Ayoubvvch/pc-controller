@@ -3,7 +3,7 @@ cd /d "%~dp0"
 title PC Controller - Start Server
 
 echo ========================================================
-echo          PC Controller Windows Server (v2.0)
+echo          PC Controller Windows Server (v2.4.0)
 echo ========================================================
 echo.
 

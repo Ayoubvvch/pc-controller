@@ -31,7 +31,7 @@ jobs:
         run: ./gradlew assembleDebug --stacktrace
 
       - name: Rename APK for release
-        run: cp app/build/outputs/apk/debug/app-debug.apk PCRemote-v2.3.0.apk
+        run: cp app/build/outputs/apk/debug/app-debug.apk PCRemote-v2.4.0.apk
 
       - name: Package Windows Server Bundle
         run: |
@@ -41,7 +41,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: PCRemote-APK
-          path: PCRemote-v2.3.0.apk
+          path: PCRemote-v2.4.0.apk
 
       - name: Upload Server Artifact
         uses: actions/upload-artifact@v4
@@ -53,27 +53,33 @@ jobs:
         uses: softprops/action-gh-release@v2
         if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master'
         with:
-          tag_name: v2.3.0
-          name: "PC Remote v2.3.0"
+          tag_name: v2.4.0
+          name: "PC Remote v2.4.0"
           body: |
-            ### 🚀 PC Remote Control (Release v2.3.0 - Modern Material 3 UI Overhaul)
+            ### 🚀 PC Remote Control (Release v2.4.0 - Smart Connection Waiter & Enhanced Sharing)
 
             #### 📦 Downloads
-            * **📱 For Android Phones:** Download **`PCRemote-v2.3.0.apk`** below and install on your phone.
+            * **📱 For Android Phones:** Download **`PCRemote-v2.4.0.apk`** below and install on your phone.
             * **💻 For Windows PCs:** Download **`pc-controller-server-windows.zip`** below, extract anywhere, and double-click **`start.bat`**.
 
             ---
 
-            #### 🎨 What's New in v2.3.0:
-            * 🎨 **Complete Modern Material 3 UI Overhaul:**
-              * **Sleek Settings Bottom Sheet:** Upgraded from legacy dialog to an elegant slide-up BottomSheetDialog with rounded top corners (24dp), drag handle, and grouped Material cards for Connection, Preferences, Security/Pairing, and Updates.
-              * **Quick Control Center (3-Dots Menu):** Replaced default Android PopupMenu with a rich, interactive Quick Action BottomSheet featuring custom icon circles, bold titles, and helpful descriptions.
-              * **Midnight Cyber AMOLED Dark Theme:** Upgraded the entire color system with deep midnight surfaces (`#0B0F19`), elevated card surfaces (`#1A2438`), subtle hairline borders, and vivid electric cyan & emerald accents.
-              * **Radiant Action Buttons:** Elevated top header action buttons and bottom command send button with modern gradients and tactile ripple feedback.
-            * 🎬 **Universal Video Looper:** Fullscreen infinite video looper with 16% volume from PC files or mobile upload.
-            * 🔒 **Zero-Friction Device Security & Cryptographic Pairing preserved.**
+            #### ✨ What's New in v2.4.0:
+            * ⏳ **Smart Connection Waiter for Share Sheet:**
+              * When sharing files, links, or text to PC Controller while the app is sleeping or not yet connected, the app now automatically pauses and waits for the PC connection and auto-discovery before transmitting.
+              * Completely eliminates the issue where shared items failed immediately followed by "Connected" seconds later!
+            * 🔄 **Upload Auto-Discovery & Auto-Retry:**
+              * File uploads now feature full network fallback and UDP auto-discovery retry if the initial attempt fails or PC IP changes.
+            * 📋 **Seamless Text-to-Clipboard Sharing:**
+              * Sharing plain text, notes, or messages from any Android app now automatically copies them directly to your Windows PC clipboard.
+            * 🛡️ **Race-Condition-Free Auto-Discovery:**
+              * Discovery engine now supports concurrent listeners without dropping callbacks when multiple operations trigger network discovery simultaneously.
+            * 🔄 **Lifecycle-Aware Connection Refresh:**
+              * Automatically checks and restores PC connection when resuming the app from background.
+            * 🏷️ **Dynamic In-App Versioning:**
+              * Version tracking is now dynamically fetched from the application package metadata.
           files: |
-            PCRemote-v2.3.0.apk
+            PCRemote-v2.4.0.apk
             pc-controller-server-windows.zip
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

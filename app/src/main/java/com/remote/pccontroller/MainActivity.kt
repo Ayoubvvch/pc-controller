@@ -107,6 +107,15 @@ class MainActivity : AppCompatActivity() {
 
     private val timeFormat = SimpleDateFormat("hh:mm a", Locale.getDefault())
 
+    // Connection tracking & pending actions queue
+    private var isPcConnected: Boolean = false
+    private var isCheckingConnection: Boolean = false
+    private val pendingConnectionActions = Collections.synchronizedList(mutableListOf<() -> Unit>())
+    private val connectionHandler = Handler(Looper.getMainLooper())
+    private val connectionTimeoutRunnable = Runnable {
+        handleConnectionTimeout()
+    }
+
     // File Picker for sending documents/photos to PC
     private val filePickerLauncher = registerForActivityResult(ActivityResultContracts.GetContent()) { uri: Uri? ->
         if (uri != null) {
@@ -256,6 +265,18 @@ class MainActivity : AppCompatActivity() {
         handleIncomingShareIntent(intent)
     }
 
+    override fun onResume() {
+        super.onResume()
+        if (!isPcConnected && !isCheckingConnection) {
+            checkConnection(autoDiscoverOnFail = true)
+        }
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        connectionHandler.removeCallbacks(connectionTimeoutRunnable)
+    }
+
     override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
         val isHwVolumeEnabled = prefs.getBoolean("hw_volume_control", true)
         if (isHwVolumeEnabled) {
@@ -285,6 +306,11 @@ class MainActivity : AppCompatActivity() {
         if (intent == null) return
         val action = intent.action ?: return
 
+        // Prevent processing the same intent multiple times across screen rotations
+        if (intent.getBooleanExtra("EXTRA_SHARE_HANDLED", false)) {
+            return
+        }
+
         if (Intent.ACTION_SEND == action) {
             val uri = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
                 intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
@@ -294,17 +320,34 @@ class MainActivity : AppCompatActivity() {
             }
 
             if (uri != null) {
-                Toast.makeText(this, "🚀 Sending shared file to PC...", Toast.LENGTH_SHORT).show()
-                uploadFileToPc(uri)
+                intent.putExtra("EXTRA_SHARE_HANDLED", true)
+                runWhenConnected(description = "send shared file") {
+                    Toast.makeText(this, "🚀 Sending shared file to PC...", Toast.LENGTH_SHORT).show()
+                    uploadFileToPc(uri)
+                }
             } else {
                 val sharedText = intent.getStringExtra(Intent.EXTRA_TEXT)
                 if (!sharedText.isNullOrBlank()) {
+                    intent.putExtra("EXTRA_SHARE_HANDLED", true)
                     val trimmed = sharedText.trim()
-                    if (trimmed.startsWith("http://") || trimmed.startsWith("https://")) {
-                        Toast.makeText(this, "🌐 Opening link in PC browser...", Toast.LENGTH_SHORT).show()
-                        sendCommand("open $trimmed")
-                    } else {
-                        sendCommand(trimmed)
+                    runWhenConnected(description = "send shared text") {
+                        if (trimmed.startsWith("http://") || trimmed.startsWith("https://")) {
+                            Toast.makeText(this, "🌐 Opening link in PC browser...", Toast.LENGTH_SHORT).show()
+                            sendCommand("open $trimmed")
+                        } else {
+                            val lower = trimmed.lowercase()
+                            val isKnownCmd = lower.startsWith("screenshot") || lower.startsWith("ss") ||
+                                    lower.startsWith("sound") || lower.startsWith("vol") || lower.startsWith("s ") ||
+                                    lower.startsWith("mute") || lower.startsWith("sleep") || lower.startsWith("shutdown") ||
+                                    lower.startsWith("hibernate") || lower.startsWith("restart") || lower.startsWith("loop") ||
+                                    lower.startsWith("play ") || lower.startsWith("open ") || lower.startsWith("files")
+                            if (isKnownCmd) {
+                                sendCommand(trimmed)
+                            } else {
+                                Toast.makeText(this, "📋 Copying text to PC clipboard...", Toast.LENGTH_SHORT).show()
+                                sendClipboardToPc(trimmed)
+                            }
+                        }
                     }
                 }
             }
@@ -317,9 +360,12 @@ class MainActivity : AppCompatActivity() {
             }
 
             if (!uris.isNullOrEmpty()) {
-                Toast.makeText(this, "🚀 Sending ${uris.size} shared files to PC...", Toast.LENGTH_SHORT).show()
-                for (u in uris) {
-                    uploadFileToPc(u)
+                intent.putExtra("EXTRA_SHARE_HANDLED", true)
+                runWhenConnected(description = "send ${uris.size} shared files") {
+                    Toast.makeText(this, "🚀 Sending ${uris.size} shared files to PC...", Toast.LENGTH_SHORT).show()
+                    for (u in uris) {
+                        uploadFileToPc(u)
+                    }
                 }
             }
         }
@@ -393,13 +439,104 @@ class MainActivity : AppCompatActivity() {
     }
 
     private var isDiscovering = false
+    private val discoverySuccessCallbacks = Collections.synchronizedList(mutableListOf<(String) -> Unit>())
+    private val discoveryFailedCallbacks = Collections.synchronizedList(mutableListOf<() -> Unit>())
+
+    private fun runWhenConnected(timeoutMs: Long = 12000L, description: String = "action", action: () -> Unit) {
+        if (isPcConnected) {
+            action.invoke()
+            return
+        }
+
+        synchronized(pendingConnectionActions) {
+            pendingConnectionActions.add(action)
+        }
+
+        Toast.makeText(this, "⏳ Waiting for PC connection to $description...", Toast.LENGTH_SHORT).show()
+        tvConnectionStatus.text = "🟡 Connecting to PC... (${getBaseUrl()})"
+        tvConnectionStatus.setTextColor(Color.parseColor("#F59E0B"))
+
+        connectionHandler.removeCallbacks(connectionTimeoutRunnable)
+        connectionHandler.postDelayed(connectionTimeoutRunnable, timeoutMs)
+
+        checkConnection(autoDiscoverOnFail = true)
+    }
+
+    private fun handleConnectionTimeout() {
+        if (!isPcConnected) {
+            val hadPending: Boolean
+            synchronized(pendingConnectionActions) {
+                hadPending = pendingConnectionActions.isNotEmpty()
+                pendingConnectionActions.clear()
+            }
+            if (hadPending) {
+                isCheckingConnection = false
+                val baseUrl = getBaseUrl()
+                tvConnectionStatus.text = "🔴 Connection Timeout ($baseUrl)"
+                tvConnectionStatus.setTextColor(Color.parseColor("#EF4444"))
+                addPcMessage("⏳ Timed out waiting for PC connection ($baseUrl).\nPlease ensure server.py is running on your PC and both devices are on the same Wi-Fi network.")
+                Toast.makeText(this, "❌ Timed out waiting for PC connection", Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+
+    private fun markConnected(baseUrl: String) {
+        isPcConnected = true
+        isCheckingConnection = false
+        connectionHandler.removeCallbacks(connectionTimeoutRunnable)
+        tvConnectionStatus.text = "🟢 Connected ($baseUrl)"
+        tvConnectionStatus.setTextColor(Color.parseColor("#10B981"))
+
+        val actionsToRun: List<() -> Unit>
+        synchronized(pendingConnectionActions) {
+            actionsToRun = ArrayList(pendingConnectionActions)
+            pendingConnectionActions.clear()
+        }
+
+        for (action in actionsToRun) {
+            try {
+                action.invoke()
+            } catch (e: Exception) {
+                e.printStackTrace()
+            }
+        }
+    }
+
+    private fun markDisconnected(baseUrl: String, errorMessage: String? = null) {
+        isPcConnected = false
+        isCheckingConnection = false
+        connectionHandler.removeCallbacks(connectionTimeoutRunnable)
+        tvConnectionStatus.text = "🔴 Disconnected ($baseUrl)"
+        tvConnectionStatus.setTextColor(Color.parseColor("#EF4444"))
+
+        val hadPendingActions: Boolean
+        synchronized(pendingConnectionActions) {
+            hadPendingActions = pendingConnectionActions.isNotEmpty()
+            pendingConnectionActions.clear()
+        }
+
+        if (hadPendingActions) {
+            val msg = errorMessage ?: "❌ Could not connect to PC ($baseUrl)\nEnsure server.py is running and both devices are on the same Wi-Fi network."
+            addPcMessage(msg)
+            Toast.makeText(this, "❌ Could not connect to PC", Toast.LENGTH_LONG).show()
+        }
+    }
 
     private fun discoverPcServer(
         onSuccess: (String) -> Unit,
         onFailed: (() -> Unit)? = null
     ) {
-        if (isDiscovering) return
-        isDiscovering = true
+        discoverySuccessCallbacks.add(onSuccess)
+        if (onFailed != null) {
+            discoveryFailedCallbacks.add(onFailed)
+        }
+
+        synchronized(this) {
+            if (isDiscovering) {
+                return
+            }
+            isDiscovering = true
+        }
 
         runOnUiThread {
             tvConnectionStatus.text = "🟡 Auto-discovering PC in network..."
@@ -444,18 +581,29 @@ class MainActivity : AppCompatActivity() {
                 foundIp = scanSubnetForServer(port)
             }
 
-            isDiscovering = false
+            val successList: List<(String) -> Unit>
+            val failedList: List<() -> Unit>
+            synchronized(this) {
+                isDiscovering = false
+                successList = ArrayList(discoverySuccessCallbacks)
+                failedList = ArrayList(discoveryFailedCallbacks)
+                discoverySuccessCallbacks.clear()
+                discoveryFailedCallbacks.clear()
+            }
 
             runOnUiThread {
                 if (foundIp != null) {
                     prefs.edit().putString("pc_ip", foundIp).apply()
                     val newBaseUrl = "http://$foundIp:$port"
-                    tvConnectionStatus.text = "🟢 Connected ($newBaseUrl)"
-                    tvConnectionStatus.setTextColor(Color.parseColor("#10B981"))
+                    markConnected(newBaseUrl)
                     Toast.makeText(this@MainActivity, "🔍 Found PC: $foundIp", Toast.LENGTH_SHORT).show()
-                    onSuccess(foundIp)
+                    for (cb in successList) {
+                        try { cb.invoke(foundIp) } catch (e: Exception) { e.printStackTrace() }
+                    }
                 } else {
-                    onFailed?.invoke()
+                    for (cb in failedList) {
+                        try { cb.invoke() } catch (e: Exception) { e.printStackTrace() }
+                    }
                 }
             }
         }.start()
@@ -724,6 +872,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun checkConnection(autoDiscoverOnFail: Boolean = true) {
         val baseUrl = getBaseUrl()
+        isCheckingConnection = true
         tvConnectionStatus.text = "🟡 Checking... ($baseUrl)"
         tvConnectionStatus.setTextColor(Color.parseColor("#F59E0B"))
 
@@ -743,13 +892,11 @@ class MainActivity : AppCompatActivity() {
                                 checkConnection(autoDiscoverOnFail = false)
                             },
                             onFailed = {
-                                tvConnectionStatus.text = "🔴 Disconnected ($baseUrl)"
-                                tvConnectionStatus.setTextColor(Color.parseColor("#EF4444"))
+                                markDisconnected(baseUrl)
                             }
                         )
                     } else {
-                        tvConnectionStatus.text = "🔴 Disconnected ($baseUrl)"
-                        tvConnectionStatus.setTextColor(Color.parseColor("#EF4444"))
+                        markDisconnected(baseUrl)
                     }
                 }
             }
@@ -760,6 +907,8 @@ class MainActivity : AppCompatActivity() {
                 runOnUiThread {
                     if (successful) {
                         if (authToken.isNullOrEmpty()) {
+                            isCheckingConnection = false
+                            isPcConnected = false
                             tvConnectionStatus.text = "🔒 Pairing Required ($baseUrl)"
                             tvConnectionStatus.setTextColor(Color.parseColor("#F59E0B"))
                             startDevicePairingFlow()
@@ -767,8 +916,7 @@ class MainActivity : AppCompatActivity() {
                             verifyAuthentication(baseUrl)
                         }
                     } else {
-                        tvConnectionStatus.text = "🔴 Response Error ($baseUrl)"
-                        tvConnectionStatus.setTextColor(Color.parseColor("#EF4444"))
+                        markDisconnected(baseUrl, "🔴 Response Error ($baseUrl)")
                     }
                 }
             }
@@ -784,8 +932,7 @@ class MainActivity : AppCompatActivity() {
         client.newCall(req).enqueue(object : Callback {
             override fun onFailure(call: Call, e: IOException) {
                 runOnUiThread {
-                    tvConnectionStatus.text = "🟢 Connected ($baseUrl)"
-                    tvConnectionStatus.setTextColor(Color.parseColor("#10B981"))
+                    markConnected(baseUrl)
                 }
             }
 
@@ -794,13 +941,14 @@ class MainActivity : AppCompatActivity() {
                 response.close()
                 runOnUiThread {
                     if (code == 401) {
+                        isCheckingConnection = false
+                        isPcConnected = false
                         prefs.edit().remove("auth_token").apply()
                         tvConnectionStatus.text = "🔒 Pairing Required ($baseUrl)"
                         tvConnectionStatus.setTextColor(Color.parseColor("#F59E0B"))
                         startDevicePairingFlow()
                     } else {
-                        tvConnectionStatus.text = "🟢 Connected ($baseUrl)"
-                        tvConnectionStatus.setTextColor(Color.parseColor("#10B981"))
+                        markConnected(baseUrl)
                         fetchCurrentPcVolume()
                     }
                 }
@@ -838,14 +986,12 @@ class MainActivity : AppCompatActivity() {
                             },
                             onFailed = {
                                 addPcMessage("❌ Could not connect to PC ($baseUrl)\nNetwork scan completed with no response.\nEnsure server.py is running on your PC and both devices are on the same Wi-Fi network.")
-                                tvConnectionStatus.text = "🔴 Disconnected ($baseUrl)"
-                                tvConnectionStatus.setTextColor(Color.parseColor("#EF4444"))
+                                markDisconnected(baseUrl)
                             }
                         )
                     } else {
                         addPcMessage("❌ Could not connect to PC ($baseUrl)\nEnsure the server is running and connected to Wi-Fi.")
-                        tvConnectionStatus.text = "🔴 Disconnected ($baseUrl)"
-                        tvConnectionStatus.setTextColor(Color.parseColor("#EF4444"))
+                        markDisconnected(baseUrl)
                     }
                 }
             }
@@ -880,8 +1026,7 @@ class MainActivity : AppCompatActivity() {
                 }
 
                 runOnUiThread {
-                    tvConnectionStatus.text = "🟢 Connected ($baseUrl)"
-                    tvConnectionStatus.setTextColor(Color.parseColor("#10B981"))
+                    markConnected(baseUrl)
                     addPcMessage(
                         if (reply.isNotEmpty()) reply else "✅ Command received successfully.",
                         imageUrl = imageUrl,
@@ -897,7 +1042,7 @@ class MainActivity : AppCompatActivity() {
         })
     }
 
-    private fun uploadFileToPc(uri: Uri, playLoop: Boolean = false) {
+    private fun uploadFileToPc(uri: Uri, playLoop: Boolean = false, isRetry: Boolean = false) {
         var fileName = "file_${System.currentTimeMillis()}"
         var fileSize: Long = 0
 
@@ -919,10 +1064,12 @@ class MainActivity : AppCompatActivity() {
         }
 
         val sizeFormatted = formatFileSize(fileSize)
-        if (playLoop) {
-            addUserMessage("🎬 Uploading & Looping: $fileName ($sizeFormatted)")
-        } else {
-            addUserMessage("📎 Sending: $fileName ($sizeFormatted)")
+        if (!isRetry) {
+            if (playLoop) {
+                addUserMessage("🎬 Uploading & Looping: $fileName ($sizeFormatted)")
+            } else {
+                addUserMessage("📎 Sending: $fileName ($sizeFormatted)")
+            }
         }
 
         val baseUrl = getBaseUrl()
@@ -956,7 +1103,22 @@ class MainActivity : AppCompatActivity() {
         client.newCall(request).enqueue(object : Callback {
             override fun onFailure(call: Call, e: IOException) {
                 runOnUiThread {
-                    addPcMessage("❌ Failed to send file to PC: ${e.message}")
+                    if (!isRetry) {
+                        tvConnectionStatus.text = "🟡 Auto-discovering PC in network..."
+                        tvConnectionStatus.setTextColor(Color.parseColor("#F59E0B"))
+                        discoverPcServer(
+                            onSuccess = {
+                                uploadFileToPc(uri, playLoop, isRetry = true)
+                            },
+                            onFailed = {
+                                addPcMessage("❌ Failed to send file to PC ($baseUrl): ${e.message}\nEnsure server.py is running and both devices are on the same Wi-Fi network.")
+                                markDisconnected(baseUrl)
+                            }
+                        )
+                    } else {
+                        addPcMessage("❌ Failed to send file to PC: ${e.message}")
+                        markDisconnected(baseUrl)
+                    }
                 }
             }
 
@@ -972,6 +1134,7 @@ class MainActivity : AppCompatActivity() {
                 }
 
                 runOnUiThread {
+                    markConnected(baseUrl)
                     addPcMessage(if (reply.isNotEmpty()) reply else "✅ File received successfully in PC Downloads!")
                 }
             }
@@ -1839,7 +2002,12 @@ class MainActivity : AppCompatActivity() {
         val tvPairBadge = view.findViewById<TextView>(R.id.tvPairBadge)
         val tvVersionBadge = view.findViewById<TextView>(R.id.tvVersionBadge)
 
-        tvVersionBadge?.text = "v2.3.0"
+        val appVersion = try {
+            packageManager.getPackageInfo(packageName, 0).versionName ?: "2.4.0"
+        } catch (e: Exception) {
+            "2.4.0"
+        }
+        tvVersionBadge?.text = "v$appVersion"
 
         etIp.setText(prefs.getString("pc_ip", "192.168.11.110"))
         etPort.setText(prefs.getString("pc_port", "5050"))
@@ -1958,7 +2126,11 @@ class MainActivity : AppCompatActivity() {
                     }
 
                     runOnUiThread {
-                        val currentVersion = "v2.3.0"
+                        val currentVersion = "v" + try {
+                            packageManager.getPackageInfo(packageName, 0).versionName ?: "2.4.0"
+                        } catch (e: Exception) {
+                            "2.4.0"
+                        }
                         if (tagName.isNotEmpty() && tagName != currentVersion) {
                             statusView?.text = "🚀 New update available: $tagName"
                             AlertDialog.Builder(this@MainActivity)
@@ -2307,15 +2479,13 @@ class MainActivity : AppCompatActivity() {
                             },
                             onFailed = {
                                 addPcMessage("❌ Failed to send text to PC clipboard ($baseUrl)\nCheck your connection and ensure the server is running.")
-                                tvConnectionStatus.text = "🔴 Disconnected ($baseUrl)"
-                                tvConnectionStatus.setTextColor(Color.parseColor("#EF4444"))
+                                markDisconnected(baseUrl)
                                 Toast.makeText(this@MainActivity, "Connection failed", Toast.LENGTH_SHORT).show()
                             }
                         )
                     } else {
                         addPcMessage("❌ Failed to send text to PC clipboard ($baseUrl)\nEnsure the server is running and connected to Wi-Fi.")
-                        tvConnectionStatus.text = "🔴 Disconnected ($baseUrl)"
-                        tvConnectionStatus.setTextColor(Color.parseColor("#EF4444"))
+                        markDisconnected(baseUrl)
                     }
                 }
             }
@@ -2335,8 +2505,7 @@ class MainActivity : AppCompatActivity() {
                 } catch (ignored: Exception) {}
 
                 runOnUiThread {
-                    tvConnectionStatus.text = "🟢 Connected ($baseUrl)"
-                    tvConnectionStatus.setTextColor(Color.parseColor("#10B981"))
+                    markConnected(baseUrl)
                     if (success) {
                         val fullReply = "$message\n\nPreview: \"$preview\"\n\n💡 Ready! Press Ctrl + V on your PC to paste."
                         addPcMessage(fullReply)
