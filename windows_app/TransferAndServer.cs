@@ -1338,7 +1338,7 @@ namespace PCControllerApp
                             subtitle = prev, badge = "Ctrl+V", duration_ms = 2600, sound = "clip"
                         });
                     }
-                    SendJson(ns, ok ? 200 : 500, MakeStatus(ok ? "success" : "error", ok ? "📋 Copied to PC clipboard!" : "❌ Failed"));
+                    SendJson(ns, ok ? 200 : 500, MakeStatus(ok ? "success" : "error", ok ? "📋 Copied to PC clipboard!" : "❌ Failed"), ser);
                 }
                 else if (path == "/api/clipboard/pin")
                 {
