@@ -1,62 +1,62 @@
-# 🎮 PC Controller (v3.1.0 — Revolutionary Edition)
+# 🎮 PC Controller (v4.0.0 — Full Windows Desktop App Revolution)
 
-> A sleek, zero-bloat client-server command center to remotely control, monitor, and exchange files seamlessly between your Android phone and Windows PC over Wi-Fi.
+> A sleek, zero-dependency client-server command center to remotely control, monitor, and exchange files seamlessly between your Android phone and Windows PC over Wi-Fi.
 
-[![Android Build & Release](https://github.com/Ayoubvvch/pc-controller/actions/workflows/build-apk.yml/badge.svg)](https://github.com/Ayoubvvch/pc-controller/actions/workflows/build-apk.yml)
+[![Build & Release](https://github.com/Ayoubvvch/pc-controller/actions/workflows/build-apk.yml/badge.svg)](https://github.com/Ayoubvvch/pc-controller/actions/workflows/build-apk.yml)
 [![Latest Release](https://img.shields.io/github/v/release/Ayoubvvch/pc-controller?color=blue&label=Release)](https://github.com/Ayoubvvch/pc-controller/releases)
 [![Platform](https://img.shields.io/badge/Platform-Android%20%7C%20Windows-green.svg)](https://github.com/Ayoubvvch/pc-controller)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
 ---
 
-## 🏗️ Architecture (v3.0.0)
+## 🏗️ Architecture (v4.0.0)
 
 ```
 ┌────────────────────────────────────────┐                     Wi-Fi / LAN                     ┌────────────────────────────────────────┐
-│           Android Mobile App           │ ──────────────────────────────────────────────────> │      Windows Server + Glass UI Hub     │
-│  • Material 3 Midnight Cyber UI        │                 HTTP/1.1 API (Port 5050)            │  • Python 3 Stdlib HTTP/1.1 Server     │
-│  • Live Transfer Progress Cards        │ <────────────────────────────────────────────────── │  • Zero-CMD Glass Toast HUD + Chimes   │
-│  • Wireless Trackpad & Unicode Input   │                UDP Discovery (Port 5051)            │  • Invisible ConPTY SSH/SCP Runner     │
-│  • Live CPU / RAM / Disk / Battery HUD │                                                     │  • Windows System Tray Companion       │
-│  • Dual Engine: Silent SSH + HTTP Sync │ <══════════════════════════════════════════════════ │  • In-Memory CoreAudio (<1ms Vol API)  │
-│  • Win+V Pin/Delete & Image Clipboard  │              ConPTY SSH + HTTP Streams              │  • Sleek Glass Pairing Modal           │
+│           Android Mobile App           │ ──────────────────────────────────────────────────> │     Windows Native Desktop App         │
+│  • Material 3 Midnight Cyber UI        │                 HTTP/1.1 API (Port 5050)            │  • Single PCController.exe (Zero Python)│
+│  • Live Screen Clicker (2.6x Loupe)    │ <────────────────────────────────────────────────── │  • Dark Obsidian Control Center GUI    │
+│  • Wireless Trackpad & Unicode Input   │                UDP Discovery (Port 5051)            │  • 1-Click In-App Auto-Updater         │
+│  • Live CPU / RAM / Disk / Battery HUD │                                                     │  • Zero-CMD Glass Toast HUD + Chimes   │
+│  • Dual Engine: Silent SSH + HTTP Sync │ <══════════════════════════════════════════════════ │  • Invisible ConPTY SSH/SCP Runner     │
+│  • Win+V Pin/Delete & Image Clipboard  │              ConPTY SSH + HTTP Streams              │  • Inno Setup Wizard (PCControllerSetup)│
 └────────────────────────────────────────┘                                                     └────────────────────────────────────────┘
 ```
 
 ---
 
-## ✨ What's Revolutionary in v3.0.0
+## ✨ What's Revolutionary in v4.0.0
 
-### 1. 🪟 Zero-CMD Windows Glass Notifications & Studio Chimes (`PCRemoteUI.exe`)
-* **No More Black CMD Windows:** File/folder transfers (`PC ➔ Phone`) run invisibly via Windows **ConPTY (`CreatePseudoConsole`)** instead of popping up a Command Prompt console.
-* **60fps Layered Glass Toast HUD:** Smoothly slides in at the bottom-right corner without stealing focus (`WS_EX_NOACTIVATE`), showing live percentage bars, `MB/s` speed, ETA, and an interactive **Cancel** button.
-* **Incoming Phone ➔ PC Toasts:** Uploads from Android stream live progress into a sleek Windows toast, finishing with **Open File** & **Open Folder** buttons.
-* **Synthesized Studio Audio Chimes:** Crisp, built-in harmonic chimes for transfer start, completion, incoming file, clipboard sync, pairing request, and errors — zero external WAV files needed.
-* **System Tray Hub:** Dark-themed Windows tray icon with Network Status, Downloads shortcut, Sound/Do-Not-Disturb toggles, Test Notification button, Restart Server, and Log viewer.
-* **Sleek Glass Pairing Modal:** Replaces legacy `MessageBoxW` with a modern dark confirmation window.
+### 1. 💻 Complete Native Windows Desktop Application (`PCControllerSetup.exe` & `PCController.exe`)
+* **Zero Python / Zero Dependencies:** No Python installation, no ZIP extraction, no `.bat` scripts, and no background script headaches.
+* **Native Windows Installer (`PCControllerSetup.exe`):** Standard setup wizard with Desktop & Start Menu shortcuts, optional Windows Startup launch (`--minimized` silently to System Tray), Windows Firewall port helper, and clean Uninstaller.
+* **🔄 1-Click Auto-Updater on Windows (Just Like Android):** Automatically checks GitHub Releases on launch (or anytime via Control Center / Tray), downloads the new release with live progress, and silently upgrades & restarts itself in one click.
+* **Dark Obsidian Control Center:**
+  * **Overview & Quick Connect:** Copy LAN address, check UDP discovery & Firewall rules, monitor real-time CPU/RAM/Disk/Battery/Volume & cancel active power timers, and inspect live activity logs.
+  * **Paired Devices Manager:** View paired mobile devices and revoke bearer tokens cleanly.
+  * **Transfers & Storage:** Pick your default downloads/receive folder and track live or completed transfers with **Reveal** / **Cancel** actions.
 
-### 2. 🎯 Live Screen Clicker (2.6x Precision Loupe) + Wireless Trackpad
-* **Visual Tap-to-Click (`🎯 Screen Tap`)**: View a live screenshot of all displays (or Monitor 1 / 2), drag 1 finger to aim with a **floating 2.6x Magnifier Loupe** (never blocked by your thumb!), fine-tune ±4px, pinch-to-zoom, and tap **`👆 Click`**, **`2x Click`**, **`Right`**, or **Scroll ▲/▼** with **Auto-Refresh After Click** and manual **`🔄 Refresh`** anytime.
-* **Multi-Gesture Touchpad**: Smooth 1-finger relative cursor control with adjustable sensitivity, tap-to-click, double-tap, 2-finger vertical scroll, and 2-finger right-click.
-* **Media & Display Controls:** Instant `⏮ Prev`, `⏯ Play/Pause`, `⏭ Next`, Volume, Mute, and `🖥️ Display Off`.
-* **Unicode Typing & Shortcuts:** Type directly onto Windows (including Arabic & emojis via Win32 `SendInput`) plus quick keys (`Esc`, `Space`, `Enter`, `Alt+Tab`, `Win+D`, `Ctrl+C/V/Z`, `F11`).
+### 2. 🪟 Zero-CMD Windows Glass Notifications & Studio Chimes
+* **No More Black CMD Windows:** File/folder transfers (`PC ➔ Phone`) run invisibly via Windows **ConPTY (`CreatePseudoConsole`)**.
+* **60fps Layered Glass Toast HUD:** Smoothly slides in at the bottom-right corner without stealing focus (`WS_EX_NOACTIVATE`), showing live percentage bars, `MB/s` speed, ETA, and interactive **Cancel**, **Open File**, **Open Folder**, and **Update Now** buttons.
+* **Synthesized Studio Audio Chimes & Sleek Glass Pairing Modal:** Built-in harmonic audio feedback and modern dark pairing confirmation.
 
-### 3. 📊 Live System Telemetry & Power Hub
-* Live header bar & auto-refreshing Dashboard showing **CPU %**, **RAM**, **Disk**, **Battery**, **Active Window**, **Uptime**, and **Active Power Timers** with 1-tap quick Sleep/Shutdown/Lock/Screen Off.
+### 3. 🎯 Live Screen Clicker (2.6x Precision Loupe) + Wireless Trackpad
+* **Visual Tap-to-Click (`🎯 Screen Tap`)**: View a live screenshot of all displays (or Monitor 1 / 2), drag 1 finger to aim with a **floating 2.6x Magnifier Loupe**, fine-tune ±4px, pinch-to-zoom, and tap **`👆 Click`**, **`2x Click`**, **`Right`**, or **Scroll ▲/▼** with **Auto-Refresh After Click** and manual **`🔄 Refresh`** anytime.
+* **Multi-Gesture Touchpad, Media & Display Controls, and Direct Unicode Input.**
 
-### 4. 📂 Dual-Engine File Explorer & Live Cards
-* In-directory live search filter, image preview directly from PC folders, and dual transfer modes (**Silent ConPTY SSH** with automatic **Direct HTTP** fallback — including full folder sync via `/api/files/manifest` and Android 10–15 `MediaStore` support).
-* Sequential multi-file upload queue for Share Sheet (`SEND_MULTIPLE`) and live cancelable transfer cards inside the timeline.
-
-### 5. 📋 Enhanced Win+V Clipboard & Persistent Timeline
-* Pin/unpin and delete individual clipboard history items, preview & save **PC Clipboard Images** (`Win+Shift+S`), and persistent activity history across app launches.
+### 4. 📊 Live System Telemetry, Dual-Engine File Explorer & Win+V Clipboard
+* Live header bar & auto-refreshing Dashboard showing **CPU %**, **RAM**, **Disk**, **Battery**, **Active Window**, **Uptime**, and **Power Timers**, plus **Win+V Pin/Delete & Image Clipboard** and dual **SSH/HTTP** file explorer.
 
 ---
 
 ## 📦 Installation
 
-### 📱 Android Phone
-Download **`PCRemote-v3.1.0.apk`** from [**GitHub Releases**](https://github.com/Ayoubvvch/pc-controller/releases) and install directly (upgrades seamlessly over v2.x / v3.0.0 with preserved signing key).
+### 💻 Windows PC (1-Click Setup)
+1. Download **`PCControllerSetup.exe`** from [**GitHub Releases**](https://github.com/Ayoubvvch/pc-controller/releases).
+2. Double-click to install (zero Python or external runtime needed — `.NET 4.x` is already built into Windows 10/11).
+3. Future updates install inside the app with **one click**!
+*(A portable standalone **`PCController.exe`** is also attached in Releases if you prefer no installation.)*
 
-### 💻 Windows PC
-Download **`pc-controller-server-windows.zip`** from [**GitHub Releases**](https://github.com/Ayoubvvch/pc-controller/releases), extract anywhere, and double-click **`start.bat`** (Python 3.8+ in PATH required; zero pip installs needed; C# helpers are pre-compiled and also auto-compile via Windows `.NET 4.x csc.exe` if cloned via git).
+### 📱 Android Phone
+Download **`PCRemote-v4.0.0.apk`** from [**GitHub Releases**](https://github.com/Ayoubvvch/pc-controller/releases) and install directly (upgrades seamlessly over v2.x / v3.x with preserved signing key).

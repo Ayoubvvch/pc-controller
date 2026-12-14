@@ -1,4 +1,4 @@
-name: Build Android APK & Release Server
+name: Build Windows App, Android APK & Release
 
 on:
   push:
@@ -10,21 +10,36 @@ permissions:
 
 jobs:
   build-windows:
-    name: Build Windows Native Helpers & Package Server
+    name: Build Windows Desktop App, Setup Wizard & Legacy Bundle
     runs-on: windows-latest
     steps:
       - name: Checkout Code
         uses: actions/checkout@v4
 
-      - name: Compile C# Native Helpers (.NET 4.x)
+      - name: Compile C# Desktop App & Native Helpers (.NET 4.x)
         shell: cmd
         run: |
           set CSC=C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe
           "%CSC%" /nologo /target:winexe /optimize+ /platform:anycpu /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:System.Web.Extensions.dll /out:server\PCRemoteUI.exe server\PCRemoteUI.cs
           "%CSC%" /nologo /target:exe /optimize+ /r:System.Windows.Forms.dll /r:System.Drawing.dll /out:server\screenshot.exe server\screenshot.cs
           "%CSC%" /nologo /target:exe /optimize+ /out:server\vol.exe server\vol.cs
+          "%CSC%" /nologo /target:winexe /optimize+ /platform:anycpu /win32icon:windows_app\app.ico /out:windows_app\PCController.exe /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:System.Web.Extensions.dll windows_app\Core.cs windows_app\HardwareAndMedia.cs windows_app\GlassOverlay.cs windows_app\TransferAndServer.cs windows_app\DashboardAndUpdater.cs windows_app\Program.cs
 
-      - name: Package Windows Server Bundle
+      - name: Build Windows Setup Wizard (Inno Setup 6)
+        shell: pwsh
+        run: |
+          $iscc = @("C:\Program Files (x86)\Inno Setup 6\ISCC.exe", "C:\Program Files\Inno Setup 6\ISCC.exe") | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $iscc) {
+            Write-Host "Installing Inno Setup 6 via Chocolatey..."
+            choco install innosetup -y --no-progress
+            $iscc = @("C:\Program Files (x86)\Inno Setup 6\ISCC.exe", "C:\Program Files\Inno Setup 6\ISCC.exe") | Where-Object { Test-Path $_ } | Select-Object -First 1
+          }
+          if (-not $iscc) { throw "ISCC.exe not found!" }
+          & $iscc "/DAppVersion=4.0.0" "windows_app\installer.iss"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Get-Item "windows_app\dist\PCControllerSetup.exe" | Format-List Name, Length
+
+      - name: Package Legacy Windows Python Server Bundle
         shell: pwsh
         run: |
           $stage = Join-Path $env:RUNNER_TEMP "pkg\server"
@@ -32,7 +47,19 @@ jobs:
           Copy-Item -Path "server\*" -Destination $stage -Recurse -Force -Exclude "*.log","__pycache__","screenshots","*.pyc","power_timer.json","clipboard_history.json","authorized_devices.json","last_loop_video.txt","ui_settings.json"
           Compress-Archive -Path $stage -DestinationPath "pc-controller-server-windows.zip" -Force
 
-      - name: Upload Server Artifact
+      - name: Upload Windows Setup Installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: PC-Controller-Windows-Setup
+          path: windows_app\dist\PCControllerSetup.exe
+
+      - name: Upload Windows Portable EXE
+        uses: actions/upload-artifact@v4
+        with:
+          name: PC-Controller-Windows-Portable
+          path: windows_app\PCController.exe
+
+      - name: Upload Legacy Server Artifact
         uses: actions/upload-artifact@v4
         with:
           name: PC-Controller-Server
@@ -59,52 +86,71 @@ jobs:
         run: ./gradlew assembleDebug --stacktrace
 
       - name: Rename APK for Release
-        run: cp app/build/outputs/apk/debug/app-debug.apk PCRemote-v3.1.0.apk
+        run: cp app/build/outputs/apk/debug/app-debug.apk PCRemote-v4.0.0.apk
 
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
           name: PCRemote-APK
-          path: PCRemote-v3.1.0.apk
+          path: PCRemote-v4.0.0.apk
 
   release:
-    name: Publish GitHub Release v3.1.0
+    name: Publish GitHub Release v4.0.0
     needs: [ build-windows, build-android ]
     runs-on: ubuntu-latest
     if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master'
     steps:
+      - name: Download Windows Setup
+        uses: actions/download-artifact@v4
+        with:
+          name: PC-Controller-Windows-Setup
+
+      - name: Download Windows Portable EXE
+        uses: actions/download-artifact@v4
+        with:
+          name: PC-Controller-Windows-Portable
+
       - name: Download APK Artifact
         uses: actions/download-artifact@v4
         with:
           name: PCRemote-APK
 
-      - name: Download Server Artifact
+      - name: Download Legacy Server Artifact
         uses: actions/download-artifact@v4
         with:
           name: PC-Controller-Server
 
+      - name: Verify Artifacts
+        run: ls -lh
+
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v3.1.0
-          name: "PC Controller v3.1.0 — Live Screen Clicker + Zero-CMD Glass UI"
+          tag_name: v4.0.0
+          name: "PC Controller v4.0.0 — Native Zero-Python Windows App & Setup Wizard"
           body: |
-            ### 🚀 PC Controller v3.1.0 — Live Screen Clicker + Revolutionary Windows Glass UI
+            ### 🚀 PC Controller v4.0.0 — Full Windows Desktop App & 1-Click Installer Revolution
+
+            No Python installation, no ZIP extraction, no `.bat` launchers, and no manual file replacing!
 
             #### 📦 Downloads
-            * **📱 Android App:** **`PCRemote-v3.1.0.apk`** (in-place upgrade over v2.x / v3.0.0).
-            * **💻 Windows Server:** **`pc-controller-server-windows.zip`** (pre-compiled `PCRemoteUI.exe`, `screenshot.exe`, `vol.exe` + Python 3 stdlib server).
+            * **🪟 Windows Installer (Recommended):** **`PCControllerSetup.exe`** — Standard native Windows Setup Wizard (Zero Python required, Desktop + Start Menu icons, optional auto-start with Windows, optional firewall rule setup, full uninstaller).
+            * **💼 Windows Portable EXE:** **`PCController.exe`** — Single standalone zero-dependency Windows executable (~200 KB).
+            * **📱 Android App:** **`PCRemote-v4.0.0.apk`** — In-place upgrade over v2.x / v3.x.
+            * **🐍 Legacy Python Bundle:** **`pc-controller-server-windows.zip`** — Classic fallback server scripts.
 
             ---
 
-            #### ✨ What's New in v3.1.0
-            * **🎯 Live Screen Clicker with 2.6x Precision Magnifier Loupe**:
-              * Open **`🎯 Screen Tap`** to view your PC screen directly, drag 1 finger to aim with a floating **2.6x Magnifier Loupe** (never blocked by your thumb!), micro-nudge ±4px, pinch-to-zoom, and tap **`👆 Click`**, **`2x Click`**, **`Right`**, or **Scroll ▲/▼**.
-              * **Auto-Refresh After Click** (or manual **`🔄 Refresh`** anytime) + inline **`⌨️ Type` & Quick Keys** (`Enter`, `Back`, `Esc`, `Ctrl+V`, `Alt+Tab`, `Win+D`) + monitor switcher (`All / Mon 1 / Mon 2`).
-            * **🪟 Zero-CMD Windows Glass Notifications + ConPTY + Studio Sound (`PCRemoteUI.exe`)**
-            * **🖱️ Wireless Trackpad, Media Deck, Live CPU/RAM/Disk/Battery Hub & Dual SSH/HTTP Transfers**
+            #### ✨ What's New in v4.0.0
+            * **🖥️ Full Native Windows Control Center (`PCController.exe`)**:
+              * **Zero Python / Zero Dependencies**: Pure compiled .NET Desktop Application running directly on Windows 10/11.
+              * **Dark Obsidian Control Center**: Live LAN IP & Quick Connect, real-time CPU/RAM/Disk/Volume & Power Timer monitor, Paired Devices management with instant token revocation, Downloads Folder picker, and live Transfer History cards.
+              * **🔄 1-Click Windows Auto-Updater**: Checks GitHub Releases automatically, downloads updates with live progress, and seamlessly installs & restarts PC Controller with one click — just like Android!
+              * **🪟 Glassmorphic HUD & Studio Audio + ConPTY SSH + Live Screen Clicker (2.6x Loupe)**: Full feature parity with v3.1.0 built directly into the native executable.
           files: |
-            PCRemote-v3.1.0.apk
+            PCControllerSetup.exe
+            PCController.exe
+            PCRemote-v4.0.0.apk
             pc-controller-server-windows.zip
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
