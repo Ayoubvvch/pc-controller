@@ -18,26 +18,26 @@
 
         <ImageButton
             android:id="@+id/btnBackFolder"
-            android:layout_width="42dp"
-            android:layout_height="42dp"
+            android:layout_width="40dp"
+            android:layout_height="40dp"
             android:background="?attr/selectableItemBackgroundBorderless"
             android:contentDescription="Back"
-            android:padding="9dp"
+            android:padding="8dp"
             android:src="@drawable/ic_arrow_back"
             app:tint="@color/text_primary" />
 
         <LinearLayout
             android:layout_width="0dp"
             android:layout_height="wrap_content"
-            android:layout_marginStart="8dp"
-            android:layout_marginEnd="8dp"
+            android:layout_marginStart="6dp"
+            android:layout_marginEnd="6dp"
             android:layout_weight="1"
             android:orientation="vertical">
 
             <TextView
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:text="📁 PC File Browser"
+                android:text="📁 PC File Explorer"
                 android:textColor="@color/accent"
                 android:textSize="14sp"
                 android:textStyle="bold" />
@@ -51,31 +51,65 @@
                 android:text="C:\\"
                 android:textColor="@color/text_muted"
                 android:textSize="11sp" />
-
         </LinearLayout>
 
         <ImageButton
-            android:id="@+id/btnDownloadCurrentFolder"
-            android:layout_width="40dp"
-            android:layout_height="40dp"
+            android:id="@+id/btnRefreshBrowser"
+            android:layout_width="38dp"
+            android:layout_height="38dp"
             android:layout_marginEnd="6dp"
             android:background="@drawable/bg_chip"
-            android:contentDescription="Download Current Folder to Phone"
-            android:padding="9dp"
+            android:contentDescription="Refresh Folder"
+            android:padding="8dp"
+            android:src="@drawable/ic_refresh"
+            app:tint="@color/text_secondary" />
+
+        <ImageButton
+            android:id="@+id/btnDownloadCurrentFolder"
+            android:layout_width="38dp"
+            android:layout_height="38dp"
+            android:layout_marginEnd="6dp"
+            android:background="@drawable/bg_chip"
+            android:contentDescription="Send Current Folder to Phone"
+            android:padding="8dp"
             android:src="@drawable/ic_download"
             android:visibility="gone"
             app:tint="@color/accent" />
 
         <ImageButton
             android:id="@+id/btnCloseBrowser"
-            android:layout_width="40dp"
-            android:layout_height="40dp"
+            android:layout_width="38dp"
+            android:layout_height="38dp"
             android:background="?attr/selectableItemBackgroundBorderless"
             android:contentDescription="Close"
-            android:padding="9dp"
+            android:padding="8dp"
             android:src="@drawable/ic_close"
             app:tint="@color/text_primary" />
+    </LinearLayout>
 
+    <!-- Search Bar -->
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:background="#12151E"
+        android:paddingStart="12dp"
+        android:paddingTop="6dp"
+        android:paddingEnd="12dp"
+        android:paddingBottom="6dp">
+
+        <EditText
+            android:id="@+id/etSearchFiles"
+            android:layout_width="match_parent"
+            android:layout_height="38dp"
+            android:background="@drawable/bg_input"
+            android:hint="🔍 Filter files or folders in this directory..."
+            android:imeOptions="actionSearch"
+            android:paddingStart="12dp"
+            android:paddingEnd="12dp"
+            android:singleLine="true"
+            android:textColor="@color/text_primary"
+            android:textColorHint="@color/text_muted"
+            android:textSize="13sp" />
     </LinearLayout>
 
     <!-- Quick Shortcuts Row -->
@@ -83,7 +117,7 @@
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:background="#13151D"
-        android:paddingTop="8dp"
+        android:paddingTop="6dp"
         android:paddingBottom="8dp"
         android:scrollbars="none">
 
@@ -93,11 +127,7 @@
             android:layout_height="wrap_content"
             android:orientation="horizontal"
             android:paddingStart="12dp"
-            android:paddingEnd="12dp">
-
-            <!-- Dynamically populated shortcut and drive chips -->
-
-        </LinearLayout>
+            android:paddingEnd="12dp" />
     </HorizontalScrollView>
 
     <View
@@ -136,7 +166,6 @@
             android:textColor="@color/text_muted"
             android:textSize="14sp"
             android:visibility="gone" />
-
     </FrameLayout>
 
 </LinearLayout>

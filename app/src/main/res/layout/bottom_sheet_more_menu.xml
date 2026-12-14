@@ -8,24 +8,22 @@
     android:paddingStart="20dp"
     android:paddingTop="12dp"
     android:paddingEnd="20dp"
-    android:paddingBottom="28dp">
+    android:paddingBottom="24dp">
 
-    <!-- Top Drag Handle -->
     <View
         android:layout_width="44dp"
         android:layout_height="4dp"
         android:layout_gravity="center_horizontal"
-        android:layout_marginBottom="16dp"
+        android:layout_marginBottom="14dp"
         android:background="@drawable/bg_chip_small"
         android:backgroundTint="#475569" />
 
-    <!-- Header: Title, Subtitle & Close Button -->
     <LinearLayout
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:orientation="horizontal"
         android:gravity="center_vertical"
-        android:layout_marginBottom="18dp">
+        android:layout_marginBottom="16dp">
 
         <LinearLayout
             android:layout_width="0dp"
@@ -36,7 +34,7 @@
             <TextView
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:text="⚡ Quick Control Center"
+                android:text="⚡ Control Center"
                 android:textColor="@color/text_primary"
                 android:textSize="18sp"
                 android:textStyle="bold" />
@@ -45,7 +43,7 @@
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
                 android:layout_marginTop="2dp"
-                android:text="Instant actions and tools for your Windows PC"
+                android:text="Tools, telemetry, remote input &amp; settings"
                 android:textColor="@color/text_muted"
                 android:textSize="12sp" />
         </LinearLayout>
@@ -61,233 +59,176 @@
             app:tint="@color/text_secondary" />
     </LinearLayout>
 
-    <!-- 1. PC Clipboard (Win + V) -->
-    <LinearLayout
-        android:id="@+id/itemMenuClipboard"
+    <androidx.core.widget.NestedScrollView
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:background="@drawable/bg_card_interactive"
-        android:orientation="horizontal"
-        android:gravity="center_vertical"
-        android:padding="14dp"
-        android:clickable="true"
-        android:focusable="true"
-        android:layout_marginBottom="10dp">
-
-        <TextView
-            android:layout_width="42dp"
-            android:layout_height="42dp"
-            android:background="@drawable/bg_chip"
-            android:gravity="center"
-            android:text="📋"
-            android:textSize="20sp" />
+        android:scrollbars="none">
 
         <LinearLayout
-            android:layout_width="0dp"
+            android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginStart="14dp"
-            android:layout_weight="1"
             android:orientation="vertical">
 
-            <TextView
-                android:layout_width="wrap_content"
+            <!-- 1. Trackpad & Remote -->
+            <LinearLayout
+                android:id="@+id/itemMenuTrackpad"
+                android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:text="PC Clipboard (Win + V)"
-                android:textColor="@color/text_primary"
-                android:textSize="15sp"
-                android:textStyle="bold" />
+                android:background="@drawable/bg_card_interactive"
+                android:orientation="horizontal"
+                android:gravity="center_vertical"
+                android:padding="13dp"
+                android:clickable="true"
+                android:focusable="true"
+                android:layout_marginBottom="9dp">
 
-            <TextView
-                android:layout_width="wrap_content"
+                <TextView android:layout_width="40dp" android:layout_height="40dp" android:background="@drawable/bg_chip" android:gravity="center" android:text="🖱️" android:textSize="19sp" />
+                <LinearLayout android:layout_width="0dp" android:layout_height="wrap_content" android:layout_marginStart="14dp" android:layout_weight="1" android:orientation="vertical">
+                    <TextView android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="Wireless Trackpad &amp; Media" android:textColor="@color/text_primary" android:textSize="14.5sp" android:textStyle="bold" />
+                    <TextView android:layout_width="wrap_content" android:layout_height="wrap_content" android:layout_marginTop="2dp" android:text="Mouse, scroll, shortcuts, Unicode typing &amp; media keys" android:textColor="@color/text_muted" android:textSize="11.5sp" />
+                </LinearLayout>
+            </LinearLayout>
+
+            <!-- 2. PC System & Power Dashboard -->
+            <LinearLayout
+                android:id="@+id/itemMenuDashboard"
+                android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:layout_marginTop="2dp"
-                android:text="Browse history, copy items &amp; sync PC clipboard"
-                android:textColor="@color/text_muted"
-                android:textSize="12sp" />
+                android:background="@drawable/bg_card_interactive"
+                android:orientation="horizontal"
+                android:gravity="center_vertical"
+                android:padding="13dp"
+                android:clickable="true"
+                android:focusable="true"
+                android:layout_marginBottom="9dp">
+
+                <TextView android:layout_width="40dp" android:layout_height="40dp" android:background="@drawable/bg_chip" android:gravity="center" android:text="📊" android:textSize="19sp" />
+                <LinearLayout android:layout_width="0dp" android:layout_height="wrap_content" android:layout_marginStart="14dp" android:layout_weight="1" android:orientation="vertical">
+                    <TextView android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="PC System &amp; Power Hub" android:textColor="@color/text_primary" android:textSize="14.5sp" android:textStyle="bold" />
+                    <TextView android:layout_width="wrap_content" android:layout_height="wrap_content" android:layout_marginTop="2dp" android:text="Live CPU, RAM, Disk, Battery &amp; Power Timers" android:textColor="@color/text_muted" android:textSize="11.5sp" />
+                </LinearLayout>
+            </LinearLayout>
+
+            <!-- 3. PC Clipboard (Win + V) -->
+            <LinearLayout
+                android:id="@+id/itemMenuClipboard"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:background="@drawable/bg_card_interactive"
+                android:orientation="horizontal"
+                android:gravity="center_vertical"
+                android:padding="13dp"
+                android:clickable="true"
+                android:focusable="true"
+                android:layout_marginBottom="9dp">
+
+                <TextView android:layout_width="40dp" android:layout_height="40dp" android:background="@drawable/bg_chip" android:gravity="center" android:text="📋" android:textSize="19sp" />
+                <LinearLayout android:layout_width="0dp" android:layout_height="wrap_content" android:layout_marginStart="14dp" android:layout_weight="1" android:orientation="vertical">
+                    <TextView android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="PC Clipboard (Win + V)" android:textColor="@color/text_primary" android:textSize="14.5sp" android:textStyle="bold" />
+                    <TextView android:layout_width="wrap_content" android:layout_height="wrap_content" android:layout_marginTop="2dp" android:text="Pin snippets, view clipboard images &amp; sync two-way" android:textColor="@color/text_muted" android:textSize="11.5sp" />
+                </LinearLayout>
+            </LinearLayout>
+
+            <!-- 4. PC Files Explorer -->
+            <LinearLayout
+                android:id="@+id/itemMenuFiles"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:background="@drawable/bg_card_interactive"
+                android:orientation="horizontal"
+                android:gravity="center_vertical"
+                android:padding="13dp"
+                android:clickable="true"
+                android:focusable="true"
+                android:layout_marginBottom="9dp">
+
+                <TextView android:layout_width="40dp" android:layout_height="40dp" android:background="@drawable/bg_chip" android:gravity="center" android:text="📁" android:textSize="19sp" />
+                <LinearLayout android:layout_width="0dp" android:layout_height="wrap_content" android:layout_marginStart="14dp" android:layout_weight="1" android:orientation="vertical">
+                    <TextView android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="PC Files Explorer" android:textColor="@color/text_primary" android:textSize="14.5sp" android:textStyle="bold" />
+                    <TextView android:layout_width="wrap_content" android:layout_height="wrap_content" android:layout_marginTop="2dp" android:text="Search drives, preview images &amp; send via SSH or HTTP" android:textColor="@color/text_muted" android:textSize="11.5sp" />
+                </LinearLayout>
+            </LinearLayout>
+
+            <!-- 5. Universal Video Looper -->
+            <LinearLayout
+                android:id="@+id/itemMenuLoop"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:background="@drawable/bg_card_interactive"
+                android:orientation="horizontal"
+                android:gravity="center_vertical"
+                android:padding="13dp"
+                android:clickable="true"
+                android:focusable="true"
+                android:layout_marginBottom="9dp">
+
+                <TextView android:layout_width="40dp" android:layout_height="40dp" android:background="@drawable/bg_chip" android:gravity="center" android:text="🎬" android:textSize="19sp" />
+                <LinearLayout android:layout_width="0dp" android:layout_height="wrap_content" android:layout_marginStart="14dp" android:layout_weight="1" android:orientation="vertical">
+                    <TextView android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="Universal Video Looper" android:textColor="@color/text_primary" android:textSize="14.5sp" android:textStyle="bold" />
+                    <TextView android:layout_width="wrap_content" android:layout_height="wrap_content" android:layout_marginTop="2dp" android:text="Loop videos or ambient Rain sleep timers via mpv" android:textColor="@color/text_muted" android:textSize="11.5sp" />
+                </LinearLayout>
+            </LinearLayout>
+
+            <!-- 6. Settings & Updates -->
+            <LinearLayout
+                android:id="@+id/itemMenuSettings"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:background="@drawable/bg_card_interactive"
+                android:orientation="horizontal"
+                android:gravity="center_vertical"
+                android:padding="13dp"
+                android:clickable="true"
+                android:focusable="true"
+                android:layout_marginBottom="9dp">
+
+                <TextView android:layout_width="40dp" android:layout_height="40dp" android:background="@drawable/bg_chip" android:gravity="center" android:text="⚙️" android:textSize="19sp" />
+                <LinearLayout android:layout_width="0dp" android:layout_height="wrap_content" android:layout_marginStart="14dp" android:layout_weight="1" android:orientation="vertical">
+                    <TextView android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="Settings &amp; Updates" android:textColor="@color/text_primary" android:textSize="14.5sp" android:textStyle="bold" />
+                    <TextView android:layout_width="wrap_content" android:layout_height="wrap_content" android:layout_marginTop="2dp" android:text="Wi-Fi IP, pairing key, transfer engine &amp; app updates" android:textColor="@color/text_muted" android:textSize="11.5sp" />
+                </LinearLayout>
+            </LinearLayout>
+
+            <!-- 7. Clear Activity Log -->
+            <LinearLayout
+                android:id="@+id/itemMenuClearChat"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:background="@drawable/bg_card_interactive"
+                android:orientation="horizontal"
+                android:gravity="center_vertical"
+                android:padding="13dp"
+                android:clickable="true"
+                android:focusable="true"
+                android:layout_marginBottom="9dp">
+
+                <TextView android:layout_width="40dp" android:layout_height="40dp" android:background="@drawable/bg_chip" android:gravity="center" android:text="🧹" android:textSize="19sp" />
+                <LinearLayout android:layout_width="0dp" android:layout_height="wrap_content" android:layout_marginStart="14dp" android:layout_weight="1" android:orientation="vertical">
+                    <TextView android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="Clear Activity Timeline" android:textColor="@color/text_primary" android:textSize="14.5sp" android:textStyle="bold" />
+                    <TextView android:layout_width="wrap_content" android:layout_height="wrap_content" android:layout_marginTop="2dp" android:text="Clear saved command &amp; transfer history from this screen" android:textColor="@color/text_muted" android:textSize="11.5sp" />
+                </LinearLayout>
+            </LinearLayout>
+
+            <!-- 8. Refresh Connection -->
+            <LinearLayout
+                android:id="@+id/itemMenuRefresh"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:background="@drawable/bg_card_interactive"
+                android:orientation="horizontal"
+                android:gravity="center_vertical"
+                android:padding="13dp"
+                android:clickable="true"
+                android:focusable="true">
+
+                <TextView android:layout_width="40dp" android:layout_height="40dp" android:background="@drawable/bg_chip" android:gravity="center" android:text="🔄" android:textSize="19sp" />
+                <LinearLayout android:layout_width="0dp" android:layout_height="wrap_content" android:layout_marginStart="14dp" android:layout_weight="1" android:orientation="vertical">
+                    <TextView android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="Refresh Connection" android:textColor="@color/text_primary" android:textSize="14.5sp" android:textStyle="bold" />
+                    <TextView android:layout_width="wrap_content" android:layout_height="wrap_content" android:layout_marginTop="2dp" android:text="Verify live connection &amp; auto-discover host PC" android:textColor="@color/text_muted" android:textSize="11.5sp" />
+                </LinearLayout>
+            </LinearLayout>
+
         </LinearLayout>
-    </LinearLayout>
-
-    <!-- 2. PC Files Explorer -->
-    <LinearLayout
-        android:id="@+id/itemMenuFiles"
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:background="@drawable/bg_card_interactive"
-        android:orientation="horizontal"
-        android:gravity="center_vertical"
-        android:padding="14dp"
-        android:clickable="true"
-        android:focusable="true"
-        android:layout_marginBottom="10dp">
-
-        <TextView
-            android:layout_width="42dp"
-            android:layout_height="42dp"
-            android:background="@drawable/bg_chip"
-            android:gravity="center"
-            android:text="📁"
-            android:textSize="20sp" />
-
-        <LinearLayout
-            android:layout_width="0dp"
-            android:layout_height="wrap_content"
-            android:layout_marginStart="14dp"
-            android:layout_weight="1"
-            android:orientation="vertical">
-
-            <TextView
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:text="PC Files Explorer"
-                android:textColor="@color/text_primary"
-                android:textSize="15sp"
-                android:textStyle="bold" />
-
-            <TextView
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="2dp"
-                android:text="Browse computer drives, Downloads &amp; media folders"
-                android:textColor="@color/text_muted"
-                android:textSize="12sp" />
-        </LinearLayout>
-    </LinearLayout>
-
-    <!-- 3. Universal Video Looper -->
-    <LinearLayout
-        android:id="@+id/itemMenuLoop"
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:background="@drawable/bg_card_interactive"
-        android:orientation="horizontal"
-        android:gravity="center_vertical"
-        android:padding="14dp"
-        android:clickable="true"
-        android:focusable="true"
-        android:layout_marginBottom="10dp">
-
-        <TextView
-            android:layout_width="42dp"
-            android:layout_height="42dp"
-            android:background="@drawable/bg_chip"
-            android:gravity="center"
-            android:text="🎬"
-            android:textSize="20sp" />
-
-        <LinearLayout
-            android:layout_width="0dp"
-            android:layout_height="wrap_content"
-            android:layout_marginStart="14dp"
-            android:layout_weight="1"
-            android:orientation="vertical">
-
-            <TextView
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:text="Universal Video Looper"
-                android:textColor="@color/text_primary"
-                android:textSize="15sp"
-                android:textStyle="bold" />
-
-            <TextView
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="2dp"
-                android:text="Loop any video fullscreen at 16% volume via mpv"
-                android:textColor="@color/text_muted"
-                android:textSize="12sp" />
-        </LinearLayout>
-    </LinearLayout>
-
-    <!-- 4. Settings & Updates -->
-    <LinearLayout
-        android:id="@+id/itemMenuSettings"
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:background="@drawable/bg_card_interactive"
-        android:orientation="horizontal"
-        android:gravity="center_vertical"
-        android:padding="14dp"
-        android:clickable="true"
-        android:focusable="true"
-        android:layout_marginBottom="10dp">
-
-        <TextView
-            android:layout_width="42dp"
-            android:layout_height="42dp"
-            android:background="@drawable/bg_chip"
-            android:gravity="center"
-            android:text="⚙️"
-            android:textSize="20sp" />
-
-        <LinearLayout
-            android:layout_width="0dp"
-            android:layout_height="wrap_content"
-            android:layout_marginStart="14dp"
-            android:layout_weight="1"
-            android:orientation="vertical">
-
-            <TextView
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:text="Settings &amp; Updates"
-                android:textColor="@color/text_primary"
-                android:textSize="15sp"
-                android:textStyle="bold" />
-
-            <TextView
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="2dp"
-                android:text="IP connection, pairing key, background service &amp; updates"
-                android:textColor="@color/text_muted"
-                android:textSize="12sp" />
-        </LinearLayout>
-    </LinearLayout>
-
-    <!-- 5. Refresh Connection -->
-    <LinearLayout
-        android:id="@+id/itemMenuRefresh"
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:background="@drawable/bg_card_interactive"
-        android:orientation="horizontal"
-        android:gravity="center_vertical"
-        android:padding="14dp"
-        android:clickable="true"
-        android:focusable="true">
-
-        <TextView
-            android:layout_width="42dp"
-            android:layout_height="42dp"
-            android:background="@drawable/bg_chip"
-            android:gravity="center"
-            android:text="🔄"
-            android:textSize="20sp" />
-
-        <LinearLayout
-            android:layout_width="0dp"
-            android:layout_height="wrap_content"
-            android:layout_marginStart="14dp"
-            android:layout_weight="1"
-            android:orientation="vertical">
-
-            <TextView
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:text="Refresh Connection"
-                android:textColor="@color/text_primary"
-                android:textSize="15sp"
-                android:textStyle="bold" />
-
-            <TextView
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="2dp"
-                android:text="Verify live connection &amp; auto-discover host PC"
-                android:textColor="@color/text_muted"
-                android:textSize="12sp" />
-        </LinearLayout>
-    </LinearLayout>
+    </androidx.core.widget.NestedScrollView>
 
 </LinearLayout>

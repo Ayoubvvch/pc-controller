@@ -2,6 +2,7 @@ package com.remote.pccontroller
 
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Color
 import android.util.LruCache
 import android.view.LayoutInflater
 import android.view.View
@@ -25,12 +26,14 @@ class ChatAdapter(
     private val onImageDownload: ((String) -> Unit)? = null,
     private val onImageGallery: ((String) -> Unit)? = null,
     private val onVolumeChanged: ((Int) -> Unit)? = null,
-    private val onMuteClick: (() -> Unit)? = null
+    private val onMuteClick: (() -> Unit)? = null,
+    private val onCancelTransfer: ((ChatMessage) -> Unit)? = null
 ) : RecyclerView.Adapter<RecyclerView.ViewHolder>() {
 
     companion object {
         private const val TYPE_USER = 1
         private const val TYPE_PC = 2
+        const val PAYLOAD_TRANSFER_PROGRESS = "PAYLOAD_TRANSFER_PROGRESS"
         val imageMemoryCache = LruCache<String, Bitmap>(16 * 1024 * 1024)
     }
 
@@ -41,12 +44,18 @@ class ChatAdapter(
     override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): RecyclerView.ViewHolder {
         val inflater = LayoutInflater.from(parent.context)
         return if (viewType == TYPE_USER) {
-            val view = inflater.inflate(R.layout.item_message_user, parent, false)
-            UserViewHolder(view)
+            UserViewHolder(inflater.inflate(R.layout.item_message_user, parent, false))
         } else {
-            val view = inflater.inflate(R.layout.item_message_pc, parent, false)
-            PcViewHolder(view)
+            PcViewHolder(inflater.inflate(R.layout.item_message_pc, parent, false))
         }
+    }
+
+    override fun onBindViewHolder(holder: RecyclerView.ViewHolder, position: Int, payloads: MutableList<Any>) {
+        if (payloads.contains(PAYLOAD_TRANSFER_PROGRESS) && holder is PcViewHolder) {
+            bindTransferCard(holder, messages[position])
+            return
+        }
+        super.onBindViewHolder(holder, position, payloads)
     }
 
     override fun onBindViewHolder(holder: RecyclerView.ViewHolder, position: Int) {
@@ -55,10 +64,12 @@ class ChatAdapter(
             holder.tvMessage.text = item.message
             holder.tvTime.text = item.time
         } else if (holder is PcViewHolder) {
+            holder.tvMessage.visibility = if (item.message.isNotEmpty()) View.VISIBLE else View.GONE
             holder.tvMessage.text = item.message
             holder.tvTime.text = item.time
 
-            // Screenshot Handling
+            bindTransferCard(holder, item)
+
             val imageUrl = item.imageUrl
             if (!imageUrl.isNullOrEmpty()) {
                 holder.layoutImageContainer.visibility = View.VISIBLE
@@ -100,6 +111,8 @@ class ChatAdapter(
                                         return
                                     }
                                 }
+                            } else {
+                                response.close()
                             }
                             holder.ivScreenshot.post {
                                 if (holder.ivScreenshot.tag == imageUrl) {
@@ -120,13 +133,11 @@ class ChatAdapter(
                 holder.ivScreenshot.setOnClickListener(null)
             }
 
-            // Interactive Volume Control Handling
             if (item.isVolumeControl) {
                 holder.layoutVolumeControl.visibility = View.VISIBLE
                 holder.tvVolumePercent.text = "${item.volumeLevel}%"
                 holder.sbVolume.progress = item.volumeLevel
 
-                // Prevent RecyclerView vertical scrolling from intercepting horizontal SeekBar drag
                 holder.sbVolume.setOnTouchListener { v, _ ->
                     v.parent?.requestDisallowInterceptTouchEvent(true)
                     false
@@ -172,6 +183,41 @@ class ChatAdapter(
         }
     }
 
+    private fun bindTransferCard(holder: PcViewHolder, item: ChatMessage) {
+        if (!item.isTransferCard) {
+            holder.layoutTransferCard.visibility = View.GONE
+            return
+        }
+        holder.layoutTransferCard.visibility = View.VISIBLE
+        holder.tvTransferTitle.text = item.transferTitle
+        holder.tvTransferDetail.text = item.transferDetail
+        holder.tvTransferBadge.text = item.transferBadge
+
+        val badgeColor = when (item.transferState) {
+            "completed" -> Color.parseColor("#10B981")
+            "failed" -> Color.parseColor("#F43F5E")
+            "cancelled" -> Color.parseColor("#F59E0B")
+            else -> Color.parseColor("#38BDF8")
+        }
+        holder.tvTransferBadge.setTextColor(badgeColor)
+        holder.pbTransfer.progressTintList = android.content.res.ColorStateList.valueOf(badgeColor)
+
+        if (item.transferProgress < 0) {
+            holder.pbTransfer.isIndeterminate = true
+        } else {
+            holder.pbTransfer.isIndeterminate = false
+            holder.pbTransfer.progress = item.transferProgress.coerceIn(0, 100)
+        }
+
+        if (item.transferCanCancel && item.transferState == "running") {
+            holder.btnCancelTransferCard.visibility = View.VISIBLE
+            holder.btnCancelTransferCard.setOnClickListener { onCancelTransfer?.invoke(item) }
+        } else {
+            holder.btnCancelTransferCard.visibility = View.GONE
+            holder.btnCancelTransferCard.setOnClickListener(null)
+        }
+    }
+
     override fun getItemCount(): Int = messages.size
 
     class UserViewHolder(itemView: View) : RecyclerView.ViewHolder(itemView) {
@@ -183,6 +229,14 @@ class ChatAdapter(
         val tvMessage: TextView = itemView.findViewById(R.id.tvMessage)
         val tvTime: TextView = itemView.findViewById(R.id.tvTime)
         val tvSender: TextView = itemView.findViewById(R.id.tvSender)
+
+        val layoutTransferCard: View = itemView.findViewById(R.id.layoutTransferCard)
+        val tvTransferTitle: TextView = itemView.findViewById(R.id.tvTransferTitle)
+        val tvTransferBadge: TextView = itemView.findViewById(R.id.tvTransferBadge)
+        val pbTransfer: ProgressBar = itemView.findViewById(R.id.pbTransfer)
+        val tvTransferDetail: TextView = itemView.findViewById(R.id.tvTransferDetail)
+        val btnCancelTransferCard: TextView = itemView.findViewById(R.id.btnCancelTransferCard)
+
         val layoutImageContainer: View = itemView.findViewById(R.id.layoutImageContainer)
         val ivScreenshot: ImageView = itemView.findViewById(R.id.ivScreenshot)
         val pbImageLoading: ProgressBar = itemView.findViewById(R.id.pbImageLoading)
@@ -190,6 +244,7 @@ class ChatAdapter(
         val btnQuickZoom: TextView = itemView.findViewById(R.id.btnQuickZoom)
         val btnQuickDownload: TextView = itemView.findViewById(R.id.btnQuickDownload)
         val btnQuickGallery: TextView = itemView.findViewById(R.id.btnQuickGallery)
+
         val layoutVolumeControl: View = itemView.findViewById(R.id.layoutVolumeControl)
         val tvVolumePercent: TextView = itemView.findViewById(R.id.tvVolumePercent)
         val sbVolume: SeekBar = itemView.findViewById(R.id.sbVolume)

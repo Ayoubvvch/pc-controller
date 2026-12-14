@@ -38,8 +38,7 @@ class PcBackgroundService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        val notification = buildNotification()
-        startForeground(NOTIFICATION_ID, notification)
+        startForeground(NOTIFICATION_ID, buildNotification())
         return START_STICKY
     }
 
@@ -49,10 +48,10 @@ class PcBackgroundService : Service() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val channel = NotificationChannel(
                 CHANNEL_ID,
-                "PC Remote Background Service",
+                "PC Controller Background Link",
                 NotificationManager.IMPORTANCE_LOW
             ).apply {
-                description = "Keeps PC Remote active with quick clipboard actions"
+                description = "Keeps PC Controller ready for instant two-way clipboard sync"
                 setShowBadge(false)
             }
             val manager = getSystemService(NotificationManager::class.java)
@@ -61,43 +60,34 @@ class PcBackgroundService : Service() {
     }
 
     private fun buildNotification(): Notification {
-        // Tap notification body to open app
         val openAppIntent = Intent(this, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
         }
         val openAppPendingIntent = PendingIntent.getActivity(
-            this,
-            0,
-            openAppIntent,
+            this, 0, openAppIntent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
-        // Tap "Send Clip" action button to send phone clipboard to PC
         val sendClipboardIntent = Intent(this, SendClipboardActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
         }
         val sendClipboardPendingIntent = PendingIntent.getActivity(
-            this,
-            1,
-            sendClipboardIntent,
+            this, 1, sendClipboardIntent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
-        // Tap "Get PC Clip" action button to fetch latest PC clipboard to phone
         val getClipboardIntent = Intent(this, GetClipboardActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
         }
         val getClipboardPendingIntent = PendingIntent.getActivity(
-            this,
-            2,
-            getClipboardIntent,
+            this, 2, getClipboardIntent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_clipboard)
-            .setContentTitle("🎮 PC Remote Control")
-            .setContentText("Active in background • Quick clipboard actions")
+            .setContentTitle("💻 PC Controller v3.0")
+            .setContentText("Active • Tap actions for instant PC clipboard sync")
             .setOngoing(true)
             .setContentIntent(openAppPendingIntent)
             .addAction(R.drawable.ic_clipboard, "📋 Send Clip", sendClipboardPendingIntent)

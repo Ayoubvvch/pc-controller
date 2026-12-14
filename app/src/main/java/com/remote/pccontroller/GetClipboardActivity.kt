@@ -129,9 +129,11 @@ class GetClipboardActivity : AppCompatActivity() {
             val response = client.newCall(builder.build()).execute()
             if (response.isSuccessful) {
                 val body = response.body?.string() ?: ""
+                response.close()
                 val json = JSONObject(body)
                 json.optString("text", "")
             } else {
+                response.close()
                 null
             }
         } catch (e: IOException) {
@@ -144,7 +146,7 @@ class GetClipboardActivity : AppCompatActivity() {
             val udpSocket = DatagramSocket()
             udpSocket.broadcast = true
             udpSocket.soTimeout = 1200
-            val reqData = "DISCOVER_PC_SERVER".toByteArray()
+            val reqData = "PC_REMOTE_DISCOVER".toByteArray()
             val packet = DatagramPacket(reqData, reqData.size, InetAddress.getByName("255.255.255.255"), 5051)
             udpSocket.send(packet)
 

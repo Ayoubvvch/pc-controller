@@ -124,6 +124,41 @@
 
     </LinearLayout>
 
+    <!-- Clipboard Image Banner (shown when PC clipboard holds an image) -->
+    <LinearLayout
+        android:id="@+id/layoutClipboardImageBanner"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:background="#17253B"
+        android:clickable="true"
+        android:focusable="true"
+        android:gravity="center_vertical"
+        android:orientation="horizontal"
+        android:paddingStart="14dp"
+        android:paddingTop="10dp"
+        android:paddingEnd="14dp"
+        android:paddingBottom="10dp"
+        android:visibility="gone">
+
+        <TextView
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:text="🖼️ Image detected in PC Clipboard"
+            android:textColor="@color/accent"
+            android:textSize="13sp"
+            android:textStyle="bold" />
+
+        <TextView
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:background="@drawable/bg_chip_small"
+            android:text="View / Save"
+            android:textColor="@color/text_primary"
+            android:textSize="11.5sp"
+            android:textStyle="bold" />
+    </LinearLayout>
+
     <!-- Main Content Area -->
     <FrameLayout
         android:layout_width="match_parent"

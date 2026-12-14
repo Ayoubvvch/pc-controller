@@ -1,0 +1,173 @@
+package com.remote.pccontroller
+
+import android.app.AlertDialog
+import android.content.Context
+import android.os.Handler
+import android.os.Looper
+import android.view.LayoutInflater
+import android.view.View
+import android.widget.ImageButton
+import android.widget.ProgressBar
+import android.widget.TextView
+import com.google.android.material.bottomsheet.BottomSheetDialog
+import okhttp3.Call
+import okhttp3.Callback
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.Response
+import org.json.JSONObject
+import java.io.IOException
+
+class DashboardSheet(
+    private val context: Context,
+    private val client: OkHttpClient,
+    private val getBaseUrl: () -> String,
+    private val onSendCommand: (String) -> Unit
+) {
+    private val handler = Handler(Looper.getMainLooper())
+    private var isOpen = false
+
+    fun show() {
+        val dialog = BottomSheetDialog(context)
+        val view = LayoutInflater.from(context).inflate(R.layout.bottom_sheet_dashboard, null)
+        dialog.setContentView(view)
+
+        val tvTitle = view.findViewById<TextView>(R.id.tvDashTitle)
+        val tvSub = view.findViewById<TextView>(R.id.tvDashSubtitle)
+        val tvCpu = view.findViewById<TextView>(R.id.tvDashCpu)
+        val pbCpu = view.findViewById<ProgressBar>(R.id.pbDashCpu)
+        val tvRam = view.findViewById<TextView>(R.id.tvDashRam)
+        val pbRam = view.findViewById<ProgressBar>(R.id.pbDashRam)
+        val tvDisk = view.findViewById<TextView>(R.id.tvDashDisk)
+        val pbDisk = view.findViewById<ProgressBar>(R.id.pbDashDisk)
+        val tvExtra = view.findViewById<TextView>(R.id.tvDashExtraInfo)
+        val layoutTimer = view.findViewById<View>(R.id.layoutDashActiveTimer)
+        val tvTimer = view.findViewById<TextView>(R.id.tvDashTimerText)
+        val btnCancelTimer = view.findViewById<View>(R.id.btnDashCancelTimer)
+
+        view.findViewById<ImageButton>(R.id.btnCloseDashboard)?.setOnClickListener { dialog.dismiss() }
+
+        view.findViewById<View>(R.id.btnDashScreenOff)?.setOnClickListener {
+            onSendCommand("screen off")
+            dialog.dismiss()
+        }
+        view.findViewById<View>(R.id.btnDashLock)?.setOnClickListener {
+            onSendCommand("lock")
+            dialog.dismiss()
+        }
+        view.findViewById<View>(R.id.btnDashSleepNow)?.setOnClickListener {
+            confirm("Sleep PC", "Put PC to Sleep now?") {
+                onSendCommand("sleep")
+                dialog.dismiss()
+            }
+        }
+        view.findViewById<View>(R.id.btnDashSleep15)?.setOnClickListener { onSendCommand("sleep 15m"); dialog.dismiss() }
+        view.findViewById<View>(R.id.btnDashSleep30)?.setOnClickListener { onSendCommand("sleep 30m"); dialog.dismiss() }
+        view.findViewById<View>(R.id.btnDashSleep60)?.setOnClickListener { onSendCommand("sleep 1h"); dialog.dismiss() }
+        view.findViewById<View>(R.id.btnDashRain15)?.setOnClickListener { onSendCommand("sleep rain 15m"); dialog.dismiss() }
+        view.findViewById<View>(R.id.btnDashRestart)?.setOnClickListener {
+            confirm("Restart PC", "Are you sure you want to restart the PC?") {
+                onSendCommand("restart")
+                dialog.dismiss()
+            }
+        }
+        view.findViewById<View>(R.id.btnDashShutdown)?.setOnClickListener {
+            confirm("Shutdown PC", "Are you sure you want to shut down the PC?") {
+                onSendCommand("shutdown")
+                dialog.dismiss()
+            }
+        }
+        btnCancelTimer?.setOnClickListener {
+            onSendCommand("cancel")
+            layoutTimer.visibility = View.GONE
+        }
+
+        fun fetchOnce() {
+            if (!isOpen) return
+            val req = Request.Builder().url("${getBaseUrl()}/api/system/stats").get().build()
+            client.newCall(req).enqueue(object : Callback {
+                override fun onFailure(call: Call, e: IOException) {}
+                override fun onResponse(call: Call, response: Response) {
+                    val body = response.body?.string() ?: ""
+                    response.close()
+                    try {
+                        val j = JSONObject(body)
+                        if (j.optString("status") == "success") {
+                            val host = j.optString("hostname", "PC")
+                            val os = j.optString("os", "Windows")
+                            val ip = j.optString("primary_ip", "")
+                            val cpu = j.optDouble("cpu_percent", 0.0)
+                            val ramUsed = j.optDouble("ram_used_gb", 0.0)
+                            val ramTot = j.optDouble("ram_total_gb", 0.0)
+                            val ramPct = j.optInt("ram_percent", 0)
+                            val diskFree = j.optDouble("disk_free_gb", 0.0)
+                            val diskTot = j.optDouble("disk_total_gb", 0.0)
+                            val diskPct = j.optInt("disk_percent", 0)
+                            val uptime = j.optString("uptime_human", "")
+                            val win = j.optString("active_window", "")
+                            val batObj = j.optJSONObject("battery")
+                            val timerObj = j.optJSONObject("power_timer")
+
+                            handler.post {
+                                if (!isOpen) return@post
+                                tvTitle.text = "📊 $host"
+                                tvSub.text = "$os • $ip"
+                                tvCpu.text = "${cpu}%"
+                                pbCpu.progress = cpu.toInt().coerceIn(0, 100)
+                                tvRam.text = "$ramUsed / $ramTot GB ($ramPct%)"
+                                pbRam.progress = ramPct.coerceIn(0, 100)
+                                tvDisk.text = "$diskFree GB free / $diskTot GB"
+                                pbDisk.progress = diskPct.coerceIn(0, 100)
+
+                                val sb = StringBuilder("🕒 Uptime: $uptime")
+                                if (batObj != null) {
+                                    val bp = batObj.optInt("percent", 0)
+                                    val plugged = batObj.optBoolean("plugged", false)
+                                    sb.append("  •  🔋 $bp%${if (plugged) " ⚡" else ""}")
+                                }
+                                if (win.isNotEmpty()) {
+                                    sb.append("\n🪟 Active: $win")
+                                }
+                                tvExtra.text = sb.toString()
+
+                                if (timerObj != null) {
+                                    val act = timerObj.optString("action", "Timer").replaceFirstChar { it.uppercase() }
+                                    val rem = timerObj.optString("remaining_human", "")
+                                    layoutTimer.visibility = View.VISIBLE
+                                    tvTimer.text = "⏱️ $act in $rem"
+                                } else {
+                                    layoutTimer.visibility = View.GONE
+                                }
+                            }
+                        }
+                    } catch (_: Exception) {}
+                }
+            })
+        }
+
+        val poller = object : Runnable {
+            override fun run() {
+                if (!isOpen) return
+                fetchOnce()
+                handler.postDelayed(this, 2000)
+            }
+        }
+
+        isOpen = true
+        dialog.setOnDismissListener {
+            isOpen = false
+            handler.removeCallbacks(poller)
+        }
+        dialog.show()
+        handler.post(poller)
+    }
+
+    private fun confirm(title: String, msg: String, onYes: () -> Unit) {
+        AlertDialog.Builder(context)
+            .setTitle(title)
+            .setMessage(msg)
+            .setPositiveButton("Yes") { _, _ -> onYes() }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+}

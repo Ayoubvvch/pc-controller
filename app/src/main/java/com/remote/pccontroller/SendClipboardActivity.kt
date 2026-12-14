@@ -142,7 +142,9 @@ class SendClipboardActivity : AppCompatActivity() {
                 builder.header("X-Auth-Token", token)
             }
             val response = client.newCall(builder.build()).execute()
-            response.isSuccessful
+            val ok = response.isSuccessful
+            response.close()
+            ok
         } catch (e: IOException) {
             false
         }
@@ -153,7 +155,7 @@ class SendClipboardActivity : AppCompatActivity() {
             val udpSocket = DatagramSocket()
             udpSocket.broadcast = true
             udpSocket.soTimeout = 1200
-            val reqData = "DISCOVER_PC_SERVER".toByteArray()
+            val reqData = "PC_REMOTE_DISCOVER".toByteArray()
             val packet = DatagramPacket(reqData, reqData.size, InetAddress.getByName("255.255.255.255"), 5051)
             udpSocket.send(packet)
 

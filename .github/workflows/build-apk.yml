@@ -9,10 +9,38 @@ permissions:
   contents: write
 
 jobs:
-  build:
-    name: Build APK and Package Server
-    runs-on: ubuntu-latest
+  build-windows:
+    name: Build Windows Native Helpers & Package Server
+    runs-on: windows-latest
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
 
+      - name: Compile C# Native Helpers (.NET 4.x)
+        shell: cmd
+        run: |
+          set CSC=C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe
+          "%CSC%" /nologo /target:winexe /optimize+ /platform:anycpu /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:System.Web.Extensions.dll /out:server\PCRemoteUI.exe server\PCRemoteUI.cs
+          "%CSC%" /nologo /target:exe /optimize+ /r:System.Windows.Forms.dll /r:System.Drawing.dll /out:server\screenshot.exe server\screenshot.cs
+          "%CSC%" /nologo /target:exe /optimize+ /out:server\vol.exe server\vol.cs
+
+      - name: Package Windows Server Bundle
+        shell: pwsh
+        run: |
+          $stage = Join-Path $env:RUNNER_TEMP "pkg\server"
+          New-Item -ItemType Directory -Path $stage -Force | Out-Null
+          Copy-Item -Path "server\*" -Destination $stage -Recurse -Force -Exclude "*.log","__pycache__","screenshots","*.pyc","power_timer.json","clipboard_history.json","authorized_devices.json","last_loop_video.txt","ui_settings.json"
+          Compress-Archive -Path $stage -DestinationPath "pc-controller-server-windows.zip" -Force
+
+      - name: Upload Server Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: PC-Controller-Server
+          path: pc-controller-server-windows.zip
+
+  build-android:
+    name: Build Signed Android APK
+    runs-on: ubuntu-latest
     steps:
       - name: Checkout Code
         uses: actions/checkout@v4
@@ -27,59 +55,64 @@ jobs:
       - name: Grant Execute Permission for Gradlew
         run: chmod +x gradlew
 
-      - name: Build Debug APK with Gradle
+      - name: Build APK with Gradle
         run: ./gradlew assembleDebug --stacktrace
 
-      - name: Rename APK for release
-        run: cp app/build/outputs/apk/debug/app-debug.apk PCRemote-v2.4.0.apk
-
-      - name: Package Windows Server Bundle
-        run: |
-          zip -r pc-controller-server-windows.zip server -x "server/*.log" "server/__pycache__/*" "server/screenshots/*" "server/*.pyc" "server/power_timer.json" "server/clipboard_history.json" "server/authorized_devices.json" "server/last_loop_video.txt"
+      - name: Rename APK for Release
+        run: cp app/build/outputs/apk/debug/app-debug.apk PCRemote-v3.0.0.apk
 
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
           name: PCRemote-APK
-          path: PCRemote-v2.4.0.apk
+          path: PCRemote-v3.0.0.apk
 
-      - name: Upload Server Artifact
-        uses: actions/upload-artifact@v4
+  release:
+    name: Publish GitHub Release v3.0.0
+    needs: [ build-windows, build-android ]
+    runs-on: ubuntu-latest
+    if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master'
+    steps:
+      - name: Download APK Artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: PCRemote-APK
+
+      - name: Download Server Artifact
+        uses: actions/download-artifact@v4
         with:
           name: PC-Controller-Server
-          path: pc-controller-server-windows.zip
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
-        if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master'
         with:
-          tag_name: v2.4.0
-          name: "PC Remote v2.4.0"
+          tag_name: v3.0.0
+          name: "PC Controller v3.0.0 — Revolutionary Edition"
           body: |
-            ### 🚀 PC Remote Control (Release v2.4.0 - Smart Connection Waiter & Enhanced Sharing)
+            ### 🚀 PC Controller v3.0.0 — Revolutionary Update
 
             #### 📦 Downloads
-            * **📱 For Android Phones:** Download **`PCRemote-v2.4.0.apk`** below and install on your phone.
-            * **💻 For Windows PCs:** Download **`pc-controller-server-windows.zip`** below, extract anywhere, and double-click **`start.bat`**.
+            * **📱 Android App:** **`PCRemote-v3.0.0.apk`** (in-place upgrade over v2.x with preserved signing key).
+            * **💻 Windows Server:** **`pc-controller-server-windows.zip`** (pre-compiled native Windows Glass UI + Python 3 stdlib server).
 
             ---
 
-            #### ✨ What's New in v2.4.0:
-            * ⏳ **Smart Connection Waiter for Share Sheet:**
-              * When sharing files, links, or text to PC Controller while the app is sleeping or not yet connected, the app now automatically pauses and waits for the PC connection and auto-discovery before transmitting.
-              * Completely eliminates the issue where shared items failed immediately followed by "Connected" seconds later!
-            * 🔄 **Upload Auto-Discovery & Auto-Retry:**
-              * File uploads now feature full network fallback and UDP auto-discovery retry if the initial attempt fails or PC IP changes.
-            * 📋 **Seamless Text-to-Clipboard Sharing:**
-              * Sharing plain text, notes, or messages from any Android app now automatically copies them directly to your Windows PC clipboard.
-            * 🛡️ **Race-Condition-Free Auto-Discovery:**
-              * Discovery engine now supports concurrent listeners without dropping callbacks when multiple operations trigger network discovery simultaneously.
-            * 🔄 **Lifecycle-Aware Connection Refresh:**
-              * Automatically checks and restores PC connection when resuming the app from background.
-            * 🏷️ **Dynamic In-App Versioning:**
-              * Version tracking is now dynamically fetched from the application package metadata.
+            #### ✨ Highlights in v3.0.0
+            * **🪟 Zero-CMD Windows Glass Notification HUD & Studio Sound (`PCRemoteUI.exe`)**:
+              * Eliminates raw black CMD terminal popups completely!
+              * Smooth 60fps per-pixel alpha-blended dark glass floating cards slide in with live progress bars, speed (`MB/s`), ETA, Cancel button, **Open File / Open Folder** pills, and synthesized AirDrop-style studio chimes.
+              * Powered by invisible **ConPTY (`CreatePseudoConsole`)** for real-time SSH transfer progress + **System Tray Hub** (`NotifyIcon`) with Sound & Do-Not-Disturb toggles.
+              * Sleek glassmorphic Device Pairing Modal replaces legacy Win32 `MessageBoxW`.
+            * **🖱️ Wireless Trackpad, Media Deck & Unicode Keyboard**:
+              * Smooth accelerated 1-finger cursor control, tap/double-tap click, 2-finger scroll & right-click, media transport (`⏮ ⏯ ⏭`), shortcuts (`Alt+Tab`, `Win+D`, `Ctrl+C/V/Z`, `F11`), Display Off, and Unicode typing.
+            * **📊 Live PC System & Power Hub**:
+              * Real-time header telemetry bar + live Dashboard showing CPU %, RAM, Disk, Battery, Active Window, and scheduled power timers.
+            * **📁 Dual-Engine File Transfers + Live Cards**:
+              * Live cancelable progress cards in app for both Uploads & Downloads, sequential multi-file Share Sheet queue, and automatic Direct HTTP fallback (including full folder sync via `/api/files/manifest` and Android 10–15 `MediaStore` support).
+            * **📋 Enhanced Win+V Clipboard & Timeline**:
+              * Pin/unpin & delete individual clipboard items, view PC clipboard images directly on phone, and persistent activity history.
           files: |
-            PCRemote-v2.4.0.apk
+            PCRemote-v3.0.0.apk
             pc-controller-server-windows.zip
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

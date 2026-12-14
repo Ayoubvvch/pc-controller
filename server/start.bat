@@ -1,9 +1,9 @@
 @echo off
 cd /d "%~dp0"
-title PC Controller - Start Server
+title PC Controller - Start Server (v3.0.0)
 
 echo ========================================================
-echo          PC Controller Windows Server (v2.4.0)
+echo          PC Controller Windows Server (v3.0.0)
 echo ========================================================
 echo.
 
@@ -17,12 +17,12 @@ if errorlevel 1 (
     exit /b 1
 )
 
-echo [OK] PC Controller Server & Watchdog started in the background.
+echo [OK] PC Controller Server, Watchdog & Glass UI Tray started!
 echo.
 echo   • HTTP API Port: 5050
 echo   • UDP Auto-Discovery: Port 5051
+echo   • System Tray Icon: Active (Smooth Glass Notifications + Audio)
 echo.
 echo Open the Android app to connect automatically!
-echo You can close this window at any time.
 echo ========================================================
 timeout /t 3 >nul

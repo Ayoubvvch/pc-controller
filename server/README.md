@@ -1,77 +1,32 @@
-# 💻 PC Controller — Windows Server Package
+# 💻 PC Controller — Windows Server Package (v3.0.0)
 
-> Lightweight, zero-dependency background server for Windows that allows remote interaction and monitoring from the **PC Remote** Android app.
+> Lightweight, zero-pip background server + native Windows Glass Notification & System Tray Companion (`PCRemoteUI.exe`) for **PC Remote**.
 
 ---
 
-## ⚡ Quick Start (Ready in 10 Seconds)
+## ⚡ Quick Start
 
 ### 1. Requirements
 * Windows 10 or Windows 11 (64-bit).
-* **Python 3.8 or newer** installed (from [python.org](https://www.python.org/downloads/) or Microsoft Store).
-  > **Note:** During Python installation, make sure to check **"Add python.exe to PATH"**.
-* **Zero external libraries:** Runs 100% on Python's built-in standard library. No `pip install` required!
-
----
+* **Python 3.8+** installed with **"Add python.exe to PATH"** checked.
+* **Zero external pip packages** — runs 100% on Python's built-in standard library + native .NET Framework 4.x helpers.
 
 ### 2. Running the Server
-
 | Script | What it does |
 | :--- | :--- |
-| **`start.bat`** | **Start the server silently in the background** along with the 24/7 watchdog service. |
-| **`stop.bat`** | **Stop the server and watchdog** cleanly. |
-| **`status.bat`** | Check current server status, process IDs, and your PC's local IP address. |
-| **`start_server.bat`** | Run server in a visible debug console window (useful for troubleshooting). |
+| **`start.bat`** | Start the server, 24/7 watchdog, and **System Tray Glass UI** silently in the background. |
+| **`stop.bat`** | Cleanly terminate the server, watchdog, and UI tray companion. |
+| **`status.bat`** | Check running processes, version health, and local LAN IPs. |
+| **`start_server.bat`** | Run `server.py` in a visible debug console window. |
+| **`install_autostart.bat`** | Auto-start on Windows boot/logon. |
+| **`uninstall_autostart.bat`** | Remove Windows autostart entries. |
 
 ---
 
-### 3. Automatic Startup with Windows (Recommended)
-
-To have the server automatically start when your PC boots or when you log in:
-* **To Enable:** Double-click **`install_autostart.bat`**.
-* **To Remove:** Double-click **`uninstall_autostart.bat`**.
-
-This configures:
-1. Windows Registry `Run` key.
-2. Windows Startup folder script.
-3. Windows Task Scheduler 24/7 health check.
-
----
-
-## 🌐 Network & Firewall Configuration
-
-* **HTTP Control API:** Port `5050`
-* **Zero-Config Auto-Discovery (UDP):** Port `5051`
-
-If Windows Firewall prompts you when first launching, select **"Allow access on Private networks"**.
-
----
-
-## 📁 Package Contents
-
-```
-server/
-├── start.bat                  # One-click background launcher
-├── stop.bat                   # Cleanly terminate server & watchdog
-├── status.bat                 # Check health and display local IPs
-├── start_server.bat           # Run in visible console mode (debug)
-├── install_autostart.bat      # Enable automatic Windows boot startup
-├── uninstall_autostart.bat    # Remove automatic startup
-├── server.py                  # Core HTTP & API server
-├── watchdog.py                # 24/7 health monitor and auto-recovery
-├── setup_autostart.py         # Autostart configuration engine
-├── uninstall_autostart.py     # Autostart removal engine
-├── screenshot.exe             # High-performance multi-monitor capture
-├── screenshot.cs              # Source code for screenshot utility
-├── vol.exe                    # Windows CoreAudio volume controller
-└── vol.cs                     # Source code for volume utility
-```
-
----
-
-## 🛡️ Key Features
-
-* **Zero-Config Auto-Discovery:** When your phone is on the same Wi-Fi, the app automatically finds this PC using UDP broadcast on port 5051.
-* **Instant Native Clipboard Sync:** Seamlessly receive text copied from your phone directly into the Windows clipboard via native Win32 APIs, ready to paste (`Ctrl + V`) immediately anywhere.
-* **Persistent Power Scheduler:** Scheduled sleep or shutdown timers (`sleep 15m`, `shutdown 30m`) are saved to disk and registered with Windows Kernel/Task Scheduler, surviving screen locks (Win+L) and reboots.
-* **Smart Background Transfer:** Files transferred from PC explorer to mobile use direct background SSH/SCP so transfers continue even if the screen turns off.
+## ✨ What's New in Server v3.0.0
+* **Zero-CMD Silent Transfers + Glass Floating Toast HUD (`PCRemoteUI.exe`)**:
+  * Sending files/folders to your phone (`scp` via hidden ConPTY) or receiving uploads from your phone NO LONGER flashes an ugly black CMD window.
+  * Smooth 60fps per-pixel alpha-blended dark glass notifications slide in with real-time progress bars, speed (`MB/s`), ETA, Cancel button, **Open File / Open Folder** pills, and synthesized studio chimes.
+* **System Tray Hub**: Live status, Downloads shortcut, test notification & sound button, Mute/Do Not Disturb toggles, server restart, and log viewer.
+* **In-Memory CoreAudio Engine**: Instant `<1ms` volume & mute adjustments without spawning processes on every slider drag.
+* **Live PC Telemetry & Input APIs**: CPU %, RAM, Disk, Battery, Uptime, Wireless Touchpad/Mouse, Unicode Keyboard typing, Media transport keys, Monitor Off, and Direct HTTP Folder Manifest Sync.

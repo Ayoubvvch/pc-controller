@@ -74,7 +74,7 @@
             android:layout_height="wrap_content"
             android:layout_marginStart="8dp"
             android:layout_weight="1"
-            android:text="Large Folder (> 500 MB): A live CMD window will open on your PC to show progress. You can stop or monitor it from your PC anytime."
+            android:text="Large Folder (> 500 MB): Live transfer progress &amp; Cancel control will appear smoothly on both your PC Glass Notification and Phone."
             android:textColor="#FBBF24"
             android:textSize="12sp" />
     </LinearLayout>
@@ -257,7 +257,7 @@
             android:gravity="center"
             android:paddingStart="20dp"
             android:paddingEnd="20dp"
-            android:text="🚀 Start SSH Transfer"
+            android:text="🚀 Send to Phone"
             android:textColor="@color/accent"
             android:textSize="13sp"
             android:textStyle="bold" />

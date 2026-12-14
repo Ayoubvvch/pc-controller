@@ -2,25 +2,27 @@ package com.remote.pccontroller
 
 import android.app.AlertDialog
 import android.app.Dialog
+import android.content.ClipData
 import android.content.ClipboardManager
+import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.content.SharedPreferences
 import android.content.pm.PackageManager
-import android.os.Build
-import androidx.appcompat.widget.SwitchCompat
-import androidx.appcompat.widget.PopupMenu
-import android.text.Editable
-import android.text.TextWatcher
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Color
 import android.graphics.drawable.ColorDrawable
-import androidx.core.content.FileProvider
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.os.Environment
+import android.os.Handler
+import android.os.Looper
+import android.provider.MediaStore
 import android.provider.OpenableColumns
+import android.text.Editable
+import android.text.TextWatcher
 import android.util.Base64
 import android.view.KeyEvent
 import android.view.LayoutInflater
@@ -28,10 +30,6 @@ import android.view.View
 import android.view.ViewGroup
 import android.view.Window
 import android.view.inputmethod.EditorInfo
-import android.os.Handler
-import android.os.Looper
-import android.widget.Button
-import java.util.Locale
 import android.widget.EditText
 import android.widget.ImageButton
 import android.widget.ImageView
@@ -40,11 +38,13 @@ import android.widget.ProgressBar
 import android.widget.SeekBar
 import android.widget.TextView
 import android.widget.Toast
-import com.google.android.material.bottomsheet.BottomSheetDialog
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
+import androidx.appcompat.widget.SwitchCompat
+import androidx.core.content.FileProvider
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
+import com.google.android.material.bottomsheet.BottomSheetDialog
 import okhttp3.*
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.MediaType.Companion.toMediaTypeOrNull
@@ -54,41 +54,51 @@ import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
+import java.io.OutputStream
 import java.net.DatagramPacket
 import java.net.DatagramSocket
-import java.net.InetAddress
-import java.net.Inet4Address
-import java.net.NetworkInterface
 import java.net.HttpURLConnection
+import java.net.Inet4Address
+import java.net.InetAddress
+import java.net.NetworkInterface
 import java.net.URL
 import java.net.URLEncoder
 import java.text.SimpleDateFormat
 import java.util.*
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
-import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 
 class MainActivity : AppCompatActivity() {
 
     private lateinit var prefs: SharedPreferences
+
+    private val authInterceptor = Interceptor { chain ->
+        val token = prefs.getString("auth_token", null)
+        val newReq = if (!token.isNullOrEmpty()) {
+            chain.request().newBuilder().header("X-Auth-Token", token).build()
+        } else {
+            chain.request()
+        }
+        chain.proceed(newReq)
+    }
+
     private val client: OkHttpClient by lazy {
         OkHttpClient.Builder()
             .connectTimeout(10, TimeUnit.SECONDS)
             .readTimeout(60, TimeUnit.SECONDS)
             .writeTimeout(60, TimeUnit.SECONDS)
-            .addInterceptor { chain ->
-                val token = prefs.getString("auth_token", null)
-                val newReq = if (!token.isNullOrEmpty()) {
-                    chain.request().newBuilder()
-                        .header("X-Auth-Token", token)
-                        .build()
-                } else {
-                    chain.request()
-                }
-                chain.proceed(newReq)
-            }
+            .addInterceptor(authInterceptor)
+            .build()
+    }
+
+    private val transferClient: OkHttpClient by lazy {
+        OkHttpClient.Builder()
+            .connectTimeout(15, TimeUnit.SECONDS)
+            .readTimeout(0, TimeUnit.SECONDS)
+            .writeTimeout(0, TimeUnit.SECONDS)
+            .addInterceptor(authInterceptor)
             .build()
     }
 
@@ -103,34 +113,49 @@ class MainActivity : AppCompatActivity() {
     private lateinit var btnSettings: ImageButton
     private lateinit var btnRefresh: ImageButton
     private lateinit var btnMore: ImageButton
+    private lateinit var btnDashboard: ImageButton
     private lateinit var tvConnectionStatus: TextView
+    private lateinit var tvHeaderVersion: TextView
+    private lateinit var layoutTelemetryStrip: View
+    private lateinit var tvTelemetrySummary: TextView
 
     private val timeFormat = SimpleDateFormat("hh:mm a", Locale.getDefault())
 
-    // Connection tracking & pending actions queue
     private var isPcConnected: Boolean = false
     private var isCheckingConnection: Boolean = false
+    private var connectedHostname: String = "PC"
     private val pendingConnectionActions = Collections.synchronizedList(mutableListOf<() -> Unit>())
     private val connectionHandler = Handler(Looper.getMainLooper())
-    private val connectionTimeoutRunnable = Runnable {
-        handleConnectionTimeout()
+    private val connectionTimeoutRunnable = Runnable { handleConnectionTimeout() }
+
+    private val telemetryHandler = Handler(Looper.getMainLooper())
+    private var isForeground = false
+    private val telemetryRunnable = object : Runnable {
+        override fun run() {
+            if (isForeground && isPcConnected) {
+                fetchHeaderTelemetry()
+            }
+            if (isForeground) {
+                telemetryHandler.postDelayed(this, 7000)
+            }
+        }
     }
 
-    // File Picker for sending documents/photos to PC
+    // Active upload calls & sequential upload queue
+    private data class UploadTask(val uri: Uri, val playLoop: Boolean)
+    private val uploadQueue = ArrayDeque<UploadTask>()
+    private var isUploadingQueueActive = false
+    private val activeTransfersCalls = Collections.synchronizedMap(mutableMapOf<String, Call>())
+    private val cancelledLocalTransfers = Collections.synchronizedSet(mutableSetOf<String>())
+
     private val filePickerLauncher = registerForActivityResult(ActivityResultContracts.GetContent()) { uri: Uri? ->
-        if (uri != null) {
-            uploadFileToPc(uri)
-        }
+        if (uri != null) enqueueUpload(uri, playLoop = false)
     }
 
-    // Video Picker for Universal Video Looper (plays immediately in loop at 16% volume)
     private val videoPickerLauncher = registerForActivityResult(ActivityResultContracts.GetContent()) { uri: Uri? ->
-        if (uri != null) {
-            uploadFileToPc(uri, playLoop = true)
-        }
+        if (uri != null) enqueueUpload(uri, playLoop = true)
     }
 
-    // Notification permission launcher for Android 13+
     private val requestNotificationPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { isGranted: Boolean ->
@@ -139,11 +164,10 @@ class MainActivity : AppCompatActivity() {
             prefs.edit().putBoolean("keep_background", true).apply()
             Toast.makeText(this, "🔄 Persistent background service started", Toast.LENGTH_SHORT).show()
         } else {
-            Toast.makeText(this, "Notification permission is required for the background service", Toast.LENGTH_LONG).show()
+            Toast.makeText(this, "Notification permission required for background service", Toast.LENGTH_LONG).show()
         }
     }
 
-    // In-app Update Installation permission launcher (Android 8+)
     private var pendingApkToInstall: File? = null
     private val installPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
@@ -157,7 +181,6 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    // Hardware volume buttons & HUD
     private var cachedPcVolume: Int = 50
     private val hudHandler = Handler(Looper.getMainLooper())
     private var hideHudRunnable: Runnable? = null
@@ -168,7 +191,6 @@ class MainActivity : AppCompatActivity() {
 
         prefs = getSharedPreferences("pc_remote_prefs", Context.MODE_PRIVATE)
 
-        // Initialize views
         rvMessages = findViewById(R.id.rvMessages)
         etCommand = findViewById(R.id.etCommand)
         btnSend = findViewById(R.id.btnSend)
@@ -178,9 +200,14 @@ class MainActivity : AppCompatActivity() {
         btnSettings = findViewById(R.id.btnSettings)
         btnRefresh = findViewById(R.id.btnRefresh)
         btnMore = findViewById(R.id.btnMore)
+        btnDashboard = findViewById(R.id.btnDashboard)
         tvConnectionStatus = findViewById(R.id.tvConnectionStatus)
+        tvHeaderVersion = findViewById(R.id.tvHeaderVersion)
+        layoutTelemetryStrip = findViewById(R.id.layoutTelemetryStrip)
+        tvTelemetrySummary = findViewById(R.id.tvTelemetrySummary)
 
-        // Setup RecyclerView
+        tvHeaderVersion.text = "v${getAppVersionName()}"
+
         adapter = ChatAdapter(
             messages = messages,
             client = client,
@@ -188,22 +215,24 @@ class MainActivity : AppCompatActivity() {
             onImageDownload = { imageUrl -> saveScreenshotToDevice(imageUrl) },
             onImageGallery = { imageUrl -> openImageInGallery(imageUrl) },
             onVolumeChanged = { newVolume -> sendVolumeUpdate(newVolume) },
-            onMuteClick = { sendCommand("mute") }
+            onMuteClick = { sendCommand("mute") },
+            onCancelTransfer = { card -> cancelTransferCard(card) }
         )
         val layoutManager = LinearLayoutManager(this)
         layoutManager.stackFromEnd = true
         rvMessages.layoutManager = layoutManager
         rvMessages.adapter = adapter
 
-        // Welcome message
-        addPcMessage(
-            "👋 Welcome to PC Controller!\n" +
-            "• 📁 Browse & download files: Tap the folder icon above.\n" +
-            "• 📸 Screen capture: Supports both displays or Display 1/2.\n" +
-            "• 📎 Send files to PC: Tap the attachment clip next to the text input."
-        )
+        loadChatHistory()
+        if (messages.isEmpty()) {
+            addPcMessage(
+                "👋 Welcome to PC Controller v${getAppVersionName()}!\n" +
+                "• ✨ Silent Windows Glass Notifications & Studio Chimes enabled.\n" +
+                "• 🖱️ Trackpad, Remote Keyboard & Media Deck ready.\n" +
+                "• 📁 Dual-Engine File Explorer (Silent SSH + Direct HTTP)."
+            )
+        }
 
-        // Button listeners
         btnSend.setOnClickListener {
             val text = etCommand.text.toString().trim()
             if (text.isNotEmpty()) {
@@ -218,25 +247,17 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        btnAttach.setOnClickListener {
-            filePickerLauncher.launch("*/*")
-        }
-
-        btnClipboard.setOnClickListener {
-            showPasteToPcDialog()
-        }
-
-        btnBrowseFiles.setOnClickListener {
-            showFileBrowserDialog()
-        }
+        btnAttach.setOnClickListener { filePickerLauncher.launch("*/*") }
+        btnClipboard.setOnClickListener { showPasteToPcDialog() }
+        btnBrowseFiles.setOnClickListener { showFileBrowserDialog() }
+        btnDashboard.setOnClickListener { openDashboardSheet() }
+        layoutTelemetryStrip.setOnClickListener { openDashboardSheet() }
 
         etCommand.setOnEditorActionListener { _, actionId, _ ->
             if (actionId == EditorInfo.IME_ACTION_SEND) {
                 btnSend.performClick()
                 true
-            } else {
-                false
-            }
+            } else false
         }
 
         btnSettings.setOnClickListener { showSettingsDialog() }
@@ -244,18 +265,20 @@ class MainActivity : AppCompatActivity() {
         btnMore.setOnClickListener { v -> showMoreMenu(v) }
         tvConnectionStatus.setOnClickListener { checkConnection(autoDiscoverOnFail = true) }
 
-        // Setup Quick Action Chips
         setupQuickChips()
-
-        // Check connection on start
         checkConnection()
-
-        // Handle incoming share if app was opened via Share Sheet
         handleIncomingShareIntent(intent)
 
-        // Keep persistent background service running if enabled
         if (prefs.getBoolean("keep_background", false)) {
             PcBackgroundService.start(this)
+        }
+    }
+
+    private fun getAppVersionName(): String {
+        return try {
+            packageManager.getPackageInfo(packageName, 0).versionName ?: "3.0.0"
+        } catch (_: Exception) {
+            "3.0.0"
         }
     }
 
@@ -267,63 +290,131 @@ class MainActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
+        isForeground = true
         if (!isPcConnected && !isCheckingConnection) {
             checkConnection(autoDiscoverOnFail = true)
         }
+        telemetryHandler.removeCallbacks(telemetryRunnable)
+        telemetryHandler.postDelayed(telemetryRunnable, 1200)
+    }
+
+    override fun onPause() {
+        super.onPause()
+        isForeground = false
+        telemetryHandler.removeCallbacks(telemetryRunnable)
+        saveChatHistory()
     }
 
     override fun onDestroy() {
         super.onDestroy()
         connectionHandler.removeCallbacks(connectionTimeoutRunnable)
+        telemetryHandler.removeCallbacks(telemetryRunnable)
     }
 
     override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
-        val isHwVolumeEnabled = prefs.getBoolean("hw_volume_control", true)
-        if (isHwVolumeEnabled) {
+        if (prefs.getBoolean("hw_volume_control", true)) {
             when (keyCode) {
-                KeyEvent.KEYCODE_VOLUME_UP -> {
-                    adjustPcVolumeDelta(+5)
-                    return true
-                }
-                KeyEvent.KEYCODE_VOLUME_DOWN -> {
-                    adjustPcVolumeDelta(-5)
-                    return true
-                }
+                KeyEvent.KEYCODE_VOLUME_UP -> { adjustPcVolumeDelta(+5); return true }
+                KeyEvent.KEYCODE_VOLUME_DOWN -> { adjustPcVolumeDelta(-5); return true }
             }
         }
         return super.onKeyDown(keyCode, event)
     }
 
     override fun onKeyUp(keyCode: Int, event: KeyEvent?): Boolean {
-        val isHwVolumeEnabled = prefs.getBoolean("hw_volume_control", true)
-        if (isHwVolumeEnabled && (keyCode == KeyEvent.KEYCODE_VOLUME_UP || keyCode == KeyEvent.KEYCODE_VOLUME_DOWN)) {
+        if (prefs.getBoolean("hw_volume_control", true) &&
+            (keyCode == KeyEvent.KEYCODE_VOLUME_UP || keyCode == KeyEvent.KEYCODE_VOLUME_DOWN)) {
             return true
         }
         return super.onKeyUp(keyCode, event)
     }
 
+    // ==========================================
+    // Persistent Timeline History
+    // ==========================================
+    private fun saveChatHistory() {
+        try {
+            val arr = JSONArray()
+            val tail = messages.takeLast(60)
+            for (m in tail) {
+                val obj = m.toJson()
+                if (obj != null) arr.put(obj)
+            }
+            prefs.edit().putString("chat_history_v3", arr.toString()).apply()
+        } catch (_: Exception) {}
+    }
+
+    private fun loadChatHistory() {
+        try {
+            val raw = prefs.getString("chat_history_v3", null) ?: return
+            val arr = JSONArray(raw)
+            for (i in 0 until arr.length()) {
+                messages.add(ChatMessage.fromJson(arr.getJSONObject(i)))
+            }
+            adapter.notifyDataSetChanged()
+            if (messages.isNotEmpty()) rvMessages.scrollToPosition(messages.size - 1)
+        } catch (_: Exception) {}
+    }
+
+    // ==========================================
+    // Header Telemetry
+    // ==========================================
+    private fun fetchHeaderTelemetry() {
+        val req = Request.Builder().url("${getBaseUrl()}/api/system/stats").get().build()
+        client.newCall(req).enqueue(object : Callback {
+            override fun onFailure(call: Call, e: IOException) {}
+            override fun onResponse(call: Call, response: Response) {
+                val body = response.body?.string() ?: ""
+                response.close()
+                try {
+                    val j = JSONObject(body)
+                    if (j.optString("status") == "success") {
+                        val host = j.optString("hostname", "PC")
+                        val cpu = j.optDouble("cpu_percent", 0.0)
+                        val ramPct = j.optInt("ram_percent", 0)
+                        val vol = j.optInt("volume", cachedPcVolume)
+                        val muted = j.optBoolean("muted", false)
+                        val batObj = j.optJSONObject("battery")
+                        cachedPcVolume = vol
+                        connectedHostname = host
+
+                        val batStr = if (batObj != null) "  •  🔋 ${batObj.optInt("percent")}%" else ""
+                        val volIcon = if (muted || vol == 0) "🔇" else "🔊"
+                        val summary = "⚡ CPU ${cpu}%  •  🧠 RAM ${ramPct}%  •  $volIcon ${vol}%$batStr"
+
+                        runOnUiThread {
+                            layoutTelemetryStrip.visibility = View.VISIBLE
+                            tvTelemetrySummary.text = summary
+                            if (isPcConnected) {
+                                tvConnectionStatus.text = "🟢 $host (${getBaseUrl()})"
+                            }
+                        }
+                    }
+                } catch (_: Exception) {}
+            }
+        })
+    }
+
+    // ==========================================
+    // Share Sheet & Sequential Upload Queue
+    // ==========================================
     private fun handleIncomingShareIntent(intent: Intent?) {
         if (intent == null) return
         val action = intent.action ?: return
-
-        // Prevent processing the same intent multiple times across screen rotations
-        if (intent.getBooleanExtra("EXTRA_SHARE_HANDLED", false)) {
-            return
-        }
+        if (intent.getBooleanExtra("EXTRA_SHARE_HANDLED", false)) return
 
         if (Intent.ACTION_SEND == action) {
-            val uri = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
+            val uri = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
             } else {
                 @Suppress("DEPRECATION")
                 intent.getParcelableExtra<Uri>(Intent.EXTRA_STREAM)
             }
-
             if (uri != null) {
                 intent.putExtra("EXTRA_SHARE_HANDLED", true)
                 runWhenConnected(description = "send shared file") {
-                    Toast.makeText(this, "🚀 Sending shared file to PC...", Toast.LENGTH_SHORT).show()
-                    uploadFileToPc(uri)
+                    Toast.makeText(this, "🚀 Sending file to PC...", Toast.LENGTH_SHORT).show()
+                    enqueueUpload(uri, playLoop = false)
                 }
             } else {
                 val sharedText = intent.getStringExtra(Intent.EXTRA_TEXT)
@@ -332,7 +423,7 @@ class MainActivity : AppCompatActivity() {
                     val trimmed = sharedText.trim()
                     runWhenConnected(description = "send shared text") {
                         if (trimmed.startsWith("http://") || trimmed.startsWith("https://")) {
-                            Toast.makeText(this, "🌐 Opening link in PC browser...", Toast.LENGTH_SHORT).show()
+                            Toast.makeText(this, "🌐 Opening link on PC...", Toast.LENGTH_SHORT).show()
                             sendCommand("open $trimmed")
                         } else {
                             val lower = trimmed.lowercase()
@@ -341,97 +432,94 @@ class MainActivity : AppCompatActivity() {
                                     lower.startsWith("mute") || lower.startsWith("sleep") || lower.startsWith("shutdown") ||
                                     lower.startsWith("hibernate") || lower.startsWith("restart") || lower.startsWith("loop") ||
                                     lower.startsWith("play ") || lower.startsWith("open ") || lower.startsWith("files")
-                            if (isKnownCmd) {
-                                sendCommand(trimmed)
-                            } else {
-                                Toast.makeText(this, "📋 Copying text to PC clipboard...", Toast.LENGTH_SHORT).show()
-                                sendClipboardToPc(trimmed)
-                            }
+                            if (isKnownCmd) sendCommand(trimmed) else sendClipboardToPc(trimmed)
                         }
                     }
                 }
             }
         } else if (Intent.ACTION_SEND_MULTIPLE == action) {
-            val uris = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
+            val uris = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM, Uri::class.java)
             } else {
                 @Suppress("DEPRECATION")
                 intent.getParcelableArrayListExtra<Uri>(Intent.EXTRA_STREAM)
             }
-
             if (!uris.isNullOrEmpty()) {
                 intent.putExtra("EXTRA_SHARE_HANDLED", true)
-                runWhenConnected(description = "send ${uris.size} shared files") {
-                    Toast.makeText(this, "🚀 Sending ${uris.size} shared files to PC...", Toast.LENGTH_SHORT).show()
-                    for (u in uris) {
-                        uploadFileToPc(u)
-                    }
+                runWhenConnected(description = "send ${uris.size} files") {
+                    Toast.makeText(this, "🚀 Queuing ${uris.size} files for PC...", Toast.LENGTH_SHORT).show()
+                    for (u in uris) enqueueUpload(u, playLoop = false)
                 }
             }
         }
     }
 
     private fun setupQuickChips() {
-        findViewById<TextView>(R.id.chipClipboardHistory)?.setOnClickListener { showClipboardHistoryDialog() }
+        findViewById<TextView>(R.id.chipTrackpad)?.setOnClickListener { openTrackpadDialog() }
         findViewById<TextView>(R.id.chipBrowseFiles)?.setOnClickListener { showFileBrowserDialog() }
-        findViewById<TextView>(R.id.chipClipboard)?.setOnClickListener { showPasteToPcDialog() }
-        findViewById<TextView>(R.id.chipScreenshotAll)?.setOnClickListener { sendCommand("screenshot all") }
-        findViewById<TextView>(R.id.chipScreenshot1)?.setOnClickListener { sendCommand("screenshot 1") }
-        findViewById<TextView>(R.id.chipScreenshot2)?.setOnClickListener { sendCommand("screenshot 2") }
-        findViewById<TextView>(R.id.chipLoopVideo)?.setOnClickListener { showLoopVideoOptionsDialog() }
-        findViewById<TextView>(R.id.chipRain)?.setOnClickListener { sendCommand("sleep rain 15min") }
-        findViewById<TextView>(R.id.chipRainMin)?.setOnClickListener { sendCommand("sleep rain 15m min") }
+        findViewById<TextView>(R.id.chipClipboardHistory)?.setOnClickListener { showClipboardHistoryDialog() }
+        findViewById<TextView>(R.id.chipScreenshotHub)?.setOnClickListener { showScreenshotHubDialog() }
         findViewById<TextView>(R.id.chipSoundSlider)?.setOnClickListener { sendCommand("sound") }
-        findViewById<TextView>(R.id.chipVol15)?.setOnClickListener { sendCommand("s 15") }
-        findViewById<TextView>(R.id.chipVol25)?.setOnClickListener { sendCommand("s 25") }
-        findViewById<TextView>(R.id.chipVol40)?.setOnClickListener { sendCommand("s 40") }
-        findViewById<TextView>(R.id.chipMute)?.setOnClickListener { sendCommand("mute") }
-        findViewById<TextView>(R.id.chipSleep)?.setOnClickListener { sendCommand("sleep") }
-        findViewById<TextView>(R.id.chipLock)?.setOnClickListener { sendCommand("lock") }
+        findViewById<TextView>(R.id.chipLoopVideo)?.setOnClickListener { showLoopVideoOptionsDialog() }
+        findViewById<TextView>(R.id.chipPowerHub)?.setOnClickListener { openDashboardSheet() }
         findViewById<TextView>(R.id.chipStatus)?.setOnClickListener { sendCommand("status") }
-        findViewById<TextView>(R.id.chipCancel)?.setOnClickListener { sendCommand("stop") }
-        findViewById<TextView>(R.id.chipRestart)?.setOnClickListener {
-            showConfirmationDialog("Restart PC", "Are you sure you want to restart the PC?") {
-                sendCommand("restart")
-            }
-        }
-        findViewById<TextView>(R.id.chipShutdown)?.setOnClickListener {
-            showConfirmationDialog("Shutdown PC", "Are you sure you want to shut down the PC?") {
-                sendCommand("shutdown")
-            }
-        }
     }
 
-    private fun showLoopVideoOptionsDialog() {
+    private fun openTrackpadDialog() {
+        TrackpadDialog(this, client, { getBaseUrl() }) { cmd -> sendCommand(cmd) }.show()
+    }
+
+    private fun openDashboardSheet() {
+        DashboardSheet(this, client, { getBaseUrl() }) { cmd -> sendCommand(cmd) }.show()
+    }
+
+    private fun showScreenshotHubDialog() {
         val options = arrayOf(
-            "📂 Select from PC Files Explorer",
-            "📤 Upload Video from Phone & Loop",
-            "🔁 Replay Last Video",
-            "⏹️ Stop Video Playback"
+            "📸 Capture All Displays",
+            "🖥️ Capture Display 1 (Primary)",
+            "🖥️ Capture Display 2 (Secondary)"
         )
         AlertDialog.Builder(this)
-            .setTitle("🎬 Universal Video Looper")
+            .setTitle("📸 Screen Capture")
             .setItems(options) { _, which ->
                 when (which) {
-                    0 -> showFileBrowserDialog()
-                    1 -> videoPickerLauncher.launch("video/*")
-                    2 -> sendCommand("loop")
-                    3 -> sendCommand("stop")
+                    0 -> sendCommand("screenshot all")
+                    1 -> sendCommand("screenshot 1")
+                    2 -> sendCommand("screenshot 2")
                 }
             }
             .setNegativeButton("Cancel", null)
             .show()
     }
 
-    private fun showConfirmationDialog(title: String, message: String, onConfirm: () -> Unit) {
+    private fun showLoopVideoOptionsDialog() {
+        val options = arrayOf(
+            "📂 Select from PC Files Explorer",
+            "📤 Upload Video from Phone & Loop",
+            "🌧️ Ambient Rain 15m (Fullscreen)",
+            "🖥️ Ambient Rain 15m (Black Desktop)",
+            "🔁 Replay Last Video",
+            "⏹️ Stop Video Playback"
+        )
         AlertDialog.Builder(this)
-            .setTitle(title)
-            .setMessage(message)
-            .setPositiveButton("Yes") { _, _ -> onConfirm() }
+            .setTitle("🎬 Video Looper & Ambient")
+            .setItems(options) { _, which ->
+                when (which) {
+                    0 -> showFileBrowserDialog()
+                    1 -> videoPickerLauncher.launch("video/*")
+                    2 -> sendCommand("sleep rain 15min")
+                    3 -> sendCommand("sleep rain 15m min")
+                    4 -> sendCommand("loop")
+                    5 -> sendCommand("stop")
+                }
+            }
             .setNegativeButton("Cancel", null)
             .show()
     }
 
+    // ==========================================
+    // Connection & Discovery
+    // ==========================================
     private fun getBaseUrl(): String {
         val ip = prefs.getString("pc_ip", "192.168.11.110") ?: "192.168.11.110"
         val port = prefs.getString("pc_port", "5050") ?: "5050"
@@ -447,18 +535,12 @@ class MainActivity : AppCompatActivity() {
             action.invoke()
             return
         }
-
-        synchronized(pendingConnectionActions) {
-            pendingConnectionActions.add(action)
-        }
-
-        Toast.makeText(this, "⏳ Waiting for PC connection to $description...", Toast.LENGTH_SHORT).show()
+        synchronized(pendingConnectionActions) { pendingConnectionActions.add(action) }
+        Toast.makeText(this, "⏳ Connecting to PC to $description...", Toast.LENGTH_SHORT).show()
         tvConnectionStatus.text = "🟡 Connecting to PC... (${getBaseUrl()})"
         tvConnectionStatus.setTextColor(Color.parseColor("#F59E0B"))
-
         connectionHandler.removeCallbacks(connectionTimeoutRunnable)
         connectionHandler.postDelayed(connectionTimeoutRunnable, timeoutMs)
-
         checkConnection(autoDiscoverOnFail = true)
     }
 
@@ -474,8 +556,8 @@ class MainActivity : AppCompatActivity() {
                 val baseUrl = getBaseUrl()
                 tvConnectionStatus.text = "🔴 Connection Timeout ($baseUrl)"
                 tvConnectionStatus.setTextColor(Color.parseColor("#EF4444"))
-                addPcMessage("⏳ Timed out waiting for PC connection ($baseUrl).\nPlease ensure server.py is running on your PC and both devices are on the same Wi-Fi network.")
-                Toast.makeText(this, "❌ Timed out waiting for PC connection", Toast.LENGTH_LONG).show()
+                addPcMessage("⏳ Timed out waiting for PC connection ($baseUrl).")
+                Toast.makeText(this, "❌ Timed out waiting for PC", Toast.LENGTH_LONG).show()
             }
         }
     }
@@ -484,7 +566,7 @@ class MainActivity : AppCompatActivity() {
         isPcConnected = true
         isCheckingConnection = false
         connectionHandler.removeCallbacks(connectionTimeoutRunnable)
-        tvConnectionStatus.text = "🟢 Connected ($baseUrl)"
+        tvConnectionStatus.text = "🟢 $connectedHostname ($baseUrl)"
         tvConnectionStatus.setTextColor(Color.parseColor("#10B981"))
 
         val actionsToRun: List<() -> Unit>
@@ -492,14 +574,10 @@ class MainActivity : AppCompatActivity() {
             actionsToRun = ArrayList(pendingConnectionActions)
             pendingConnectionActions.clear()
         }
-
         for (action in actionsToRun) {
-            try {
-                action.invoke()
-            } catch (e: Exception) {
-                e.printStackTrace()
-            }
+            try { action.invoke() } catch (e: Exception) { e.printStackTrace() }
         }
+        fetchHeaderTelemetry()
     }
 
     private fun markDisconnected(baseUrl: String, errorMessage: String? = null) {
@@ -508,33 +586,25 @@ class MainActivity : AppCompatActivity() {
         connectionHandler.removeCallbacks(connectionTimeoutRunnable)
         tvConnectionStatus.text = "🔴 Disconnected ($baseUrl)"
         tvConnectionStatus.setTextColor(Color.parseColor("#EF4444"))
+        layoutTelemetryStrip.visibility = View.GONE
 
         val hadPendingActions: Boolean
         synchronized(pendingConnectionActions) {
             hadPendingActions = pendingConnectionActions.isNotEmpty()
             pendingConnectionActions.clear()
         }
-
         if (hadPendingActions) {
-            val msg = errorMessage ?: "❌ Could not connect to PC ($baseUrl)\nEnsure server.py is running and both devices are on the same Wi-Fi network."
-            addPcMessage(msg)
+            addPcMessage(errorMessage ?: "❌ Could not connect to PC ($baseUrl).")
             Toast.makeText(this, "❌ Could not connect to PC", Toast.LENGTH_LONG).show()
         }
     }
 
-    private fun discoverPcServer(
-        onSuccess: (String) -> Unit,
-        onFailed: (() -> Unit)? = null
-    ) {
+    private fun discoverPcServer(onSuccess: (String) -> Unit, onFailed: (() -> Unit)? = null) {
         discoverySuccessCallbacks.add(onSuccess)
-        if (onFailed != null) {
-            discoveryFailedCallbacks.add(onFailed)
-        }
+        if (onFailed != null) discoveryFailedCallbacks.add(onFailed)
 
         synchronized(this) {
-            if (isDiscovering) {
-                return
-            }
+            if (isDiscovering) return
             isDiscovering = true
         }
 
@@ -547,39 +617,31 @@ class MainActivity : AppCompatActivity() {
             val port = prefs.getString("pc_port", "5050") ?: "5050"
             var foundIp: String? = null
 
-            // 1. Try Fast UDP Broadcast Discovery (~10-50ms)
             try {
                 val udpSocket = DatagramSocket()
                 udpSocket.broadcast = true
                 udpSocket.soTimeout = 1200
                 val sendData = "PC_REMOTE_DISCOVER".toByteArray()
-
-                // Broadcast to 255.255.255.255
-                val broadcastAddr = InetAddress.getByName("255.255.255.255")
-                val sendPacket = DatagramPacket(sendData, sendData.size, broadcastAddr, 5051)
-                udpSocket.send(sendPacket)
-
-                // Also send to local subnet broadcast
+                udpSocket.send(DatagramPacket(sendData, sendData.size, InetAddress.getByName("255.255.255.255"), 5051))
                 val localSubnetBroadcast = getSubnetBroadcastAddress()
                 if (localSubnetBroadcast != null) {
-                    val subPacket = DatagramPacket(sendData, sendData.size, localSubnetBroadcast, 5051)
-                    udpSocket.send(subPacket)
+                    udpSocket.send(DatagramPacket(sendData, sendData.size, localSubnetBroadcast, 5051))
                 }
-
                 val buf = ByteArray(1024)
                 val recvPacket = DatagramPacket(buf, buf.size)
                 udpSocket.receive(recvPacket)
                 val respStr = String(recvPacket.data, 0, recvPacket.length)
                 if (respStr.contains("pc-remote-controller") || respStr.contains("ready") || respStr.contains("status")) {
                     foundIp = recvPacket.address.hostAddress
+                    try {
+                        val j = JSONObject(respStr)
+                        if (j.has("hostname")) connectedHostname = j.optString("hostname", "PC")
+                    } catch (_: Exception) {}
                 }
                 udpSocket.close()
-            } catch (ignored: Exception) {}
+            } catch (_: Exception) {}
 
-            // 2. Fallback: Fast Parallel Subnet Probe (if router filters UDP broadcast)
-            if (foundIp == null) {
-                foundIp = scanSubnetForServer(port)
-            }
+            if (foundIp == null) foundIp = scanSubnetForServer(port)
 
             val successList: List<(String) -> Unit>
             val failedList: List<() -> Unit>
@@ -597,13 +659,9 @@ class MainActivity : AppCompatActivity() {
                     val newBaseUrl = "http://$foundIp:$port"
                     markConnected(newBaseUrl)
                     Toast.makeText(this@MainActivity, "🔍 Found PC: $foundIp", Toast.LENGTH_SHORT).show()
-                    for (cb in successList) {
-                        try { cb.invoke(foundIp) } catch (e: Exception) { e.printStackTrace() }
-                    }
+                    for (cb in successList) try { cb.invoke(foundIp) } catch (_: Exception) {}
                 } else {
-                    for (cb in failedList) {
-                        try { cb.invoke() } catch (e: Exception) { e.printStackTrace() }
-                    }
+                    for (cb in failedList) try { cb.invoke() } catch (_: Exception) {}
                 }
             }
         }.start()
@@ -613,14 +671,13 @@ class MainActivity : AppCompatActivity() {
         try {
             val interfaces = NetworkInterface.getNetworkInterfaces()
             while (interfaces.hasMoreElements()) {
-                val networkInterface = interfaces.nextElement()
-                if (networkInterface.isLoopback || !networkInterface.isUp) continue
-                for (interfaceAddress in networkInterface.interfaceAddresses) {
-                    val broadcast = interfaceAddress.broadcast
-                    if (broadcast != null) return broadcast
+                val ni = interfaces.nextElement()
+                if (ni.isLoopback || !ni.isUp) continue
+                for (ia in ni.interfaceAddresses) {
+                    if (ia.broadcast != null) return ia.broadcast
                 }
             }
-        } catch (ignored: Exception) {}
+        } catch (_: Exception) {}
         return null
     }
 
@@ -628,9 +685,9 @@ class MainActivity : AppCompatActivity() {
         try {
             val interfaces = NetworkInterface.getNetworkInterfaces()
             while (interfaces.hasMoreElements()) {
-                val networkInterface = interfaces.nextElement()
-                if (networkInterface.isLoopback || !networkInterface.isUp) continue
-                val addrs = networkInterface.inetAddresses
+                val ni = interfaces.nextElement()
+                if (ni.isLoopback || !ni.isUp) continue
+                val addrs = ni.inetAddresses
                 while (addrs.hasMoreElements()) {
                     val addr = addrs.nextElement()
                     if (!addr.isLoopbackAddress && addr is Inet4Address) {
@@ -641,7 +698,7 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
             }
-        } catch (ignored: Exception) {}
+        } catch (_: Exception) {}
         return null
     }
 
@@ -657,12 +714,10 @@ class MainActivity : AppCompatActivity() {
             if (!currentConfiguredIp.isNullOrEmpty() && currentConfiguredIp.startsWith(prefix)) {
                 candidateIps.add(currentConfiguredIp)
             }
-            // Add priority range (common DHCP leases)
-            for (i in 100..125) {
+            for (i in 100..130) {
                 val ip = "$prefix$i"
                 if (!candidateIps.contains(ip) && ip != phoneIp) candidateIps.add(ip)
             }
-            // Add remaining subnet range
             for (i in 1..254) {
                 val ip = "$prefix$i"
                 if (!candidateIps.contains(ip) && ip != phoneIp) candidateIps.add(ip)
@@ -670,46 +725,42 @@ class MainActivity : AppCompatActivity() {
 
             val found = AtomicReference<String?>(null)
             val executor = Executors.newFixedThreadPool(25)
-
             for (ip in candidateIps) {
                 if (found.get() != null) break
                 executor.execute {
                     if (found.get() != null) return@execute
-                    if (pingServerCandidate(ip, port)) {
-                        found.compareAndSet(null, ip)
-                    }
+                    if (pingServerCandidate(ip, port)) found.compareAndSet(null, ip)
                 }
             }
-
             executor.shutdown()
             executor.awaitTermination(3, TimeUnit.SECONDS)
             executor.shutdownNow()
-
             return found.get()
-        } catch (ignored: Exception) {
+        } catch (_: Exception) {
             return null
         }
     }
 
     private fun pingServerCandidate(ip: String, port: String): Boolean {
         try {
-            val url = URL("http://$ip:$port/ping")
-            val conn = url.openConnection() as HttpURLConnection
+            val conn = URL("http://$ip:$port/ping").openConnection() as HttpURLConnection
             conn.connectTimeout = 400
             conn.readTimeout = 400
             conn.requestMethod = "GET"
             conn.instanceFollowRedirects = false
-            val code = conn.responseCode
-            if (code == 200) {
+            if (conn.responseCode == 200) {
                 val text = conn.inputStream.bufferedReader().use { it.readText() }
                 conn.disconnect()
-                return text.contains("status") || text.contains("success") || text.contains("online") || text.contains("ok")
+                return text.contains("status") || text.contains("success")
             }
             conn.disconnect()
-        } catch (ignored: Exception) {}
+        } catch (_: Exception) {}
         return false
     }
 
+    // ==========================================
+    // Device Pairing
+    // ==========================================
     private fun getOrCreateDeviceId(): String {
         var devId = prefs.getString("device_id", null)
         if (devId.isNullOrEmpty()) {
@@ -722,11 +773,7 @@ class MainActivity : AppCompatActivity() {
     private fun getDeviceName(): String {
         val manufacturer = Build.MANUFACTURER.replaceFirstChar { it.uppercase() }
         val model = Build.MODEL
-        return if (model.startsWith(manufacturer, ignoreCase = true)) {
-            model
-        } else {
-            "$manufacturer $model"
-        }
+        return if (model.startsWith(manufacturer, ignoreCase = true)) model else "$manufacturer $model"
     }
 
     private var pairingDialog: AlertDialog? = null
@@ -736,46 +783,40 @@ class MainActivity : AppCompatActivity() {
     private fun startDevicePairingFlow() {
         if (isFinishing || isDestroyed) return
         pairingDialog?.dismiss()
-
         val baseUrl = getBaseUrl()
         val deviceId = getOrCreateDeviceId()
         val deviceName = getDeviceName()
-
         isPairingCancelled = false
 
-        val builder = AlertDialog.Builder(this)
-        builder.setTitle("🛡️ PC Pairing Authorization")
-        builder.setMessage(
-            "First-Time Connection Request:\n\n" +
-            "📱 Device: $deviceName\n" +
-            "🌐 PC Address: $baseUrl\n\n" +
-            "A confirmation window has popped up on your computer screen.\n\n" +
-            "👉 Please click 'Yes' on your PC to authorize this phone."
-        )
-        builder.setCancelable(false)
-        builder.setNegativeButton("Cancel") { dialog, _ ->
-            isPairingCancelled = true
-            pairingHandler.removeCallbacksAndMessages(null)
-            dialog.dismiss()
-            tvConnectionStatus.text = "🔒 Pairing Cancelled"
-            tvConnectionStatus.setTextColor(Color.parseColor("#F59E0B"))
-        }
-
-        pairingDialog = builder.create()
+        pairingDialog = AlertDialog.Builder(this)
+            .setTitle("🛡️ PC Pairing Authorization")
+            .setMessage(
+                "First-Time Connection Request:\n\n" +
+                "📱 Device: $deviceName\n" +
+                "🌐 PC Address: $baseUrl\n\n" +
+                "A sleek confirmation prompt has appeared on your PC.\nClick 'Allow Device' on Windows to pair."
+            )
+            .setCancelable(false)
+            .setNegativeButton("Cancel") { dialog, _ ->
+                isPairingCancelled = true
+                pairingHandler.removeCallbacksAndMessages(null)
+                dialog.dismiss()
+                tvConnectionStatus.text = "🔒 Pairing Cancelled"
+                tvConnectionStatus.setTextColor(Color.parseColor("#F59E0B"))
+            }
+            .create()
         pairingDialog?.show()
 
         val jsonPayload = JSONObject().apply {
             put("device_id", deviceId)
             put("device_name", deviceName)
         }.toString()
-
-        val body = jsonPayload.toRequestBody("application/json; charset=utf-8".toMediaType())
-        val request = Request.Builder()
+        val req = Request.Builder()
             .url("$baseUrl/api/auth/pair_request")
-            .post(body)
+            .post(jsonPayload.toRequestBody("application/json; charset=utf-8".toMediaType()))
             .build()
 
-        client.newCall(request).enqueue(object : Callback {
+        client.newCall(req).enqueue(object : Callback {
             override fun onFailure(call: Call, e: IOException) {
                 runOnUiThread {
                     if (!isPairingCancelled) {
@@ -786,22 +827,17 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
             }
-
             override fun onResponse(call: Call, response: Response) {
                 val respStr = response.body?.string() ?: ""
                 response.close()
                 try {
                     val json = JSONObject(respStr)
-                    val status = json.optString("status")
-                    if (status == "approved") {
-                        val token = json.getString("auth_token")
-                        runOnUiThread {
-                            onPairingApproved(token)
-                        }
+                    if (json.optString("status") == "approved") {
+                        runOnUiThread { onPairingApproved(json.getString("auth_token")) }
                     } else {
                         startPollingPairStatus(baseUrl, deviceId, 0)
                     }
-                } catch (e: Exception) {
+                } catch (_: Exception) {
                     startPollingPairStatus(baseUrl, deviceId, 0)
                 }
             }
@@ -809,53 +845,38 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun startPollingPairStatus(baseUrl: String, deviceId: String, attempt: Int) {
-        if (isPairingCancelled || attempt > 40) {
-            if (attempt > 40) {
+        if (isPairingCancelled || attempt > 42) {
+            if (attempt > 42) {
                 runOnUiThread {
                     pairingDialog?.dismiss()
-                    Toast.makeText(this@MainActivity, "⏳ Pairing request timed out on PC", Toast.LENGTH_LONG).show()
+                    Toast.makeText(this@MainActivity, "⏳ Pairing timed out on PC", Toast.LENGTH_LONG).show()
                     tvConnectionStatus.text = "⏳ Pairing Timed Out"
                     tvConnectionStatus.setTextColor(Color.parseColor("#F59E0B"))
                 }
             }
             return
         }
-
         pairingHandler.postDelayed({
             if (isPairingCancelled) return@postDelayed
-
-            val req = Request.Builder()
-                .url("$baseUrl/api/auth/pair_status?device_id=$deviceId")
-                .get()
-                .build()
-
+            val req = Request.Builder().url("$baseUrl/api/auth/pair_status?device_id=$deviceId").get().build()
             client.newCall(req).enqueue(object : Callback {
-                override fun onFailure(call: Call, e: IOException) {
-                    startPollingPairStatus(baseUrl, deviceId, attempt + 1)
-                }
-
+                override fun onFailure(call: Call, e: IOException) = startPollingPairStatus(baseUrl, deviceId, attempt + 1)
                 override fun onResponse(call: Call, response: Response) {
                     val str = response.body?.string() ?: ""
                     response.close()
                     try {
                         val json = JSONObject(str)
-                        val status = json.optString("status")
-                        if (status == "approved") {
-                            val token = json.getString("auth_token")
-                            runOnUiThread {
-                                onPairingApproved(token)
-                            }
-                        } else if (status == "rejected") {
-                            runOnUiThread {
+                        when (json.optString("status")) {
+                            "approved" -> runOnUiThread { onPairingApproved(json.getString("auth_token")) }
+                            "rejected" -> runOnUiThread {
                                 pairingDialog?.dismiss()
-                                Toast.makeText(this@MainActivity, "❌ Pairing was declined on PC", Toast.LENGTH_LONG).show()
+                                Toast.makeText(this@MainActivity, "❌ Pairing declined on PC", Toast.LENGTH_LONG).show()
                                 tvConnectionStatus.text = "❌ Pairing Declined"
                                 tvConnectionStatus.setTextColor(Color.parseColor("#EF4444"))
                             }
-                        } else {
-                            startPollingPairStatus(baseUrl, deviceId, attempt + 1)
+                            else -> startPollingPairStatus(baseUrl, deviceId, attempt + 1)
                         }
-                    } catch (e: Exception) {
+                    } catch (_: Exception) {
                         startPollingPairStatus(baseUrl, deviceId, attempt + 1)
                     }
                 }
@@ -875,37 +896,29 @@ class MainActivity : AppCompatActivity() {
         isCheckingConnection = true
         tvConnectionStatus.text = "🟡 Checking... ($baseUrl)"
         tvConnectionStatus.setTextColor(Color.parseColor("#F59E0B"))
-
         val authToken = prefs.getString("auth_token", null)
 
-        val request = Request.Builder()
-            .url("$baseUrl/ping")
-            .get()
-            .build()
-
-        client.newCall(request).enqueue(object : Callback {
+        val req = Request.Builder().url("$baseUrl/ping").get().build()
+        client.newCall(req).enqueue(object : Callback {
             override fun onFailure(call: Call, e: IOException) {
                 runOnUiThread {
                     if (autoDiscoverOnFail) {
-                        discoverPcServer(
-                            onSuccess = {
-                                checkConnection(autoDiscoverOnFail = false)
-                            },
-                            onFailed = {
-                                markDisconnected(baseUrl)
-                            }
-                        )
+                        discoverPcServer(onSuccess = { checkConnection(autoDiscoverOnFail = false) }, onFailed = { markDisconnected(baseUrl) })
                     } else {
                         markDisconnected(baseUrl)
                     }
                 }
             }
-
             override fun onResponse(call: Call, response: Response) {
-                val successful = response.isSuccessful
+                val ok = response.isSuccessful
+                val body = response.body?.string() ?: ""
                 response.close()
+                try {
+                    val j = JSONObject(body)
+                    if (j.has("hostname")) connectedHostname = j.optString("hostname", "PC")
+                } catch (_: Exception) {}
                 runOnUiThread {
-                    if (successful) {
+                    if (ok) {
                         if (authToken.isNullOrEmpty()) {
                             isCheckingConnection = false
                             isPcConnected = false
@@ -924,18 +937,9 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun verifyAuthentication(baseUrl: String) {
-        val req = Request.Builder()
-            .url("$baseUrl/api/volume")
-            .get()
-            .build()
-
+        val req = Request.Builder().url("$baseUrl/api/volume").get().build()
         client.newCall(req).enqueue(object : Callback {
-            override fun onFailure(call: Call, e: IOException) {
-                runOnUiThread {
-                    markConnected(baseUrl)
-                }
-            }
-
+            override fun onFailure(call: Call, e: IOException) { runOnUiThread { markConnected(baseUrl) } }
             override fun onResponse(call: Call, response: Response) {
                 val code = response.code
                 response.close()
@@ -956,41 +960,31 @@ class MainActivity : AppCompatActivity() {
         })
     }
 
+    // ==========================================
+    // Commands Execution
+    // ==========================================
     private fun sendCommand(command: String, isRetry: Boolean = false) {
-        if (!isRetry) {
-            addUserMessage(command)
-        }
-
+        if (!isRetry) addUserMessage(command)
         val baseUrl = getBaseUrl()
-        val jsonMediaType = "application/json; charset=utf-8".toMediaType()
-        val jsonPayload = JSONObject().apply {
-            put("command", command)
-        }.toString()
-
-        val requestBody = jsonPayload.toRequestBody(jsonMediaType)
+        val jsonPayload = JSONObject().put("command", command).toString()
         val request = Request.Builder()
             .url("$baseUrl/command")
-            .post(requestBody)
+            .post(jsonPayload.toRequestBody("application/json; charset=utf-8".toMediaType()))
             .build()
 
         client.newCall(request).enqueue(object : Callback {
             override fun onFailure(call: Call, e: IOException) {
                 runOnUiThread {
                     if (!isRetry) {
-                        // Automatically discover PC and retry execution!
-                        tvConnectionStatus.text = "🟡 Auto-discovering PC in network..."
-                        tvConnectionStatus.setTextColor(Color.parseColor("#F59E0B"))
                         discoverPcServer(
-                            onSuccess = {
-                                sendCommand(command, isRetry = true)
-                            },
+                            onSuccess = { sendCommand(command, isRetry = true) },
                             onFailed = {
-                                addPcMessage("❌ Could not connect to PC ($baseUrl)\nNetwork scan completed with no response.\nEnsure server.py is running on your PC and both devices are on the same Wi-Fi network.")
+                                addPcMessage("❌ Could not connect to PC ($baseUrl).")
                                 markDisconnected(baseUrl)
                             }
                         )
                     } else {
-                        addPcMessage("❌ Could not connect to PC ($baseUrl)\nEnsure the server is running and connected to Wi-Fi.")
+                        addPcMessage("❌ Could not connect to PC ($baseUrl).")
                         markDisconnected(baseUrl)
                     }
                 }
@@ -998,18 +992,17 @@ class MainActivity : AppCompatActivity() {
 
             override fun onResponse(call: Call, response: Response) {
                 val body = response.body?.string() ?: ""
+                response.close()
                 var reply = body
                 var imageUrl: String? = null
                 var isVolumeControl = false
                 var volumeLevel = 50
                 val cmdClean = command.trim().lowercase()
                 val isSoundCmd = cmdClean in listOf("sound", "vol", "volume", "صوت", "s", "mute", "كتم") ||
-                                cmdClean.startsWith("sound") || cmdClean.startsWith("vol") || cmdClean.startsWith("s ")
+                        cmdClean.startsWith("sound") || cmdClean.startsWith("vol") || cmdClean.startsWith("s ")
                 try {
                     val json = JSONObject(body)
-                    if (json.has("message")) {
-                        reply = json.getString("message")
-                    }
+                    if (json.has("message")) reply = json.getString("message")
                     if (json.has("image_url")) {
                         val path = json.getString("image_url")
                         imageUrl = if (path.startsWith("http")) path else "$baseUrl$path"
@@ -1019,334 +1012,226 @@ class MainActivity : AppCompatActivity() {
                         volumeLevel = json.optInt("volume", 50)
                         cachedPcVolume = volumeLevel
                     }
-                } catch (ignored: Exception) {
-                    if (isSoundCmd) {
-                        isVolumeControl = true
-                    }
+                } catch (_: Exception) {
+                    if (isSoundCmd) isVolumeControl = true
                 }
 
                 runOnUiThread {
                     markConnected(baseUrl)
                     addPcMessage(
-                        if (reply.isNotEmpty()) reply else "✅ Command received successfully.",
+                        if (reply.isNotEmpty()) reply else "✅ Command executed.",
                         imageUrl = imageUrl,
                         isVolumeControl = isVolumeControl,
                         volumeLevel = volumeLevel
                     )
-
-                    if (isVolumeControl) {
-                        showVolumeBottomSheet(volumeLevel)
-                    }
+                    if (isVolumeControl) showVolumeBottomSheet(volumeLevel)
                 }
             }
         })
     }
 
-    private fun uploadFileToPc(uri: Uri, playLoop: Boolean = false, isRetry: Boolean = false) {
+    // ==========================================
+    // Upload Phone -> PC (Sequential Queue + Live Progress Card)
+    // ==========================================
+    private fun enqueueUpload(uri: Uri, playLoop: Boolean = false) {
+        synchronized(uploadQueue) {
+            uploadQueue.addLast(UploadTask(uri, playLoop))
+            if (isUploadingQueueActive) return
+            isUploadingQueueActive = true
+        }
+        processNextUpload()
+    }
+
+    private fun processNextUpload() {
+        val nextTask: UploadTask? = synchronized(uploadQueue) {
+            if (uploadQueue.isEmpty()) {
+                isUploadingQueueActive = false
+                null
+            } else {
+                uploadQueue.removeFirst()
+            }
+        }
+        if (nextTask == null) return
+        uploadFileToPc(nextTask.uri, nextTask.playLoop, isRetry = false) {
+            processNextUpload()
+        }
+    }
+
+    private fun uploadFileToPc(uri: Uri, playLoop: Boolean = false, isRetry: Boolean = false, onComplete: () -> Unit) {
         var fileName = "file_${System.currentTimeMillis()}"
         var fileSize: Long = 0
-
         try {
             contentResolver.query(uri, null, null, null, null)?.use { cursor ->
                 val nameIndex = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
                 val sizeIndex = cursor.getColumnIndex(OpenableColumns.SIZE)
                 if (cursor.moveToFirst()) {
-                    if (nameIndex != -1) {
-                        fileName = cursor.getString(nameIndex) ?: fileName
-                    }
-                    if (sizeIndex != -1) {
-                        fileSize = cursor.getLong(sizeIndex)
-                    }
+                    if (nameIndex != -1) fileName = cursor.getString(nameIndex) ?: fileName
+                    if (sizeIndex != -1) fileSize = cursor.getLong(sizeIndex)
                 }
             }
-        } catch (e: Exception) {
-            e.printStackTrace()
-        }
+        } catch (_: Exception) {}
 
         val sizeFormatted = formatFileSize(fileSize)
+        val localCardId = UUID.randomUUID().toString()
         if (!isRetry) {
-            if (playLoop) {
-                addUserMessage("🎬 Uploading & Looping: $fileName ($sizeFormatted)")
-            } else {
-                addUserMessage("📎 Sending: $fileName ($sizeFormatted)")
-            }
+            addUserMessage(if (playLoop) "🎬 Uploading & Looping: $fileName ($sizeFormatted)" else "📎 Sending: $fileName ($sizeFormatted)")
         }
+
+        val card = ChatMessage(
+            message = "",
+            isUser = false,
+            time = timeFormat.format(Date()),
+            id = localCardId,
+            isTransferCard = true,
+            transferJobId = localCardId,
+            transferTitle = "📤 Uploading $fileName",
+            transferDetail = "0 B / $sizeFormatted",
+            transferProgress = 0,
+            transferBadge = "0%",
+            transferCanCancel = true,
+            transferState = "running"
+        )
+        runOnUiThread { addOrUpdateTransferCard(card) }
 
         val baseUrl = getBaseUrl()
         val encodedName = Base64.encodeToString(fileName.toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
+        val startMs = System.currentTimeMillis()
+        var lastUiMs = 0L
 
         val requestBody = object : RequestBody() {
             override fun contentType(): MediaType? = "application/octet-stream".toMediaTypeOrNull()
             override fun contentLength(): Long = if (fileSize > 0) fileSize else -1L
             override fun writeTo(sink: okio.BufferedSink) {
                 contentResolver.openInputStream(uri)?.use { inputStream ->
-                    val buffer = ByteArray(32768)
+                    val buffer = ByteArray(131072)
                     var bytesRead: Int
+                    var totalSent = 0L
                     while (inputStream.read(buffer).also { bytesRead = it } != -1) {
+                        if (cancelledLocalTransfers.contains(localCardId)) {
+                            throw IOException("Cancelled by user")
+                        }
                         sink.write(buffer, 0, bytesRead)
+                        totalSent += bytesRead
+                        val now = System.currentTimeMillis()
+                        if (now - lastUiMs >= 120 || totalSent == fileSize) {
+                            lastUiMs = now
+                            val pct = if (fileSize > 0) ((totalSent * 100) / fileSize).toInt().coerceIn(0, 100) else -1
+                            val elapsedSec = ((now - startMs) / 1000.0).coerceAtLeast(0.05)
+                            val spd = formatFileSize((totalSent / elapsedSec).toLong()) + "/s"
+                            val detail = "${formatFileSize(totalSent)} / $sizeFormatted • $spd"
+                            runOnUiThread {
+                                updateTransferCard(localCardId, detail = detail, progress = pct, badge = if (pct >= 0) "$pct%" else "...")
+                            }
+                        }
                     }
                 }
             }
         }
 
-        val requestBuilder = Request.Builder()
+        val reqBuilder = Request.Builder()
             .url("$baseUrl/upload")
             .header("X-Filename-B64", encodedName)
             .post(requestBody)
+        if (playLoop) reqBuilder.header("X-Play-Loop", "true")
 
-        if (playLoop) {
-            requestBuilder.header("X-Play-Loop", "true")
-        }
+        val call = transferClient.newCall(reqBuilder.build())
+        activeTransfersCalls[localCardId] = call
 
-        val request = requestBuilder.build()
-
-        client.newCall(request).enqueue(object : Callback {
+        call.enqueue(object : Callback {
             override fun onFailure(call: Call, e: IOException) {
+                activeTransfersCalls.remove(localCardId)
+                val wasCancelled = call.isCanceled() || cancelledLocalTransfers.remove(localCardId)
                 runOnUiThread {
-                    if (!isRetry) {
-                        tvConnectionStatus.text = "🟡 Auto-discovering PC in network..."
-                        tvConnectionStatus.setTextColor(Color.parseColor("#F59E0B"))
+                    if (wasCancelled) {
+                        updateTransferCard(localCardId, detail = "Upload cancelled", progress = 0, badge = "Cancelled", canCancel = false, state = "cancelled")
+                        onComplete()
+                    } else if (!isRetry) {
                         discoverPcServer(
-                            onSuccess = {
-                                uploadFileToPc(uri, playLoop, isRetry = true)
-                            },
+                            onSuccess = { uploadFileToPc(uri, playLoop, isRetry = true, onComplete = onComplete) },
                             onFailed = {
-                                addPcMessage("❌ Failed to send file to PC ($baseUrl): ${e.message}\nEnsure server.py is running and both devices are on the same Wi-Fi network.")
+                                updateTransferCard(localCardId, detail = "Failed: ${e.message}", progress = 0, badge = "Failed", canCancel = false, state = "failed")
                                 markDisconnected(baseUrl)
+                                onComplete()
                             }
                         )
                     } else {
-                        addPcMessage("❌ Failed to send file to PC: ${e.message}")
+                        updateTransferCard(localCardId, detail = "Failed: ${e.message}", progress = 0, badge = "Failed", canCancel = false, state = "failed")
                         markDisconnected(baseUrl)
+                        onComplete()
                     }
                 }
             }
 
             override fun onResponse(call: Call, response: Response) {
+                activeTransfersCalls.remove(localCardId)
                 val body = response.body?.string() ?: ""
-                var reply = body
+                val ok = response.isSuccessful
+                response.close()
+                var detailMsg = "Saved to PC Downloads ($sizeFormatted)"
                 try {
                     val json = JSONObject(body)
-                    if (json.has("message")) {
-                        reply = json.getString("message")
-                    }
-                } catch (ignored: Exception) {
-                }
-
+                    if (json.has("message")) detailMsg = json.getString("message")
+                } catch (_: Exception) {}
                 runOnUiThread {
                     markConnected(baseUrl)
-                    addPcMessage(if (reply.isNotEmpty()) reply else "✅ File received successfully in PC Downloads!")
+                    if (ok) {
+                        updateTransferCard(localCardId, detail = detailMsg, progress = 100, badge = "Saved ✅", canCancel = false, state = "completed")
+                    } else {
+                        updateTransferCard(localCardId, detail = detailMsg, progress = 0, badge = "Failed", canCancel = false, state = "failed")
+                    }
+                    onComplete()
                 }
             }
         })
     }
 
-    private fun showFullscreenImage(imageUrl: String) {
-        val dialog = Dialog(this, android.R.style.Theme_Black_NoTitleBar_Fullscreen)
-        dialog.requestWindowFeature(Window.FEATURE_NO_TITLE)
-        dialog.setContentView(R.layout.dialog_image_preview)
-
-        val ivFullImage = dialog.findViewById<ImageView>(R.id.ivFullImage)
-        val pbLoading = dialog.findViewById<ProgressBar>(R.id.pbLoading)
-        val btnClose = dialog.findViewById<ImageButton>(R.id.btnClose)
-        val btnOpenGallery = dialog.findViewById<TextView>(R.id.btnOpenGallery)
-        val btnDownloadImage = dialog.findViewById<TextView>(R.id.btnDownloadImage)
-        val btnShareImage = dialog.findViewById<TextView>(R.id.btnShareImage)
-
-        val zoomListener = ZoomTouchListener(ivFullImage)
-        ivFullImage.setOnTouchListener(zoomListener)
-
-        btnClose.setOnClickListener { dialog.dismiss() }
-        btnDownloadImage.setOnClickListener { saveScreenshotToDevice(imageUrl) }
-        btnOpenGallery.setOnClickListener { openImageInGallery(imageUrl) }
-        btnShareImage.setOnClickListener { shareScreenshotImage(imageUrl) }
-
-        pbLoading.visibility = View.VISIBLE
-
-        val cached = ChatAdapter.imageMemoryCache.get(imageUrl)
-        if (cached != null) {
-            ivFullImage.setImageBitmap(cached)
-            pbLoading.visibility = View.GONE
-            ivFullImage.post { zoomListener.resetZoom() }
-        } else {
-            val req = Request.Builder().url(imageUrl).build()
+    private fun cancelTransferCard(card: ChatMessage) {
+        val id = card.id
+        cancelledLocalTransfers.add(id)
+        activeTransfersCalls[id]?.cancel()
+        val jobId = card.transferJobId
+        if (!jobId.isNullOrEmpty() && jobId != id) {
+            val req = Request.Builder()
+                .url("${getBaseUrl()}/api/transfers/cancel")
+                .post(JSONObject().put("job_id", jobId).toString().toRequestBody("application/json".toMediaType()))
+                .build()
             client.newCall(req).enqueue(object : Callback {
-                override fun onFailure(call: Call, e: IOException) {
-                    runOnUiThread { pbLoading.visibility = View.GONE }
-                }
-
-                override fun onResponse(call: Call, response: Response) {
-                    if (response.isSuccessful) {
-                        val bytes = response.body?.bytes()
-                        response.close()
-                        if (bytes != null) {
-                            val bitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
-                            if (bitmap != null) {
-                                ChatAdapter.imageMemoryCache.put(imageUrl, bitmap)
-                                runOnUiThread {
-                                    pbLoading.visibility = View.GONE
-                                    ivFullImage.setImageBitmap(bitmap)
-                                    ivFullImage.post { zoomListener.resetZoom() }
-                                }
-                                return
-                            }
-                        }
-                    }
-                    runOnUiThread { pbLoading.visibility = View.GONE }
-                }
+                override fun onFailure(call: Call, e: IOException) {}
+                override fun onResponse(call: Call, response: Response) { response.close() }
             })
         }
-
-        dialog.show()
+        updateTransferCard(id, detail = "Cancelled by user", progress = 0, badge = "Cancelled", canCancel = false, state = "cancelled")
     }
 
-    private fun saveScreenshotToDevice(imageUrl: String, onFinished: ((File?) -> Unit)? = null) {
-        Toast.makeText(this, "⏳ Saving screenshot...", Toast.LENGTH_SHORT).show()
-        val filename = "Screenshot_${SimpleDateFormat("yyyyMMdd_HHmmss", Locale.getDefault()).format(Date())}.jpg"
-        val downloadsDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
-        if (!downloadsDir.exists()) downloadsDir.mkdirs()
-        val targetFile = File(downloadsDir, filename)
-
-        val cachedBitmap = ChatAdapter.imageMemoryCache.get(imageUrl)
-        if (cachedBitmap != null) {
-            try {
-                FileOutputStream(targetFile).use { out ->
-                    cachedBitmap.compress(Bitmap.CompressFormat.JPEG, 95, out)
-                }
-                android.media.MediaScannerConnection.scanFile(this, arrayOf(targetFile.absolutePath), arrayOf("image/jpeg"), null)
-                Toast.makeText(this, "✅ Screenshot saved to Downloads folder!", Toast.LENGTH_LONG).show()
-                onFinished?.invoke(targetFile)
-                return
-            } catch (e: Exception) {
-                e.printStackTrace()
-            }
-        }
-
-        val req = Request.Builder().url(imageUrl).build()
-        client.newCall(req).enqueue(object : Callback {
-            override fun onFailure(call: Call, e: IOException) {
-                runOnUiThread {
-                    Toast.makeText(this@MainActivity, "❌ Failed to save image: ${e.message}", Toast.LENGTH_SHORT).show()
-                    onFinished?.invoke(null)
-                }
-            }
-
-            override fun onResponse(call: Call, response: Response) {
-                if (response.isSuccessful) {
-                    response.body?.byteStream()?.use { input ->
-                        FileOutputStream(targetFile).use { output ->
-                            input.copyTo(output)
-                        }
-                    }
-                    android.media.MediaScannerConnection.scanFile(this@MainActivity, arrayOf(targetFile.absolutePath), arrayOf("image/jpeg"), null)
-                    runOnUiThread {
-                        Toast.makeText(this@MainActivity, "✅ Screenshot saved to Downloads folder successfully!", Toast.LENGTH_LONG).show()
-                        onFinished?.invoke(targetFile)
-                    }
-                } else {
-                    runOnUiThread {
-                        Toast.makeText(this@MainActivity, "❌ Failed to save image", Toast.LENGTH_SHORT).show()
-                        onFinished?.invoke(null)
-                    }
-                }
-            }
-        })
+    private fun addOrUpdateTransferCard(card: ChatMessage) {
+        messages.add(card)
+        adapter.notifyItemInserted(messages.size - 1)
+        rvMessages.smoothScrollToPosition(messages.size - 1)
     }
 
-    private fun openImageInGallery(imageUrl: String) {
-        val cacheFile = File(cacheDir, "preview_screenshot.jpg")
-        val cachedBitmap = ChatAdapter.imageMemoryCache.get(imageUrl)
-        if (cachedBitmap != null) {
-            try {
-                FileOutputStream(cacheFile).use { out ->
-                    cachedBitmap.compress(Bitmap.CompressFormat.JPEG, 95, out)
-                }
-                launchGalleryIntent(cacheFile)
-                return
-            } catch (e: Exception) {
-                e.printStackTrace()
-            }
-        }
-
-        Toast.makeText(this, "⏳ Opening gallery...", Toast.LENGTH_SHORT).show()
-        val req = Request.Builder().url(imageUrl).build()
-        client.newCall(req).enqueue(object : Callback {
-            override fun onFailure(call: Call, e: IOException) {
-                runOnUiThread {
-                    Toast.makeText(this@MainActivity, "❌ Failed to fetch image", Toast.LENGTH_SHORT).show()
-                }
-            }
-
-            override fun onResponse(call: Call, response: Response) {
-                if (response.isSuccessful) {
-                    response.body?.byteStream()?.use { input ->
-                        FileOutputStream(cacheFile).use { output ->
-                            input.copyTo(output)
-                        }
-                    }
-                    runOnUiThread { launchGalleryIntent(cacheFile) }
-                }
-            }
-        })
-    }
-
-    private fun launchGalleryIntent(file: File) {
-        try {
-            val uri = FileProvider.getUriForFile(
-                this,
-                "${packageName}.provider",
-                file
-            )
-            val intent = Intent(Intent.ACTION_VIEW).apply {
-                setDataAndType(uri, "image/*")
-                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            }
-            startActivity(Intent.createChooser(intent, "Open in Gallery"))
-        } catch (e: Exception) {
-            Toast.makeText(this, "❌ Could not open gallery app: ${e.message}", Toast.LENGTH_SHORT).show()
-        }
-    }
-
-    private fun shareScreenshotImage(imageUrl: String) {
-        val cacheFile = File(cacheDir, "share_screenshot.jpg")
-        val cachedBitmap = ChatAdapter.imageMemoryCache.get(imageUrl)
-        if (cachedBitmap != null) {
-            try {
-                FileOutputStream(cacheFile).use { out ->
-                    cachedBitmap.compress(Bitmap.CompressFormat.JPEG, 95, out)
-                }
-                launchShareIntent(cacheFile)
-                return
-            } catch (e: Exception) {
-                e.printStackTrace()
-            }
-        }
-        saveScreenshotToDevice(imageUrl) { file ->
-            if (file != null) launchShareIntent(file)
-        }
-    }
-
-    private fun launchShareIntent(file: File) {
-        try {
-            val uri = FileProvider.getUriForFile(
-                this,
-                "${packageName}.provider",
-                file
-            )
-            val intent = Intent(Intent.ACTION_SEND).apply {
-                type = "image/*"
-                putExtra(Intent.EXTRA_STREAM, uri)
-                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-            }
-            startActivity(Intent.createChooser(intent, "Share Screenshot"))
-        } catch (e: Exception) {
-            Toast.makeText(this, "❌ Could not share image: ${e.message}", Toast.LENGTH_SHORT).show()
-        }
+    private fun updateTransferCard(
+        cardId: String,
+        title: String? = null,
+        detail: String? = null,
+        progress: Int? = null,
+        badge: String? = null,
+        canCancel: Boolean? = null,
+        state: String? = null
+    ) {
+        val idx = messages.indexOfFirst { it.id == cardId }
+        if (idx == -1) return
+        val m = messages[idx]
+        if (title != null) m.transferTitle = title
+        if (detail != null) m.transferDetail = detail
+        if (progress != null) m.transferProgress = progress
+        if (badge != null) m.transferBadge = badge
+        if (canCancel != null) m.transferCanCancel = canCancel
+        if (state != null) m.transferState = state
+        adapter.notifyItemChanged(idx, ChatAdapter.PAYLOAD_TRANSFER_PROGRESS)
     }
 
     // ==========================================
-    // PC File Explorer & Downloader
+    // PC File Explorer & Dual-Engine Transfer (Silent SSH + Direct HTTP)
     // ==========================================
     private fun showFileBrowserDialog() {
         val dialog = Dialog(this, android.R.style.Theme_Black_NoTitleBar_Fullscreen)
@@ -1355,7 +1240,9 @@ class MainActivity : AppCompatActivity() {
 
         val btnBackFolder = dialog.findViewById<ImageButton>(R.id.btnBackFolder)
         val btnCloseBrowser = dialog.findViewById<ImageButton>(R.id.btnCloseBrowser)
+        val btnRefreshBrowser = dialog.findViewById<ImageButton>(R.id.btnRefreshBrowser)
         val tvCurrentPath = dialog.findViewById<TextView>(R.id.tvCurrentPath)
+        val etSearchFiles = dialog.findViewById<EditText>(R.id.etSearchFiles)
         val layoutShortcuts = dialog.findViewById<LinearLayout>(R.id.layoutShortcuts)
         val rvPcFiles = dialog.findViewById<RecyclerView>(R.id.rvPcFiles)
         val pbBrowserLoading = dialog.findViewById<ProgressBar>(R.id.pbBrowserLoading)
@@ -1366,46 +1253,75 @@ class MainActivity : AppCompatActivity() {
 
         var currentFolder = ""
         var parentFolder: String? = null
-        val fileList = mutableListOf<PcFileItem>()
+        var allFolderItems = listOf<PcFileItem>()
+        val displayedList = mutableListOf<PcFileItem>()
         lateinit var loadFolder: (String?) -> Unit
 
         val fileAdapter = PcFileAdapter(
-            items = fileList,
+            items = displayedList,
             onItemClick = { item ->
                 if (item.isDirectory) {
+                    etSearchFiles.setText("")
                     loadFolder(item.path)
                 } else {
                     val lower = item.name.lowercase()
                     val isVideo = lower.endsWith(".mp4") || lower.endsWith(".mkv") || lower.endsWith(".mov") ||
-                                  lower.endsWith(".avi") || lower.endsWith(".webm") || lower.endsWith(".flv") ||
-                                  lower.endsWith(".wmv") || lower.endsWith(".m4v")
-                    if (isVideo) {
-                        AlertDialog.Builder(this)
-                            .setTitle("🎬 Video Options")
-                            .setMessage("Choose action for:\n${item.name}")
-                            .setPositiveButton("🎬 Loop on PC (16% Vol)") { _, _ ->
-                                sendCommand("loop ${item.path}")
-                                dialog.dismiss()
+                            lower.endsWith(".avi") || lower.endsWith(".webm") || lower.endsWith(".flv") ||
+                            lower.endsWith(".wmv") || lower.endsWith(".m4v")
+                    val isImage = lower.endsWith(".jpg") || lower.endsWith(".jpeg") || lower.endsWith(".png") ||
+                            lower.endsWith(".webp") || lower.endsWith(".bmp") || lower.endsWith(".gif")
+
+                    val opts = mutableListOf<String>()
+                    opts.add("📥 Send to Phone (Silent PC Toast)")
+                    opts.add("⬇️ Direct HTTP Download to Phone")
+                    opts.add("🖥️ Open on PC")
+                    if (isVideo) opts.add("🎬 Loop on PC (16% Vol)")
+                    if (isImage) opts.add("🖼️ Preview Image")
+
+                    AlertDialog.Builder(this)
+                        .setTitle(item.name)
+                        .setItems(opts.toTypedArray()) { _, which ->
+                            val chosen = opts[which]
+                            when {
+                                chosen.startsWith("📥") -> downloadFileFromPc(item, forceHttp = false)
+                                chosen.startsWith("⬇️") -> downloadFileFromPc(item, forceHttp = true)
+                                chosen.startsWith("🖥️") -> sendCommand("open ${item.path}")
+                                chosen.startsWith("🎬") -> { sendCommand("loop ${item.path}"); dialog.dismiss() }
+                                chosen.startsWith("🖼️") -> {
+                                    val encoded = URLEncoder.encode(item.path, "UTF-8")
+                                    showFullscreenImage("${getBaseUrl()}/api/download?path=$encoded&toast=0")
+                                }
                             }
-                            .setNeutralButton("📥 Download to Phone") { _, _ ->
-                                downloadFileFromPc(item)
-                            }
-                            .setNegativeButton("Cancel", null)
-                            .show()
-                    } else {
-                        downloadFileFromPc(item)
-                    }
+                        }
+                        .setNegativeButton("Cancel", null)
+                        .show()
                 }
             },
             onDownloadClick = { item ->
-                if (item.isDirectory) {
-                    downloadFolderFromPc(item)
-                } else {
-                    downloadFileFromPc(item)
-                }
+                if (item.isDirectory) downloadFolderFromPc(item) else downloadFileFromPc(item, forceHttp = false)
             }
         )
         rvPcFiles.adapter = fileAdapter
+
+        fun applyFileFilter(q: String) {
+            val query = q.trim().lowercase()
+            displayedList.clear()
+            if (query.isEmpty()) {
+                displayedList.addAll(allFolderItems)
+            } else {
+                displayedList.addAll(allFolderItems.filter { it.name.lowercase().contains(query) })
+            }
+            fileAdapter.notifyDataSetChanged()
+            tvEmptyFiles.visibility = if (displayedList.isEmpty()) View.VISIBLE else View.GONE
+        }
+
+        etSearchFiles.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
+                applyFileFilter(s?.toString() ?: "")
+            }
+            override fun afterTextChanged(s: Editable?) {}
+        })
 
         loadFolder = { folderPath: String? ->
             pbBrowserLoading.visibility = View.VISIBLE
@@ -1414,23 +1330,21 @@ class MainActivity : AppCompatActivity() {
             val encoded = if (!folderPath.isNullOrEmpty()) URLEncoder.encode(folderPath, "UTF-8") else ""
             val url = "$baseUrl/api/browse" + if (encoded.isNotEmpty()) "?path=$encoded" else ""
 
-            val req = Request.Builder().url(url).build()
-            client.newCall(req).enqueue(object : Callback {
+            client.newCall(Request.Builder().url(url).build()).enqueue(object : Callback {
                 override fun onFailure(call: Call, e: IOException) {
                     runOnUiThread {
                         pbBrowserLoading.visibility = View.GONE
                         Toast.makeText(this@MainActivity, "Could not load folder: ${e.message}", Toast.LENGTH_SHORT).show()
                     }
                 }
-
                 override fun onResponse(call: Call, response: Response) {
                     val body = response.body?.string() ?: ""
+                    response.close()
                     try {
                         val json = JSONObject(body)
                         if (json.optString("status") == "success") {
                             currentFolder = json.optString("current_path")
                             parentFolder = if (json.has("parent_path") && !json.isNull("parent_path")) json.optString("parent_path") else null
-
                             val foldersJson = json.optJSONArray("folders") ?: JSONArray()
                             val filesJson = json.optJSONArray("files") ?: JSONArray()
                             val shortcutsJson = json.optJSONArray("shortcuts") ?: JSONArray()
@@ -1439,13 +1353,7 @@ class MainActivity : AppCompatActivity() {
                             val newItems = mutableListOf<PcFileItem>()
                             for (i in 0 until foldersJson.length()) {
                                 val f = foldersJson.getJSONObject(i)
-                                newItems.add(
-                                    PcFileItem(
-                                        name = f.getString("name"),
-                                        path = f.getString("path"),
-                                        isDirectory = true
-                                    )
-                                )
+                                newItems.add(PcFileItem(f.getString("name"), f.getString("path"), isDirectory = true))
                             }
                             for (i in 0 until filesJson.length()) {
                                 val f = filesJson.getJSONObject(i)
@@ -1468,54 +1376,44 @@ class MainActivity : AppCompatActivity() {
                                 btnBackFolder.alpha = if (!parentFolder.isNullOrEmpty()) 1.0f else 0.3f
                                 btnDownloadCurrentFolder.visibility = if (!isDriveRoot(currentFolder)) View.VISIBLE else View.GONE
 
-                                fileList.clear()
-                                fileList.addAll(newItems)
-                                fileAdapter.notifyDataSetChanged()
-                                tvEmptyFiles.visibility = if (newItems.isEmpty()) View.VISIBLE else View.GONE
+                                allFolderItems = newItems
+                                applyFileFilter(etSearchFiles.text?.toString() ?: "")
 
-                                // Populate shortcuts and drives
                                 layoutShortcuts.removeAllViews()
                                 for (i in 0 until shortcutsJson.length()) {
                                     val s = shortcutsJson.getJSONObject(i)
-                                    val chip = createShortcutChip(s.getString("name"), s.optString("icon", "📁")) {
+                                    layoutShortcuts.addView(createShortcutChip(s.getString("name"), s.optString("icon", "📁")) {
+                                        etSearchFiles.setText("")
                                         loadFolder(s.getString("path"))
-                                    }
-                                    layoutShortcuts.addView(chip)
+                                    })
                                 }
                                 for (i in 0 until drivesJson.length()) {
                                     val d = drivesJson.getString(i)
-                                    val chip = createShortcutChip(d, "💾") {
+                                    layoutShortcuts.addView(createShortcutChip(d, "💾") {
+                                        etSearchFiles.setText("")
                                         loadFolder(d)
-                                    }
-                                    layoutShortcuts.addView(chip)
+                                    })
                                 }
                             }
                             return
                         }
-                    } catch (ex: Exception) {
-                        ex.printStackTrace()
-                    }
-                    runOnUiThread {
-                        pbBrowserLoading.visibility = View.GONE
-                    }
+                    } catch (_: Exception) {}
+                    runOnUiThread { pbBrowserLoading.visibility = View.GONE }
                 }
             })
         }
 
         btnBackFolder.setOnClickListener {
             if (!parentFolder.isNullOrEmpty()) {
+                etSearchFiles.setText("")
                 loadFolder(parentFolder)
             }
         }
+        btnRefreshBrowser.setOnClickListener { loadFolder(currentFolder.ifEmpty { null }) }
         btnDownloadCurrentFolder.setOnClickListener {
-            if (!currentFolder.isNullOrEmpty() && !isDriveRoot(currentFolder)) {
+            if (currentFolder.isNotEmpty() && !isDriveRoot(currentFolder)) {
                 val folderName = currentFolder.substringAfterLast('\\').ifEmpty { currentFolder.substringAfterLast('/') }
-                val currentFolderItem = PcFileItem(
-                    name = folderName,
-                    path = currentFolder,
-                    isDirectory = true
-                )
-                downloadFolderFromPc(currentFolderItem)
+                downloadFolderFromPc(PcFileItem(folderName, currentFolder, isDirectory = true))
             }
         }
         btnCloseBrowser.setOnClickListener { dialog.dismiss() }
@@ -1525,7 +1423,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun createShortcutChip(title: String, icon: String, onClick: () -> Unit): TextView {
-        val tv = TextView(this).apply {
+        return TextView(this).apply {
             text = "$icon $title"
             textSize = 12f
             setTextColor(Color.WHITE)
@@ -1533,16 +1431,11 @@ class MainActivity : AppCompatActivity() {
             setPadding(28, 14, 28, 14)
             isClickable = true
             isFocusable = true
-            val params = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply {
-                marginEnd = 16
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                marginEnd = 14
             }
-            layoutParams = params
             setOnClickListener { onClick() }
         }
-        return tv
     }
 
     private fun isDriveRoot(path: String?): Boolean {
@@ -1556,24 +1449,16 @@ class MainActivity : AppCompatActivity() {
             Toast.makeText(this, "❌ Transferring an entire drive root is not allowed.", Toast.LENGTH_SHORT).show()
             return
         }
-
-        val baseUrl = getBaseUrl()
         val encoded = URLEncoder.encode(item.path, "UTF-8")
-        val url = "$baseUrl/api/files/folder_info?path=$encoded"
-
         Toast.makeText(this, "⏳ Checking folder size on PC...", Toast.LENGTH_SHORT).show()
 
-        val req = Request.Builder().url(url).build()
-        client.newCall(req).enqueue(object : Callback {
+        client.newCall(Request.Builder().url("${getBaseUrl()}/api/files/folder_info?path=$encoded").build()).enqueue(object : Callback {
             override fun onFailure(call: Call, e: IOException) {
-                runOnUiThread {
-                    Toast.makeText(this@MainActivity, "⚠️ Could not check folder size: ${e.message}", Toast.LENGTH_SHORT).show()
-                    showChooseDestinationDialog(item, "Folder", isLarge = false)
-                }
+                runOnUiThread { showChooseDestinationDialog(item, "Folder", isLarge = false) }
             }
-
             override fun onResponse(call: Call, response: Response) {
                 val body = response.body?.string() ?: ""
+                response.close()
                 var isLarge = false
                 var isDrive = false
                 var sizeStr = "Folder"
@@ -1583,24 +1468,19 @@ class MainActivity : AppCompatActivity() {
                         isLarge = json.optBoolean("is_large", false)
                         isDrive = json.optBoolean("is_drive", false)
                         sizeStr = json.optString("size_str", "Folder")
-                    } else if (json.optBoolean("is_drive", false)) {
-                        isDrive = true
-                    }
-                } catch (ignored: Exception) {}
+                    } else if (json.optBoolean("is_drive", false)) isDrive = true
+                } catch (_: Exception) {}
 
                 runOnUiThread {
                     if (isDrive) {
                         Toast.makeText(this@MainActivity, "❌ Transferring an entire drive root is not allowed.", Toast.LENGTH_SHORT).show()
                         return@runOnUiThread
                     }
-
                     if (isLarge) {
                         AlertDialog.Builder(this@MainActivity)
-                            .setTitle("⚠️ Large Folder Warning")
-                            .setMessage("This folder size is $sizeStr (exceeds 500 MB).\n\nTransferring large folders over SSH may take some time depending on your Wi-Fi.\n\nA live CMD terminal window will open on your PC to show real-time progress and allow stopping anytime.\n\nDo you want to proceed?")
-                            .setPositiveButton("Proceed") { _, _ ->
-                                showChooseDestinationDialog(item, sizeStr, isLarge = true)
-                            }
+                            .setTitle("⚠️ Large Folder ($sizeStr)")
+                            .setMessage("This folder exceeds 500 MB ($sizeStr).\nLive progress & Cancel will show smoothly on both your PC Glass Notification and Phone.\n\nProceed?")
+                            .setPositiveButton("Proceed") { _, _ -> showChooseDestinationDialog(item, sizeStr, isLarge = true) }
                             .setNegativeButton("Cancel", null)
                             .show()
                     } else {
@@ -1616,10 +1496,7 @@ class MainActivity : AppCompatActivity() {
         dialog.requestWindowFeature(Window.FEATURE_NO_TITLE)
         dialog.setContentView(R.layout.dialog_choose_destination)
         dialog.window?.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
-        dialog.window?.setLayout(
-            (resources.displayMetrics.widthPixels * 0.92).toInt(),
-            ViewGroup.LayoutParams.WRAP_CONTENT
-        )
+        dialog.window?.setLayout((resources.displayMetrics.widthPixels * 0.92).toInt(), ViewGroup.LayoutParams.WRAP_CONTENT)
 
         val tvFolderTitle = dialog.findViewById<TextView>(R.id.tvFolderTitle)
         val tvFolderSubtitle = dialog.findViewById<TextView>(R.id.tvFolderSubtitle)
@@ -1637,17 +1514,15 @@ class MainActivity : AppCompatActivity() {
 
         tvFolderTitle.text = item.name
         tvFolderSubtitle.text = "Size: $sizeStr • Source: ${item.path}"
-
         if (isLarge) {
             layoutLargeWarning.visibility = View.VISIBLE
-            tvLargeWarningText.text = "Large Folder ($sizeStr): A live CMD window will open on your PC to monitor progress or stop anytime."
+            tvLargeWarningText.text = "Large Folder ($sizeStr): Smooth progress toast on PC & live cancelable card in app."
         } else {
             layoutLargeWarning.visibility = View.GONE
         }
 
         fun selectChip(selectedChip: TextView, path: String) {
-            val chips = listOf(chipDestDownload, chipDestDocuments, chipDestPictures, chipDestMovies, chipDestMusic)
-            for (c in chips) {
+            for (c in listOf(chipDestDownload, chipDestDocuments, chipDestPictures, chipDestMovies, chipDestMusic)) {
                 if (c == selectedChip) {
                     c.setTextColor(Color.WHITE)
                     c.setBackgroundResource(R.drawable.bg_input)
@@ -1665,43 +1540,59 @@ class MainActivity : AppCompatActivity() {
         chipDestPictures.setOnClickListener { selectChip(chipDestPictures, "/sdcard/Pictures/") }
         chipDestMovies.setOnClickListener { selectChip(chipDestMovies, "/sdcard/Movies/") }
         chipDestMusic.setOnClickListener { selectChip(chipDestMusic, "/sdcard/Music/") }
-
         btnCancelTransfer.setOnClickListener { dialog.dismiss() }
 
         btnConfirmTransfer.setOnClickListener {
-            var destPath = etTargetDestPath.text.toString().trim()
-            if (destPath.isEmpty()) {
-                destPath = "/sdcard/Download/"
-            }
-            if (!destPath.endsWith("/")) {
-                destPath += "/"
-            }
+            var destPath = etTargetDestPath.text.toString().trim().ifEmpty { "/sdcard/Download/" }
+            if (!destPath.endsWith("/")) destPath += "/"
             dialog.dismiss()
-            startSshTransfer(item, destPath, sizeStr, isFolder = true)
+            if (prefs.getBoolean("prefer_ssh", true)) {
+                startSshTransfer(item, destPath, sizeStr, isFolder = true)
+            } else {
+                downloadFolderHttpWithManifest(item, destPath)
+            }
         }
-
         dialog.show()
     }
 
-    private fun downloadFileFromPc(item: PcFileItem) {
+    private fun downloadFileFromPc(item: PcFileItem, forceHttp: Boolean = false) {
         if (item.isDirectory) {
             downloadFolderFromPc(item)
             return
         }
-
         val ext = item.name.substringAfterLast('.', "").lowercase()
-        val isMedia = ext in listOf("jpg", "jpeg", "png", "gif", "webp", "bmp", "heic", "heif", "svg", "raw", "dng", "mp4", "mkv", "mov", "avi", "webm", "flv", "wmv", "3gp", "m4v", "ts")
+        val isMedia = ext in listOf("jpg", "jpeg", "png", "gif", "webp", "bmp", "heic", "heif", "svg", "raw", "dng",
+            "mp4", "mkv", "mov", "avi", "webm", "flv", "wmv", "3gp", "m4v", "ts")
         val targetDest = if (isMedia) "/sdcard/Pictures/" else "/sdcard/Download/"
 
-        startSshTransfer(item, targetDest, item.sizeStr, isFolder = false)
+        if (!forceHttp && prefs.getBoolean("prefer_ssh", true)) {
+            startSshTransfer(item, targetDest, item.sizeStr, isFolder = false)
+        } else {
+            downloadFileHttpWithProgress(item)
+        }
     }
 
     private fun startSshTransfer(item: PcFileItem, destPath: String, sizeStr: String, isFolder: Boolean) {
         val baseUrl = getBaseUrl()
         val phoneIp = getPhoneLocalIp() ?: ""
-
         val typeLabel = if (isFolder) "Folder" else "File"
-        Toast.makeText(this, "🚀 Launching SSH transfer on PC for ${item.name}...", Toast.LENGTH_SHORT).show()
+        val cardId = UUID.randomUUID().toString()
+
+        val card = ChatMessage(
+            message = "",
+            isUser = false,
+            time = timeFormat.format(Date()),
+            id = cardId,
+            isTransferCard = true,
+            transferJobId = cardId,
+            transferTitle = "🚀 Sending $typeLabel: ${item.name}",
+            transferDetail = "Starting silent transfer to $destPath...",
+            transferProgress = -1,
+            transferBadge = "0%",
+            transferCanCancel = true,
+            transferState = "running"
+        )
+        addOrUpdateTransferCard(card)
 
         val jsonPayload = JSONObject().apply {
             put("path", item.path)
@@ -1712,159 +1603,558 @@ class MainActivity : AppCompatActivity() {
             put("is_folder", isFolder)
         }.toString()
 
-        val jsonMediaType = "application/json; charset=utf-8".toMediaType()
         val req = Request.Builder()
             .url("$baseUrl/api/files/send_ssh")
-            .post(jsonPayload.toRequestBody(jsonMediaType))
+            .post(jsonPayload.toRequestBody("application/json; charset=utf-8".toMediaType()))
             .build()
 
         client.newCall(req).enqueue(object : Callback {
             override fun onFailure(call: Call, e: IOException) {
                 runOnUiThread {
-                    if (!isFolder) {
-                        Toast.makeText(this@MainActivity, "⚠️ SSH transfer failed, falling back to direct download...", Toast.LENGTH_SHORT).show()
-                        downloadFileHttpFallback(item)
-                    } else {
-                        Toast.makeText(this@MainActivity, "❌ Failed to reach PC server: ${e.message}", Toast.LENGTH_LONG).show()
-                    }
+                    updateTransferCard(cardId, detail = "SSH request unreachable, switching to Direct HTTP...", badge = "Fallback", canCancel = false, state = "cancelled")
+                    if (isFolder) downloadFolderHttpWithManifest(item, destPath) else downloadFileHttpWithProgress(item)
                 }
             }
 
             override fun onResponse(call: Call, response: Response) {
                 val body = response.body?.string() ?: ""
-                var message = "🚀 SSH transfer launched on PC for ${item.name}!"
-                var isSuccess = response.isSuccessful
-                var resolvedDest = destPath
+                response.close()
                 try {
                     val json = JSONObject(body)
                     if (json.optString("status") == "success") {
-                        isSuccess = true
-                        message = json.optString("message", message)
-                        resolvedDest = json.optString("dest", destPath)
-                    } else {
-                        isSuccess = false
-                        message = json.optString("message", "Transfer failed")
+                        val jobId = json.optString("job_id", "")
+                        runOnUiThread {
+                            val idx = messages.indexOfFirst { it.id == cardId }
+                            if (idx != -1 && jobId.isNotEmpty()) messages[idx].transferJobId = jobId
+                            Toast.makeText(this@MainActivity, "✨ Smooth transfer started on PC!", Toast.LENGTH_SHORT).show()
+                        }
+                        if (jobId.isNotEmpty()) {
+                            pollSshTransferProgress(cardId, jobId, item, destPath, isFolder)
+                        }
+                        return
                     }
-                } catch (ignored: Exception) {}
+                } catch (_: Exception) {}
 
                 runOnUiThread {
-                    if (isSuccess) {
-                        Toast.makeText(this@MainActivity, "🖥️ CMD transfer started on PC to $resolvedDest!", Toast.LENGTH_LONG).show()
-                        addPcMessage(
-                            "🚀 SSH $typeLabel transfer started on PC!\n" +
-                            "📁 Item: ${item.name}\n" +
-                            "💾 Size: $sizeStr\n" +
-                            "📍 Destination on phone: $resolvedDest\n" +
-                            "⚡ Overwrite Mode: Matching files at destination are replaced.\n" +
-                            "🖥️ A live CMD terminal window has opened on your PC showing real-time progress. You can monitor or cancel it from your PC anytime."
-                        )
-                    } else {
-                        if (!isFolder) {
-                            Toast.makeText(this@MainActivity, "⚠️ SSH transfer failed, falling back to direct download...", Toast.LENGTH_SHORT).show()
-                            downloadFileHttpFallback(item)
-                        } else {
-                            Toast.makeText(this@MainActivity, message, Toast.LENGTH_LONG).show()
-                        }
-                    }
+                    updateTransferCard(cardId, detail = "Switching to Direct HTTP download...", badge = "HTTP", canCancel = false, state = "cancelled")
+                    if (isFolder) downloadFolderHttpWithManifest(item, destPath) else downloadFileHttpWithProgress(item)
                 }
             }
         })
     }
 
-    private fun downloadFileHttpFallback(item: PcFileItem) {
+    private fun pollSshTransferProgress(cardId: String, jobId: String, item: PcFileItem, destPath: String, isFolder: Boolean) {
+        val scheduleNext = { delayMs: Long ->
+            connectionHandler.postDelayed({
+                pollSshTransferProgress(cardId, jobId, item, destPath, isFolder)
+            }, delayMs)
+        }
+
+        connectionHandler.postDelayed({
+            val card = messages.firstOrNull { it.id == cardId } ?: return@postDelayed
+            if (card.transferState != "running") return@postDelayed
+
+            val req = Request.Builder().url("${getBaseUrl()}/api/transfers?id=$jobId").get().build()
+            client.newCall(req).enqueue(object : Callback {
+                override fun onFailure(call: Call, e: IOException) {
+                    scheduleNext(800L)
+                }
+
+                override fun onResponse(call: Call, response: Response) {
+                    val body = response.body?.string() ?: ""
+                    response.close()
+                    try {
+                        val j = JSONObject(body)
+                        val job = j.optJSONObject("job")
+                        if (job != null) {
+                            val st = job.optString("status", "running")
+                            val pct = job.optInt("progress", 0)
+                            val msg = job.optString("message", "")
+                            val spd = job.optString("speed", "")
+                            val detail = if (msg.isNotEmpty()) msg else if (spd.isNotEmpty()) "$pct% • $spd" else "Transferring to $destPath..."
+
+                            runOnUiThread {
+                                when (st) {
+                                    "completed" -> updateTransferCard(cardId, detail = "✅ Saved on phone: $destPath", progress = 100, badge = "100% ✅", canCancel = false, state = "completed")
+                                    "cancelled" -> updateTransferCard(cardId, detail = "⏹ Transfer cancelled", progress = 0, badge = "Cancelled", canCancel = false, state = "cancelled")
+                                    "failed" -> {
+                                        updateTransferCard(cardId, detail = "SSH unreachable ($msg) — auto-switching to HTTP...", progress = 0, badge = "HTTP Fallback", canCancel = false, state = "failed")
+                                        if (isFolder) downloadFolderHttpWithManifest(item, destPath) else downloadFileHttpWithProgress(item)
+                                    }
+                                    else -> {
+                                        updateTransferCard(cardId, detail = detail, progress = if (pct > 0) pct else -1, badge = "$pct%")
+                                        scheduleNext(450L)
+                                    }
+                                }
+                            }
+                            return
+                        }
+                    } catch (_: Exception) {}
+                    scheduleNext(700L)
+                }
+            })
+        }, 400L)
+    }
+
+    // Direct HTTP Single-File Download (Android 10-15 MediaStore + Live Card)
+    private fun downloadFileHttpWithProgress(item: PcFileItem) {
         val baseUrl = getBaseUrl()
         val encoded = URLEncoder.encode(item.path, "UTF-8")
         val url = "$baseUrl/api/download?path=$encoded"
         val ext = item.name.substringAfterLast('.', "").lowercase()
-        val isMedia = ext in listOf("jpg", "jpeg", "png", "gif", "webp", "bmp", "heic", "heif", "svg", "raw", "dng", "mp4", "mkv", "mov", "avi", "webm", "flv", "wmv", "3gp", "m4v", "ts")
+        val isImage = ext in listOf("jpg", "jpeg", "png", "gif", "webp", "bmp", "heic", "heif")
+        val isVideo = ext in listOf("mp4", "mkv", "mov", "avi", "webm", "flv", "wmv", "3gp", "m4v", "ts")
 
-        val req = Request.Builder().url(url).build()
-        client.newCall(req).enqueue(object : Callback {
+        val cardId = UUID.randomUUID().toString()
+        val card = ChatMessage(
+            message = "",
+            isUser = false,
+            time = timeFormat.format(Date()),
+            id = cardId,
+            isTransferCard = true,
+            transferJobId = cardId,
+            transferTitle = "⬇️ Downloading ${item.name}",
+            transferDetail = "Connecting via HTTP...",
+            transferProgress = 0,
+            transferBadge = "0%",
+            transferCanCancel = true,
+            transferState = "running"
+        )
+        addOrUpdateTransferCard(card)
+
+        val call = transferClient.newCall(Request.Builder().url(url).build())
+        activeTransfersCalls[cardId] = call
+
+        call.enqueue(object : Callback {
             override fun onFailure(call: Call, e: IOException) {
+                activeTransfersCalls.remove(cardId)
                 runOnUiThread {
-                    Toast.makeText(this@MainActivity, "❌ Failed to download file: ${e.message}", Toast.LENGTH_LONG).show()
+                    val cancelled = call.isCanceled() || cancelledLocalTransfers.remove(cardId)
+                    updateTransferCard(
+                        cardId,
+                        detail = if (cancelled) "Download cancelled" else "Failed: ${e.message}",
+                        progress = 0,
+                        badge = if (cancelled) "Cancelled" else "Failed",
+                        canCancel = false,
+                        state = if (cancelled) "cancelled" else "failed"
+                    )
                 }
             }
 
             override fun onResponse(call: Call, response: Response) {
-                if (response.isSuccessful) {
-                    try {
-                        val targetDir = if (isMedia) {
-                            Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES)
-                        } else {
-                            Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
-                        }
-                        if (!targetDir.exists()) targetDir.mkdirs()
+                activeTransfersCalls.remove(cardId)
+                if (!response.isSuccessful || response.body == null) {
+                    response.close()
+                    runOnUiThread {
+                        updateTransferCard(cardId, detail = "HTTP error ${response.code}", progress = 0, badge = "Failed", canCancel = false, state = "failed")
+                    }
+                    return
+                }
 
-                        var targetFile = File(targetDir, item.name)
-                        var counter = 1
-                        val nameWithoutExt = targetFile.nameWithoutExtension
-                        val fileExt = targetFile.extension
-                        while (targetFile.exists()) {
-                            val newName = if (fileExt.isNotEmpty()) "$nameWithoutExt ($counter).$fileExt" else "$nameWithoutExt ($counter)"
-                            targetFile = File(targetDir, newName)
-                            counter++
-                        }
+                val totalBytes = response.body!!.contentLength()
+                val startMs = System.currentTimeMillis()
+                var lastUiMs = 0L
+                val relDir = when {
+                    isImage -> Environment.DIRECTORY_PICTURES
+                    isVideo -> Environment.DIRECTORY_MOVIES
+                    else -> Environment.DIRECTORY_DOWNLOADS
+                }
 
-                        response.body?.byteStream()?.use { input ->
-                            FileOutputStream(targetFile).use { output ->
-                                input.copyTo(output)
+                try {
+                    val savedLocation = saveStreamToDevice(item.name, relDir, null) { outStream ->
+                        response.body!!.byteStream().use { input ->
+                            val buf = ByteArray(131072)
+                            var bytesDone = 0L
+                            var n: Int
+                            while (input.read(buf).also { n = it } != -1) {
+                                if (cancelledLocalTransfers.contains(cardId)) throw IOException("Cancelled")
+                                outStream.write(buf, 0, n)
+                                bytesDone += n
+                                val now = System.currentTimeMillis()
+                                if (now - lastUiMs >= 120 || bytesDone == totalBytes) {
+                                    lastUiMs = now
+                                    val pct = if (totalBytes > 0) ((bytesDone * 100) / totalBytes).toInt().coerceIn(0, 100) else -1
+                                    val spd = formatFileSize((bytesDone / ((now - startMs) / 1000.0).coerceAtLeast(0.05)).toLong()) + "/s"
+                                    val totalStr = if (totalBytes > 0) formatFileSize(totalBytes) else item.sizeStr
+                                    runOnUiThread {
+                                        updateTransferCard(cardId, detail = "${formatFileSize(bytesDone)} / $totalStr • $spd", progress = pct, badge = if (pct >= 0) "$pct%" else "...")
+                                    }
+                                }
                             }
                         }
-
-                        val folderLabel = if (isMedia) "Pictures" else "Download"
-                        runOnUiThread {
-                            Toast.makeText(this@MainActivity, "✅ Saved ${targetFile.name} to $folderLabel folder!", Toast.LENGTH_LONG).show()
-                            addPcMessage(
-                                "📥 File downloaded from PC successfully!\n" +
-                                "📁 File: ${targetFile.name}\n" +
-                                "💾 Size: ${item.sizeStr}\n" +
-                                "📍 Saved to: $folderLabel/${targetFile.name}"
-                            )
-                        }
-                        return
-                    } catch (e: Exception) {
-                        e.printStackTrace()
                     }
-                }
-                runOnUiThread {
-                    Toast.makeText(this@MainActivity, "❌ Failed to save file", Toast.LENGTH_SHORT).show()
+                    response.close()
+                    runOnUiThread {
+                        updateTransferCard(cardId, detail = "✅ Saved to $savedLocation", progress = 100, badge = "Saved ✅", canCancel = false, state = "completed")
+                        Toast.makeText(this@MainActivity, "✅ Saved ${item.name}", Toast.LENGTH_SHORT).show()
+                    }
+                } catch (e: Exception) {
+                    response.close()
+                    val cancelled = cancelledLocalTransfers.remove(cardId)
+                    runOnUiThread {
+                        updateTransferCard(
+                            cardId,
+                            detail = if (cancelled) "Cancelled" else "Error: ${e.message}",
+                            progress = 0,
+                            badge = if (cancelled) "Cancelled" else "Failed",
+                            canCancel = false,
+                            state = if (cancelled) "cancelled" else "failed"
+                        )
+                    }
                 }
             }
         })
     }
 
+    // Direct HTTP Folder Sync via Manifest (works without SSH!)
+    private fun downloadFolderHttpWithManifest(item: PcFileItem, destHint: String) {
+        val baseUrl = getBaseUrl()
+        val encoded = URLEncoder.encode(item.path, "UTF-8")
+        val cardId = UUID.randomUUID().toString()
+        val card = ChatMessage(
+            message = "",
+            isUser = false,
+            time = timeFormat.format(Date()),
+            id = cardId,
+            isTransferCard = true,
+            transferJobId = cardId,
+            transferTitle = "📁 Syncing Folder: ${item.name}",
+            transferDetail = "Scanning folder manifest...",
+            transferProgress = -1,
+            transferBadge = "0%",
+            transferCanCancel = true,
+            transferState = "running"
+        )
+        addOrUpdateTransferCard(card)
+
+        val rootBaseDir = when {
+            destHint.contains("Pictures", ignoreCase = true) -> Environment.DIRECTORY_PICTURES
+            destHint.contains("Documents", ignoreCase = true) -> Environment.DIRECTORY_DOCUMENTS
+            destHint.contains("Movies", ignoreCase = true) -> Environment.DIRECTORY_MOVIES
+            destHint.contains("Music", ignoreCase = true) -> Environment.DIRECTORY_MUSIC
+            else -> Environment.DIRECTORY_DOWNLOADS
+        }
+
+        client.newCall(Request.Builder().url("$baseUrl/api/files/manifest?path=$encoded").build()).enqueue(object : Callback {
+            override fun onFailure(call: Call, e: IOException) {
+                runOnUiThread {
+                    updateTransferCard(cardId, detail = "Manifest failed: ${e.message}", progress = 0, badge = "Failed", canCancel = false, state = "failed")
+                }
+            }
+
+            override fun onResponse(call: Call, response: Response) {
+                val body = response.body?.string() ?: ""
+                response.close()
+                try {
+                    val json = JSONObject(body)
+                    if (json.optString("status") != "success") {
+                        runOnUiThread {
+                            updateTransferCard(cardId, detail = json.optString("message", "Error"), progress = 0, badge = "Failed", canCancel = false, state = "failed")
+                        }
+                        return
+                    }
+                    val folderName = json.optString("folder_name", item.name)
+                    val filesArr = json.optJSONArray("files") ?: JSONArray()
+                    val totalBytes = json.optLong("total_bytes", 0L).coerceAtLeast(1L)
+                    val totalFiles = filesArr.length()
+                    if (totalFiles == 0) {
+                        runOnUiThread {
+                            updateTransferCard(cardId, detail = "Folder is empty", progress = 100, badge = "Done", canCancel = false, state = "completed")
+                        }
+                        return
+                    }
+
+                    notifyPcHttpFolderProgress(cardId, "start", "Sending Folder: $folderName", "0 / $totalFiles files", 0)
+
+                    var doneBytes = 0L
+                    var lastPcNotifyMs = 0L
+                    val t0 = System.currentTimeMillis()
+
+                    for (i in 0 until totalFiles) {
+                        if (cancelledLocalTransfers.contains(cardId)) {
+                            notifyPcHttpFolderProgress(cardId, "error", "Transfer Cancelled", folderName, 0)
+                            runOnUiThread {
+                                updateTransferCard(cardId, detail = "Cancelled ($i/$totalFiles)", progress = 0, badge = "Cancelled", canCancel = false, state = "cancelled")
+                            }
+                            return
+                        }
+                        val fObj = filesArr.getJSONObject(i)
+                        val relPath = fObj.getString("rel_path")
+                        val pcPath = fObj.getString("path")
+                        val fileName = relPath.substringAfterLast('/')
+                        val subRelDir = relPath.substringBeforeLast('/', "")
+                        val targetSubDir = if (subRelDir.isEmpty()) folderName else "$folderName/$subRelDir"
+
+                        val dlUrl = "$baseUrl/api/download?path=${URLEncoder.encode(pcPath, "UTF-8")}&toast=0"
+                        val dlCall = transferClient.newCall(Request.Builder().url(dlUrl).build())
+                        activeTransfersCalls[cardId] = dlCall
+                        val dlResp = dlCall.execute()
+                        try {
+                            if (dlResp.isSuccessful && dlResp.body != null) {
+                                saveStreamToDevice(fileName, rootBaseDir, targetSubDir) { out ->
+                                    dlResp.body!!.byteStream().use { inp ->
+                                        val buf = ByteArray(131072)
+                                        var n: Int
+                                        while (inp.read(buf).also { n = it } != -1) {
+                                            if (cancelledLocalTransfers.contains(cardId)) throw IOException("Cancelled")
+                                            out.write(buf, 0, n)
+                                            doneBytes += n
+                                        }
+                                    }
+                                }
+                            }
+                        } finally {
+                            dlResp.close()
+                        }
+
+                        val pct = ((doneBytes * 100) / totalBytes).toInt().coerceIn(0, 100)
+                        val now = System.currentTimeMillis()
+                        val spd = formatFileSize((doneBytes / ((now - t0) / 1000.0).coerceAtLeast(0.05)).toLong()) + "/s"
+                        val statusText = "(${i + 1}/$totalFiles) $fileName • $spd"
+                        runOnUiThread {
+                            updateTransferCard(cardId, detail = statusText, progress = pct, badge = "$pct%")
+                        }
+                        if (now - lastPcNotifyMs >= 250 || i == totalFiles - 1) {
+                            lastPcNotifyMs = now
+                            notifyPcHttpFolderProgress(cardId, "progress", "Sending Folder: $folderName", statusText, pct)
+                        }
+                    }
+
+                    activeTransfersCalls.remove(cardId)
+                    notifyPcHttpFolderProgress(cardId, "done", "Folder Sent to Phone", "$folderName ($totalFiles files)", 100)
+                    runOnUiThread {
+                        updateTransferCard(cardId, detail = "✅ Saved $totalFiles files to $rootBaseDir/$folderName", progress = 100, badge = "100% ✅", canCancel = false, state = "completed")
+                    }
+                } catch (e: Exception) {
+                    activeTransfersCalls.remove(cardId)
+                    val cancelled = cancelledLocalTransfers.remove(cardId)
+                    notifyPcHttpFolderProgress(cardId, "error", if (cancelled) "Cancelled" else "Folder Sync Failed", item.name, 0)
+                    runOnUiThread {
+                        updateTransferCard(cardId, detail = if (cancelled) "Cancelled" else "Error: ${e.message}", progress = 0, badge = if (cancelled) "Cancelled" else "Failed", canCancel = false, state = if (cancelled) "cancelled" else "failed")
+                    }
+                }
+            }
+        })
+    }
+
+    private fun notifyPcHttpFolderProgress(id: String, state: String, title: String, subtitle: String, progress: Int) {
+        val body = JSONObject().apply {
+            put("id", id)
+            put("state", state)
+            put("title", title)
+            put("subtitle", subtitle)
+            put("progress", progress)
+        }.toString().toRequestBody("application/json".toMediaType())
+        client.newCall(Request.Builder().url("${getBaseUrl()}/api/transfers/http_notify").post(body).build()).enqueue(object : Callback {
+            override fun onFailure(call: Call, e: IOException) {}
+            override fun onResponse(call: Call, response: Response) { response.close() }
+        })
+    }
+
+    private fun saveStreamToDevice(fileName: String, rootPublicDir: String, subFolder: String?, writer: (OutputStream) -> Unit): String {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val relPath = if (subFolder.isNullOrBlank()) "$rootPublicDir/" else "$rootPublicDir/$subFolder/"
+            val values = ContentValues().apply {
+                put(MediaStore.MediaColumns.DISPLAY_NAME, fileName)
+                put(MediaStore.MediaColumns.RELATIVE_PATH, relPath)
+                put(MediaStore.MediaColumns.IS_PENDING, 1)
+            }
+            val collection = when (rootPublicDir) {
+                Environment.DIRECTORY_PICTURES -> MediaStore.Images.Media.EXTERNAL_CONTENT_URI
+                Environment.DIRECTORY_MOVIES -> MediaStore.Video.Media.EXTERNAL_CONTENT_URI
+                Environment.DIRECTORY_MUSIC -> MediaStore.Audio.Media.EXTERNAL_CONTENT_URI
+                else -> MediaStore.Downloads.EXTERNAL_CONTENT_URI
+            }
+            val itemUri = contentResolver.insert(collection, values)
+                ?: contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                ?: throw IOException("Could not create MediaStore target")
+
+            contentResolver.openOutputStream(itemUri)?.use { out -> writer(out) }
+                ?: throw IOException("Could not open MediaStore stream")
+
+            values.clear()
+            values.put(MediaStore.MediaColumns.IS_PENDING, 0)
+            contentResolver.update(itemUri, values, null, null)
+            return "$relPath$fileName"
+        } else {
+            val baseDir = Environment.getExternalStoragePublicDirectory(rootPublicDir)
+            val targetDir = if (subFolder.isNullOrBlank()) baseDir else File(baseDir, subFolder)
+            if (!targetDir.exists()) targetDir.mkdirs()
+            val targetFile = File(targetDir, fileName)
+            FileOutputStream(targetFile).use { out -> writer(out) }
+            return targetFile.absolutePath
+        }
+    }
+
+    // ==========================================
+    // Fullscreen Image Viewer & Screenshots
+    // ==========================================
+    private fun showFullscreenImage(imageUrl: String) {
+        val dialog = Dialog(this, android.R.style.Theme_Black_NoTitleBar_Fullscreen)
+        dialog.requestWindowFeature(Window.FEATURE_NO_TITLE)
+        dialog.setContentView(R.layout.dialog_image_preview)
+
+        val ivFullImage = dialog.findViewById<ImageView>(R.id.ivFullImage)
+        val pbLoading = dialog.findViewById<ProgressBar>(R.id.pbLoading)
+        val btnClose = dialog.findViewById<ImageButton>(R.id.btnClose)
+        val btnOpenGallery = dialog.findViewById<TextView>(R.id.btnOpenGallery)
+        val btnDownloadImage = dialog.findViewById<TextView>(R.id.btnDownloadImage)
+        val btnShareImage = dialog.findViewById<TextView>(R.id.btnShareImage)
+
+        val zoomListener = ZoomTouchListener(ivFullImage)
+        ivFullImage.setOnTouchListener(zoomListener)
+        btnClose.setOnClickListener { dialog.dismiss() }
+        btnDownloadImage.setOnClickListener { saveScreenshotToDevice(imageUrl) }
+        btnOpenGallery.setOnClickListener { openImageInGallery(imageUrl) }
+        btnShareImage.setOnClickListener { shareScreenshotImage(imageUrl) }
+
+        pbLoading.visibility = View.VISIBLE
+        val cached = ChatAdapter.imageMemoryCache.get(imageUrl)
+        if (cached != null) {
+            ivFullImage.setImageBitmap(cached)
+            pbLoading.visibility = View.GONE
+            ivFullImage.post { zoomListener.resetZoom() }
+        } else {
+            client.newCall(Request.Builder().url(imageUrl).build()).enqueue(object : Callback {
+                override fun onFailure(call: Call, e: IOException) { runOnUiThread { pbLoading.visibility = View.GONE } }
+                override fun onResponse(call: Call, response: Response) {
+                    val bytes = if (response.isSuccessful) response.body?.bytes() else null
+                    response.close()
+                    if (bytes != null) {
+                        val bitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                        if (bitmap != null) {
+                            ChatAdapter.imageMemoryCache.put(imageUrl, bitmap)
+                            runOnUiThread {
+                                pbLoading.visibility = View.GONE
+                                ivFullImage.setImageBitmap(bitmap)
+                                ivFullImage.post { zoomListener.resetZoom() }
+                            }
+                            return
+                        }
+                    }
+                    runOnUiThread { pbLoading.visibility = View.GONE }
+                }
+            })
+        }
+        dialog.show()
+    }
+
+    private fun saveScreenshotToDevice(imageUrl: String, onFinished: ((File?) -> Unit)? = null) {
+        Toast.makeText(this, "⏳ Saving image...", Toast.LENGTH_SHORT).show()
+        val filename = "PC_${SimpleDateFormat("yyyyMMdd_HHmmss", Locale.getDefault()).format(Date())}.jpg"
+        val cachedBitmap = ChatAdapter.imageMemoryCache.get(imageUrl)
+
+        Thread {
+            try {
+                val bytes: ByteArray? = if (cachedBitmap != null) {
+                    java.io.ByteArrayOutputStream().use { bos ->
+                        cachedBitmap.compress(Bitmap.CompressFormat.JPEG, 95, bos)
+                        bos.toByteArray()
+                    }
+                } else {
+                    val resp = client.newCall(Request.Builder().url(imageUrl).build()).execute()
+                    val b = if (resp.isSuccessful) resp.body?.bytes() else null
+                    resp.close()
+                    b
+                }
+
+                if (bytes != null) {
+                    saveStreamToDevice(filename, Environment.DIRECTORY_PICTURES, "PCController") { out ->
+                        out.write(bytes)
+                    }
+                    val shareFile = File(cacheDir, filename).apply { writeBytes(bytes) }
+                    runOnUiThread {
+                        Toast.makeText(this@MainActivity, "✅ Image saved to Pictures/PCController!", Toast.LENGTH_LONG).show()
+                        onFinished?.invoke(shareFile)
+                    }
+                } else {
+                    runOnUiThread {
+                        Toast.makeText(this@MainActivity, "❌ Failed to save image", Toast.LENGTH_SHORT).show()
+                        onFinished?.invoke(null)
+                    }
+                }
+            } catch (e: Exception) {
+                runOnUiThread {
+                    Toast.makeText(this@MainActivity, "❌ Save error: ${e.message}", Toast.LENGTH_SHORT).show()
+                    onFinished?.invoke(null)
+                }
+            }
+        }.start()
+    }
+
+    private fun openImageInGallery(imageUrl: String) {
+        val cacheFile = File(cacheDir, "preview_screenshot.jpg")
+        val cachedBitmap = ChatAdapter.imageMemoryCache.get(imageUrl)
+        if (cachedBitmap != null) {
+            try {
+                FileOutputStream(cacheFile).use { cachedBitmap.compress(Bitmap.CompressFormat.JPEG, 95, it) }
+                launchGalleryIntent(cacheFile)
+                return
+            } catch (_: Exception) {}
+        }
+        client.newCall(Request.Builder().url(imageUrl).build()).enqueue(object : Callback {
+            override fun onFailure(call: Call, e: IOException) {
+                runOnUiThread { Toast.makeText(this@MainActivity, "❌ Failed to fetch image", Toast.LENGTH_SHORT).show() }
+            }
+            override fun onResponse(call: Call, response: Response) {
+                if (response.isSuccessful) {
+                    response.body?.byteStream()?.use { input -> FileOutputStream(cacheFile).use { input.copyTo(it) } }
+                    response.close()
+                    runOnUiThread { launchGalleryIntent(cacheFile) }
+                } else response.close()
+            }
+        })
+    }
+
+    private fun launchGalleryIntent(file: File) {
+        try {
+            val uri = FileProvider.getUriForFile(this, "${packageName}.provider", file)
+            val intent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(uri, "image/*")
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            startActivity(Intent.createChooser(intent, "Open in Gallery"))
+        } catch (e: Exception) {
+            Toast.makeText(this, "❌ Could not open gallery: ${e.message}", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun shareScreenshotImage(imageUrl: String) {
+        saveScreenshotToDevice(imageUrl) { file ->
+            if (file != null) {
+                try {
+                    val uri = FileProvider.getUriForFile(this, "${packageName}.provider", file)
+                    val intent = Intent(Intent.ACTION_SEND).apply {
+                        type = "image/*"
+                        putExtra(Intent.EXTRA_STREAM, uri)
+                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    }
+                    startActivity(Intent.createChooser(intent, "Share Image"))
+                } catch (e: Exception) {
+                    Toast.makeText(this, "❌ Could not share: ${e.message}", Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
+    }
+
+    // ==========================================
+    // Messages & Volume HUD
+    // ==========================================
     private fun formatFileSize(bytes: Long): String {
-        if (bytes >= 1024 * 1024 * 1024) return String.format(Locale.US, "%.1f GB", bytes / (1024.0 * 1024.0 * 1024.0))
-        if (bytes >= 1024 * 1024) return String.format(Locale.US, "%.1f MB", bytes / (1024.0 * 1024.0))
-        if (bytes >= 1024) return String.format(Locale.US, "%.1f KB", bytes / 1024.0)
+        if (bytes >= 1024L * 1024 * 1024) return String.format(Locale.US, "%.1f GB", bytes / (1024.0 * 1024.0 * 1024.0))
+        if (bytes >= 1024L * 1024) return String.format(Locale.US, "%.1f MB", bytes / (1024.0 * 1024.0))
+        if (bytes >= 1024L) return String.format(Locale.US, "%.1f KB", bytes / 1024.0)
         return "$bytes B"
     }
 
     private fun addUserMessage(text: String) {
-        val time = timeFormat.format(Date())
-        messages.add(ChatMessage(text, isUser = true, time = time))
+        messages.add(ChatMessage(text, isUser = true, time = timeFormat.format(Date())))
         adapter.notifyItemInserted(messages.size - 1)
         rvMessages.smoothScrollToPosition(messages.size - 1)
     }
 
-    private fun addPcMessage(
-        text: String,
-        imageUrl: String? = null,
-        isVolumeControl: Boolean = false,
-        volumeLevel: Int = 50
-    ) {
-        val time = timeFormat.format(Date())
-        messages.add(
-            ChatMessage(
-                message = text,
-                isUser = false,
-                time = time,
-                imageUrl = imageUrl,
-                isVolumeControl = isVolumeControl,
-                volumeLevel = volumeLevel
-            )
-        )
+    private fun addPcMessage(text: String, imageUrl: String? = null, isVolumeControl: Boolean = false, volumeLevel: Int = 50) {
+        messages.add(ChatMessage(text, isUser = false, time = timeFormat.format(Date()), imageUrl = imageUrl, isVolumeControl = isVolumeControl, volumeLevel = volumeLevel))
         adapter.notifyItemInserted(messages.size - 1)
         rvMessages.smoothScrollToPosition(messages.size - 1)
     }
@@ -1875,9 +2165,8 @@ class MainActivity : AppCompatActivity() {
 
     private fun sendVolumeUpdate(volume: Int) {
         pendingVolumeRunnable?.let { volumeHandler.removeCallbacks(it) }
-
         val now = System.currentTimeMillis()
-        if (now - lastVolumeSendTime > 120) {
+        if (now - lastVolumeSendTime > 90) {
             lastVolumeSendTime = now
             executeVolumeRequest(volume)
         } else {
@@ -1885,27 +2174,18 @@ class MainActivity : AppCompatActivity() {
                 lastVolumeSendTime = System.currentTimeMillis()
                 executeVolumeRequest(volume)
             }
-            volumeHandler.postDelayed(pendingVolumeRunnable!!, 120)
+            volumeHandler.postDelayed(pendingVolumeRunnable!!, 90)
         }
     }
 
     private fun executeVolumeRequest(volume: Int) {
-        val baseUrl = getBaseUrl()
-        val jsonMediaType = "application/json; charset=utf-8".toMediaType()
-        val jsonPayload = JSONObject().apply {
-            put("volume", volume)
-        }.toString()
-
-        val request = Request.Builder()
-            .url("$baseUrl/api/volume")
-            .post(jsonPayload.toRequestBody(jsonMediaType))
+        val req = Request.Builder()
+            .url("${getBaseUrl()}/api/volume")
+            .post(JSONObject().put("volume", volume).toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
             .build()
-
-        client.newCall(request).enqueue(object : Callback {
+        client.newCall(req).enqueue(object : Callback {
             override fun onFailure(call: Call, e: IOException) {}
-            override fun onResponse(call: Call, response: Response) {
-                response.close()
-            }
+            override fun onResponse(call: Call, response: Response) { response.close() }
         })
     }
 
@@ -1913,16 +2193,13 @@ class MainActivity : AppCompatActivity() {
 
     private fun showVolumeBottomSheet(initialVolume: Int) {
         if (isFinishing || isDestroyed) return
-
         val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as? android.view.inputmethod.InputMethodManager
         imm?.hideSoftInputFromWindow(currentFocus?.windowToken ?: window.decorView.windowToken, 0)
 
         activeVolumeBottomSheet?.let { dialog ->
             if (dialog.isShowing) {
-                val sb = dialog.findViewById<SeekBar>(R.id.sbBsVolume)
-                val tv = dialog.findViewById<TextView>(R.id.tvBsVolumePercent)
-                sb?.progress = initialVolume
-                tv?.text = "$initialVolume%"
+                dialog.findViewById<SeekBar>(R.id.sbBsVolume)?.progress = initialVolume
+                dialog.findViewById<TextView>(R.id.tvBsVolumePercent)?.text = "$initialVolume%"
                 return
             }
         }
@@ -1933,15 +2210,6 @@ class MainActivity : AppCompatActivity() {
 
         val tvPercent = view.findViewById<TextView>(R.id.tvBsVolumePercent)
         val sbVolume = view.findViewById<SeekBar>(R.id.sbBsVolume)
-        val btnClose = view.findViewById<TextView>(R.id.btnBsClose)
-
-        val btnMute = view.findViewById<TextView>(R.id.btnBsMute)
-        val btnVol15 = view.findViewById<TextView>(R.id.btnBsVol15)
-        val btnVol30 = view.findViewById<TextView>(R.id.btnBsVol30)
-        val btnVol50 = view.findViewById<TextView>(R.id.btnBsVol50)
-        val btnVol75 = view.findViewById<TextView>(R.id.btnBsVol75)
-        val btnVol100 = view.findViewById<TextView>(R.id.btnBsVol100)
-
         tvPercent.text = "$initialVolume%"
         sbVolume.progress = initialVolume
 
@@ -1953,36 +2221,71 @@ class MainActivity : AppCompatActivity() {
 
         sbVolume.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
             override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
-                if (fromUser) {
-                    tvPercent.text = "$progress%"
-                    sendVolumeUpdate(progress)
-                }
+                if (fromUser) { tvPercent.text = "$progress%"; sendVolumeUpdate(progress) }
             }
-
             override fun onStartTrackingTouch(seekBar: SeekBar?) {}
-
             override fun onStopTrackingTouch(seekBar: SeekBar?) {
-                val progress = seekBar?.progress ?: 50
-                tvPercent.text = "$progress%"
-                sendVolumeUpdate(progress)
+                val p = seekBar?.progress ?: 50
+                tvPercent.text = "$p%"; sendVolumeUpdate(p)
             }
         })
 
-        btnMute.setOnClickListener {
-            sendCommand("mute")
-        }
-        btnVol15.setOnClickListener { updateDialogVol(15) }
-        btnVol30.setOnClickListener { updateDialogVol(30) }
-        btnVol50.setOnClickListener { updateDialogVol(50) }
-        btnVol75.setOnClickListener { updateDialogVol(75) }
-        btnVol100.setOnClickListener { updateDialogVol(100) }
-
-        btnClose.setOnClickListener { dialog.dismiss() }
+        view.findViewById<TextView>(R.id.btnBsMute).setOnClickListener { sendCommand("mute") }
+        view.findViewById<TextView>(R.id.btnBsVol15).setOnClickListener { updateDialogVol(15) }
+        view.findViewById<TextView>(R.id.btnBsVol30).setOnClickListener { updateDialogVol(30) }
+        view.findViewById<TextView>(R.id.btnBsVol50).setOnClickListener { updateDialogVol(50) }
+        view.findViewById<TextView>(R.id.btnBsVol75).setOnClickListener { updateDialogVol(75) }
+        view.findViewById<TextView>(R.id.btnBsVol100).setOnClickListener { updateDialogVol(100) }
+        view.findViewById<TextView>(R.id.btnBsClose).setOnClickListener { dialog.dismiss() }
 
         activeVolumeBottomSheet = dialog
         dialog.show()
     }
 
+    private fun adjustPcVolumeDelta(delta: Int) {
+        cachedPcVolume = (cachedPcVolume + delta).coerceIn(0, 100)
+        showVolumeHud(cachedPcVolume)
+        sendVolumeUpdate(cachedPcVolume)
+    }
+
+    private fun showVolumeHud(volume: Int) {
+        val hud = findViewById<LinearLayout>(R.id.layoutVolumeHud) ?: return
+        findViewById<TextView>(R.id.tvVolumeHudText)?.text = "PC Volume: $volume%"
+        findViewById<TextView>(R.id.tvVolumeHudIcon)?.text = if (volume == 0) "🔇" else if (volume < 30) "🔉" else "🔊"
+        findViewById<ProgressBar>(R.id.pbVolumeHud)?.progress = volume
+        hud.alpha = 1f
+        hud.visibility = View.VISIBLE
+
+        activeVolumeBottomSheet?.let { dialog ->
+            if (dialog.isShowing) {
+                dialog.findViewById<SeekBar>(R.id.sbBsVolume)?.progress = volume
+                dialog.findViewById<TextView>(R.id.tvBsVolumePercent)?.text = "$volume%"
+            }
+        }
+        hideHudRunnable?.let { hudHandler.removeCallbacks(it) }
+        hideHudRunnable = Runnable {
+            hud.animate().alpha(0f).setDuration(250).withEndAction { hud.visibility = View.GONE }.start()
+        }
+        hudHandler.postDelayed(hideHudRunnable!!, 1500)
+    }
+
+    private fun fetchCurrentPcVolume() {
+        client.newCall(Request.Builder().url("${getBaseUrl()}/api/volume").get().build()).enqueue(object : Callback {
+            override fun onFailure(call: Call, e: IOException) {}
+            override fun onResponse(call: Call, response: Response) {
+                val body = response.body?.string() ?: ""
+                response.close()
+                try {
+                    val vol = JSONObject(body).optInt("volume", -1)
+                    if (vol >= 0) cachedPcVolume = vol
+                } catch (_: Exception) {}
+            }
+        })
+    }
+
+    // ==========================================
+    // Settings, Updates (SemVer) & More Menu
+    // ==========================================
     private fun showSettingsDialog() {
         val dialog = BottomSheetDialog(this)
         val view = LayoutInflater.from(this).inflate(R.layout.bottom_sheet_settings, null)
@@ -1992,9 +2295,10 @@ class MainActivity : AppCompatActivity() {
         val etPort = view.findViewById<EditText>(R.id.etPort)
         val btnAutoDiscover = view.findViewById<View>(R.id.btnAutoDiscover)
         val tvAutoDiscoverText = view.findViewById<TextView>(R.id.tvAutoDiscoverText)
-
         val switchKeepBackground = view.findViewById<SwitchCompat>(R.id.switchKeepBackground)
         val switchHwVolume = view.findViewById<SwitchCompat>(R.id.switchHwVolume)
+        val switchPreferSsh = view.findViewById<SwitchCompat>(R.id.switchPreferSsh)
+        val btnTestPcToast = view.findViewById<View>(R.id.btnTestPcToast)
         val btnCheckUpdates = view.findViewById<View>(R.id.btnCheckUpdates)
         val tvCheckUpdatesText = view.findViewById<TextView>(R.id.tvCheckUpdatesText)
         val btnCloseSettings = view.findViewById<ImageButton>(R.id.btnCloseSettings)
@@ -2002,28 +2306,18 @@ class MainActivity : AppCompatActivity() {
         val tvPairBadge = view.findViewById<TextView>(R.id.tvPairBadge)
         val tvVersionBadge = view.findViewById<TextView>(R.id.tvVersionBadge)
 
-        val appVersion = try {
-            packageManager.getPackageInfo(packageName, 0).versionName ?: "2.4.0"
-        } catch (e: Exception) {
-            "2.4.0"
-        }
-        tvVersionBadge?.text = "v$appVersion"
-
+        tvVersionBadge?.text = "v${getAppVersionName()}"
         etIp.setText(prefs.getString("pc_ip", "192.168.11.110"))
         etPort.setText(prefs.getString("pc_port", "5050"))
         switchKeepBackground?.isChecked = prefs.getBoolean("keep_background", false)
         switchHwVolume?.isChecked = prefs.getBoolean("hw_volume_control", true)
+        switchPreferSsh?.isChecked = prefs.getBoolean("prefer_ssh", true)
 
         btnAutoDiscover?.setOnClickListener {
             tvAutoDiscoverText?.text = "⏳ Searching network..."
             discoverPcServer(
-                onSuccess = { foundIp ->
-                    etIp.setText(foundIp)
-                    tvAutoDiscoverText?.text = "✅ Found PC: $foundIp"
-                },
-                onFailed = {
-                    tvAutoDiscoverText?.text = "❌ PC not found. Ensure server is running."
-                }
+                onSuccess = { foundIp -> etIp.setText(foundIp); tvAutoDiscoverText?.text = "✅ Found PC: $foundIp" },
+                onFailed = { tvAutoDiscoverText?.text = "❌ PC not found." }
             )
         }
 
@@ -2032,9 +2326,7 @@ class MainActivity : AppCompatActivity() {
         val hasToken = !prefs.getString("auth_token", null).isNullOrEmpty()
         tvPairStatusText?.text = if (hasToken) "🛡️ Re-pair Device with PC" else "🛡️ Pair Device with PC"
         tvPairBadge?.text = if (hasToken) "Paired ✅" else "Unpaired ⚠️"
-        if (!hasToken) {
-            tvPairBadge?.setTextColor(Color.parseColor("#F59E0B"))
-        }
+        if (!hasToken) tvPairBadge?.setTextColor(Color.parseColor("#F59E0B"))
 
         btnRePair?.setOnClickListener {
             prefs.edit().remove("auth_token").apply()
@@ -2042,32 +2334,46 @@ class MainActivity : AppCompatActivity() {
             startDevicePairingFlow()
         }
 
-        btnCheckUpdates?.setOnClickListener {
-            checkForUpdates(tvCheckUpdatesText)
+        btnTestPcToast?.setOnClickListener {
+            val req = Request.Builder()
+                .url("${getBaseUrl()}/api/notify/test")
+                .post("{}".toRequestBody("application/json".toMediaType()))
+                .build()
+            client.newCall(req).enqueue(object : Callback {
+                override fun onFailure(call: Call, e: IOException) {
+                    runOnUiThread { Toast.makeText(this@MainActivity, "❌ Could not reach PC", Toast.LENGTH_SHORT).show() }
+                }
+                override fun onResponse(call: Call, response: Response) {
+                    val ok = response.isSuccessful
+                    response.close()
+                    runOnUiThread {
+                        Toast.makeText(this@MainActivity, if (ok) "✨ Check your Windows PC screen!" else "⚠️ Auth required", Toast.LENGTH_SHORT).show()
+                    }
+                }
+            })
         }
 
-        btnCloseSettings?.setOnClickListener {
-            dialog.dismiss()
-        }
+        btnCheckUpdates?.setOnClickListener { checkForUpdates(tvCheckUpdatesText) }
+        btnCloseSettings?.setOnClickListener { dialog.dismiss() }
 
         btnSaveSettings?.setOnClickListener {
             val newIp = etIp.text.toString().trim()
             val newPort = etPort.text.toString().trim()
             val isBgEnabled = switchKeepBackground?.isChecked ?: false
             val isHwVolEnabled = switchHwVolume?.isChecked ?: true
+            val isPreferSsh = switchPreferSsh?.isChecked ?: true
 
-            prefs.edit().putBoolean("hw_volume_control", isHwVolEnabled).apply()
+            prefs.edit()
+                .putBoolean("hw_volume_control", isHwVolEnabled)
+                .putBoolean("prefer_ssh", isPreferSsh)
+                .apply()
 
             if (newIp.isNotEmpty()) {
-                prefs.edit()
-                    .putString("pc_ip", newIp)
-                    .putString("pc_port", if (newPort.isNotEmpty()) newPort else "5050")
-                    .apply()
-                Toast.makeText(this, "Settings saved successfully", Toast.LENGTH_SHORT).show()
+                prefs.edit().putString("pc_ip", newIp).putString("pc_port", newPort.ifEmpty { "5050" }).apply()
+                Toast.makeText(this, "Settings saved", Toast.LENGTH_SHORT).show()
                 checkConnection()
             }
 
-            // Handle background service toggle
             val wasBgEnabled = prefs.getBoolean("keep_background", false)
             if (isBgEnabled != wasBgEnabled) {
                 if (isBgEnabled) {
@@ -2077,19 +2383,28 @@ class MainActivity : AppCompatActivity() {
                     } else {
                         PcBackgroundService.start(this)
                         prefs.edit().putBoolean("keep_background", true).apply()
-                        Toast.makeText(this, "🔄 Persistent background service started", Toast.LENGTH_SHORT).show()
                     }
                 } else {
                     PcBackgroundService.stop(this)
                     prefs.edit().putBoolean("keep_background", false).apply()
-                    Toast.makeText(this, "Background service stopped", Toast.LENGTH_SHORT).show()
                 }
             }
-
             dialog.dismiss()
         }
-
         dialog.show()
+    }
+
+    private fun isNewerVersion(remoteTag: String, currentVer: String): Boolean {
+        val rParts = remoteTag.trimStart('v', 'V').split('.').mapNotNull { it.toIntOrNull() }
+        val cParts = currentVer.trimStart('v', 'V').split('.').mapNotNull { it.toIntOrNull() }
+        val maxLen = maxOf(rParts.size, cParts.size)
+        for (i in 0 until maxLen) {
+            val r = rParts.getOrElse(i) { 0 }
+            val c = cParts.getOrElse(i) { 0 }
+            if (r > c) return true
+            if (r < c) return false
+        }
+        return false
     }
 
     private fun checkForUpdates(statusView: TextView?) {
@@ -2103,12 +2418,12 @@ class MainActivity : AppCompatActivity() {
             override fun onFailure(call: Call, e: IOException) {
                 runOnUiThread {
                     statusView?.text = "❌ Check failed: ${e.message}"
-                    Toast.makeText(this@MainActivity, "Could not check for updates", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(this@MainActivity, "Could not check updates", Toast.LENGTH_SHORT).show()
                 }
             }
-
             override fun onResponse(call: Call, response: Response) {
                 val body = response.body?.string() ?: ""
+                response.close()
                 try {
                     val json = JSONObject(body)
                     val tagName = json.optString("tag_name", "")
@@ -2117,45 +2432,35 @@ class MainActivity : AppCompatActivity() {
                     if (assets != null) {
                         for (i in 0 until assets.length()) {
                             val asset = assets.getJSONObject(i)
-                            val name = asset.optString("name", "")
-                            if (name.endsWith(".apk")) {
+                            if (asset.optString("name", "").endsWith(".apk")) {
                                 apkUrl = asset.optString("browser_download_url")
                                 break
                             }
                         }
                     }
-
                     runOnUiThread {
-                        val currentVersion = "v" + try {
-                            packageManager.getPackageInfo(packageName, 0).versionName ?: "2.4.0"
-                        } catch (e: Exception) {
-                            "2.4.0"
-                        }
-                        if (tagName.isNotEmpty() && tagName != currentVersion) {
-                            statusView?.text = "🚀 New update available: $tagName"
+                        val currentVersion = getAppVersionName()
+                        if (tagName.isNotEmpty() && isNewerVersion(tagName, currentVersion)) {
+                            statusView?.text = "🚀 Update available: $tagName"
                             AlertDialog.Builder(this@MainActivity)
                                 .setTitle("🚀 New Version Available: $tagName")
-                                .setMessage("A new version ($tagName) is available on GitHub with the latest improvements!\n\nWould you like to download and install it now?")
+                                .setMessage("A new release ($tagName) is ready! Current: v$currentVersion.\n\nDownload and install directly?")
                                 .setPositiveButton("🚀 Download & Install") { _, _ ->
                                     if (apkUrl != null) {
                                         startInAppUpdateDownload(apkUrl, tagName)
                                     } else {
-                                        val targetUrl = "https://github.com/Ayoubvvch/pc-controller/releases/latest"
-                                        val browserIntent = Intent(Intent.ACTION_VIEW, Uri.parse(targetUrl))
-                                        startActivity(browserIntent)
+                                        startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://github.com/Ayoubvvch/pc-controller/releases/latest")))
                                     }
                                 }
                                 .setNegativeButton("Later", null)
                                 .show()
                         } else {
-                            statusView?.text = "✅ App is up to date ($currentVersion)"
-                            Toast.makeText(this@MainActivity, "You have the latest version ($currentVersion)!", Toast.LENGTH_SHORT).show()
+                            statusView?.text = "✅ Up to date (v$currentVersion)"
+                            Toast.makeText(this@MainActivity, "You have the latest version (v$currentVersion)!", Toast.LENGTH_SHORT).show()
                         }
                     }
-                } catch (e: Exception) {
-                    runOnUiThread {
-                        statusView?.text = "❌ Error parsing update info"
-                    }
+                } catch (_: Exception) {
+                    runOnUiThread { statusView?.text = "❌ Error checking updates" }
                 }
             }
         })
@@ -2171,212 +2476,122 @@ class MainActivity : AppCompatActivity() {
         val btnCancel = dialogView.findViewById<TextView>(R.id.btnCancelDownload)
 
         tvTitle.text = "📥 Downloading Update ($tagName)"
-        tvStatus.text = "Connecting to GitHub Releases..."
-
-        val downloadDialog = AlertDialog.Builder(this)
-            .setView(dialogView)
-            .setCancelable(false)
-            .create()
-
+        val downloadDialog = AlertDialog.Builder(this).setView(dialogView).setCancelable(false).create()
         downloadDialog.show()
 
-        val request = Request.Builder()
-            .url(apkUrl)
-            .header("User-Agent", "PCRemote-Android")
-            .build()
-        val downloadCall = client.newCall(request)
-
-        btnCancel.setOnClickListener {
-            downloadCall.cancel()
-            downloadDialog.dismiss()
-            Toast.makeText(this, "Download cancelled", Toast.LENGTH_SHORT).show()
-        }
+        val downloadCall = transferClient.newCall(Request.Builder().url(apkUrl).header("User-Agent", "PCRemote-Android").build())
+        btnCancel.setOnClickListener { downloadCall.cancel(); downloadDialog.dismiss() }
 
         downloadCall.enqueue(object : Callback {
             override fun onFailure(call: Call, e: IOException) {
                 if (call.isCanceled()) return
-                runOnUiThread {
-                    downloadDialog.dismiss()
-                    Toast.makeText(this@MainActivity, "Download failed: ${e.message}", Toast.LENGTH_LONG).show()
-                }
+                runOnUiThread { downloadDialog.dismiss(); Toast.makeText(this@MainActivity, "Download failed: ${e.message}", Toast.LENGTH_LONG).show() }
             }
-
             override fun onResponse(call: Call, response: Response) {
-                if (!response.isSuccessful) {
-                    runOnUiThread {
-                        downloadDialog.dismiss()
-                        Toast.makeText(this@MainActivity, "Server returned error: ${response.code}", Toast.LENGTH_LONG).show()
-                    }
+                if (!response.isSuccessful || response.body == null) {
+                    response.close()
+                    runOnUiThread { downloadDialog.dismiss(); Toast.makeText(this@MainActivity, "Server error ${response.code}", Toast.LENGTH_LONG).show() }
                     return
                 }
-
-                val body = response.body
-                if (body == null) {
-                    runOnUiThread {
-                        downloadDialog.dismiss()
-                        Toast.makeText(this@MainActivity, "Empty response body", Toast.LENGTH_SHORT).show()
-                    }
-                    return
-                }
-
+                val body = response.body!!
                 val totalLength = body.contentLength()
-                val targetDir = getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: cacheDir
-                val apkFile = File(targetDir, "PCRemote-$tagName.apk")
-
+                val apkFile = File(getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: cacheDir, "PCRemote-$tagName.apk")
                 try {
-                    val inputStream = body.byteStream()
-                    val outputStream = FileOutputStream(apkFile)
-                    val buffer = ByteArray(8192)
-                    var bytesDownloaded = 0L
-                    var lastUpdateMs = 0L
-
-                    while (true) {
-                        val read = inputStream.read(buffer)
-                        if (read == -1) break
-                        outputStream.write(buffer, 0, read)
-                        bytesDownloaded += read
-
-                        val now = System.currentTimeMillis()
-                        if (now - lastUpdateMs > 100 || bytesDownloaded == totalLength) {
-                            lastUpdateMs = now
-                            val percent = if (totalLength > 0) ((bytesDownloaded * 100) / totalLength).toInt() else 0
-                            val downloadedStr = String.format(Locale.US, "%.1f MB", bytesDownloaded / (1024.0 * 1024.0))
-                            val totalStr = if (totalLength > 0) String.format(Locale.US, "%.1f MB", totalLength / (1024.0 * 1024.0)) else "Unknown"
-
-                            runOnUiThread {
-                                pb.isIndeterminate = totalLength <= 0
-                                if (totalLength > 0) {
-                                    pb.progress = percent
-                                    tvPercent.text = "$percent%"
-                                } else {
-                                    tvPercent.text = ""
+                    body.byteStream().use { inp ->
+                        FileOutputStream(apkFile).use { out ->
+                            val buf = ByteArray(16384)
+                            var bytesDownloaded = 0L
+                            var lastUpdateMs = 0L
+                            while (true) {
+                                val read = inp.read(buf)
+                                if (read == -1) break
+                                out.write(buf, 0, read)
+                                bytesDownloaded += read
+                                val now = System.currentTimeMillis()
+                                if (now - lastUpdateMs > 100 || bytesDownloaded == totalLength) {
+                                    lastUpdateMs = now
+                                    val pct = if (totalLength > 0) ((bytesDownloaded * 100) / totalLength).toInt() else 0
+                                    val dStr = String.format(Locale.US, "%.1f MB", bytesDownloaded / (1024.0 * 1024.0))
+                                    val tStr = if (totalLength > 0) String.format(Locale.US, "%.1f MB", totalLength / (1024.0 * 1024.0)) else "?"
+                                    runOnUiThread {
+                                        pb.isIndeterminate = totalLength <= 0
+                                        if (totalLength > 0) { pb.progress = pct; tvPercent.text = "$pct%" }
+                                        tvStatus.text = "Downloading PCRemote-$tagName.apk..."
+                                        tvBytes.text = "$dStr / $tStr"
+                                    }
                                 }
-                                tvStatus.text = "Downloading PCRemote-$tagName.apk..."
-                                tvBytes.text = "$downloadedStr / $totalStr"
                             }
                         }
                     }
-
-                    outputStream.flush()
-                    outputStream.close()
-                    inputStream.close()
-
-                    runOnUiThread {
-                        downloadDialog.dismiss()
-                        Toast.makeText(this@MainActivity, "✅ Download complete! Starting installer...", Toast.LENGTH_SHORT).show()
-                        installDownloadedApk(apkFile)
-                    }
+                    response.close()
+                    runOnUiThread { downloadDialog.dismiss(); installDownloadedApk(apkFile) }
                 } catch (e: Exception) {
-                    if (call.isCanceled()) return
-                    runOnUiThread {
-                        downloadDialog.dismiss()
-                        Toast.makeText(this@MainActivity, "Download failed: ${e.message}", Toast.LENGTH_LONG).show()
-                    }
+                    response.close()
+                    if (!call.isCanceled()) runOnUiThread { downloadDialog.dismiss(); Toast.makeText(this@MainActivity, "Failed: ${e.message}", Toast.LENGTH_LONG).show() }
                 }
             }
         })
     }
 
     private fun installDownloadedApk(apkFile: File) {
-        if (!apkFile.exists()) {
-            Toast.makeText(this, "Downloaded APK file not found", Toast.LENGTH_SHORT).show()
+        if (!apkFile.exists()) return
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !packageManager.canRequestPackageInstalls()) {
+            pendingApkToInstall = apkFile
+            AlertDialog.Builder(this)
+                .setTitle("Permission Required")
+                .setMessage("Please enable 'Allow from this source' to install updates directly.")
+                .setPositiveButton("Settings") { _, _ ->
+                    installPermissionLauncher.launch(Intent(android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:$packageName")))
+                }
+                .setNegativeButton("Cancel", null)
+                .show()
             return
         }
-
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            if (!packageManager.canRequestPackageInstalls()) {
-                pendingApkToInstall = apkFile
-                AlertDialog.Builder(this)
-                    .setTitle("Permission Required")
-                    .setMessage("To install the new update, Android requires permission to allow install from this app.\n\nPlease enable 'Allow from this source' on the next screen.")
-                    .setPositiveButton("Settings") { _, _ ->
-                        val intent = Intent(android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES).apply {
-                            data = Uri.parse("package:$packageName")
-                        }
-                        installPermissionLauncher.launch(intent)
-                    }
-                    .setNegativeButton("Cancel", null)
-                    .show()
-                return
-            }
-        }
-
         launchPackageInstaller(apkFile)
     }
 
     private fun launchPackageInstaller(apkFile: File) {
         try {
-            val apkUri = FileProvider.getUriForFile(
-                this,
-                "${applicationContext.packageName}.provider",
-                apkFile
-            )
+            val apkUri = FileProvider.getUriForFile(this, "${applicationContext.packageName}.provider", apkFile)
             val intent = Intent(Intent.ACTION_VIEW).apply {
                 setDataAndType(apkUri, "application/vnd.android.package-archive")
-                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
             }
             startActivity(intent)
         } catch (e: Exception) {
-            Toast.makeText(this, "Could not launch package installer: ${e.message}", Toast.LENGTH_LONG).show()
+            Toast.makeText(this, "Installer error: ${e.message}", Toast.LENGTH_LONG).show()
         }
     }
 
-    private fun adjustPcVolumeDelta(delta: Int) {
-        cachedPcVolume = (cachedPcVolume + delta).coerceIn(0, 100)
-        showVolumeHud(cachedPcVolume)
-        sendVolumeUpdate(cachedPcVolume)
-    }
+    private fun showMoreMenu(anchor: View) {
+        val dialog = BottomSheetDialog(this)
+        val view = LayoutInflater.from(this).inflate(R.layout.bottom_sheet_more_menu, null)
+        dialog.setContentView(view)
 
-    private fun showVolumeHud(volume: Int) {
-        val hud = findViewById<LinearLayout>(R.id.layoutVolumeHud) ?: return
-        val tvText = findViewById<TextView>(R.id.tvVolumeHudText)
-        val tvIcon = findViewById<TextView>(R.id.tvVolumeHudIcon)
-        val pb = findViewById<ProgressBar>(R.id.pbVolumeHud)
-
-        tvText?.text = "PC Volume: $volume%"
-        tvIcon?.text = if (volume == 0) "🔇" else if (volume < 30) "🔉" else "🔊"
-        pb?.progress = volume
-
-        hud.alpha = 1f
-        hud.visibility = View.VISIBLE
-
-        activeVolumeBottomSheet?.let { dialog ->
-            if (dialog.isShowing) {
-                val sb = dialog.findViewById<SeekBar>(R.id.sbBsVolume)
-                val tv = dialog.findViewById<TextView>(R.id.tvBsVolumePercent)
-                sb?.progress = volume
-                tv?.text = "$volume%"
-            }
+        view.findViewById<ImageButton>(R.id.btnCloseMoreMenu)?.setOnClickListener { dialog.dismiss() }
+        view.findViewById<View>(R.id.itemMenuTrackpad)?.setOnClickListener { dialog.dismiss(); openTrackpadDialog() }
+        view.findViewById<View>(R.id.itemMenuDashboard)?.setOnClickListener { dialog.dismiss(); openDashboardSheet() }
+        view.findViewById<View>(R.id.itemMenuClipboard)?.setOnClickListener { dialog.dismiss(); showClipboardHistoryDialog() }
+        view.findViewById<View>(R.id.itemMenuFiles)?.setOnClickListener { dialog.dismiss(); showFileBrowserDialog() }
+        view.findViewById<View>(R.id.itemMenuLoop)?.setOnClickListener { dialog.dismiss(); showLoopVideoOptionsDialog() }
+        view.findViewById<View>(R.id.itemMenuSettings)?.setOnClickListener { dialog.dismiss(); showSettingsDialog() }
+        view.findViewById<View>(R.id.itemMenuClearChat)?.setOnClickListener {
+            dialog.dismiss()
+            messages.clear()
+            adapter.notifyDataSetChanged()
+            prefs.edit().remove("chat_history_v3").apply()
+            addPcMessage("🧹 Activity timeline cleared.")
         }
-
-        hideHudRunnable?.let { hudHandler.removeCallbacks(it) }
-        hideHudRunnable = Runnable {
-            hud.animate().alpha(0f).setDuration(250).withEndAction {
-                hud.visibility = View.GONE
-            }.start()
+        view.findViewById<View>(R.id.itemMenuRefresh)?.setOnClickListener {
+            dialog.dismiss()
+            checkConnection(autoDiscoverOnFail = true)
         }
-        hudHandler.postDelayed(hideHudRunnable!!, 1500)
+        dialog.show()
     }
 
-    private fun fetchCurrentPcVolume() {
-        val baseUrl = getBaseUrl()
-        val request = Request.Builder().url("$baseUrl/api/volume").get().build()
-        client.newCall(request).enqueue(object : Callback {
-            override fun onFailure(call: Call, e: IOException) {}
-            override fun onResponse(call: Call, response: Response) {
-                val body = response.body?.string() ?: ""
-                try {
-                    val json = JSONObject(body)
-                    val vol = json.optInt("volume", -1)
-                    if (vol >= 0) {
-                        cachedPcVolume = vol
-                    }
-                } catch (ignored: Exception) {}
-            }
-        })
-    }
-
+    // ==========================================
+    // Clipboard Paste & Enhanced Win+V History
+    // ==========================================
     private fun showPasteToPcDialog() {
         val view = LayoutInflater.from(this).inflate(R.layout.dialog_paste_clipboard, null)
         val etText = view.findViewById<EditText>(R.id.etClipboardText)
@@ -2386,65 +2601,37 @@ class MainActivity : AppCompatActivity() {
 
         fun updateCount() {
             val len = etText?.text?.length ?: 0
-            tvCharCount?.text = "$len character${if (len == 1) "" else "s"}"
+            tvCharCount?.text = "$len char${if (len == 1) "" else "s"}"
         }
-
         etText?.addTextChangedListener(object : TextWatcher {
             override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
-            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
-                updateCount()
-            }
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) { updateCount() }
             override fun afterTextChanged(s: Editable?) {}
         })
 
         val clipboardManager = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-        if (clipboardManager != null && clipboardManager.hasPrimaryClip()) {
-            val clipData = clipboardManager.primaryClip
-            if (clipData != null && clipData.itemCount > 0) {
-                val text = clipData.getItemAt(0)?.coerceToText(this)?.toString()
-                if (!text.isNullOrBlank()) {
-                    etText?.setText(text)
-                    etText?.setSelection(text.length)
-                    updateCount()
-                }
-            }
+        val initialClip = clipboardManager?.primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.coerceToText(this)?.toString()
+        if (!initialClip.isNullOrBlank()) {
+            etText?.setText(initialClip)
+            etText?.setSelection(initialClip.length)
+            updateCount()
         }
 
         btnPasteFromPhone?.setOnClickListener {
-            if (clipboardManager != null && clipboardManager.hasPrimaryClip()) {
-                val clipData = clipboardManager.primaryClip
-                if (clipData != null && clipData.itemCount > 0) {
-                    val text = clipData.getItemAt(0)?.coerceToText(this)?.toString()
-                    if (!text.isNullOrBlank()) {
-                        etText?.setText(text)
-                        etText?.setSelection(text.length)
-                        updateCount()
-                        Toast.makeText(this, "📋 Pasted from phone clipboard", Toast.LENGTH_SHORT).show()
-                    } else {
-                        Toast.makeText(this, "Phone clipboard is empty", Toast.LENGTH_SHORT).show()
-                    }
-                } else {
-                    Toast.makeText(this, "Phone clipboard is empty", Toast.LENGTH_SHORT).show()
-                }
+            val txt = clipboardManager?.primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.coerceToText(this)?.toString()
+            if (!txt.isNullOrBlank()) {
+                etText?.setText(txt); etText?.setSelection(txt.length); updateCount()
             } else {
                 Toast.makeText(this, "Phone clipboard is empty", Toast.LENGTH_SHORT).show()
             }
         }
-
-        btnClear?.setOnClickListener {
-            etText?.setText("")
-            updateCount()
-        }
+        btnClear?.setOnClickListener { etText?.setText(""); updateCount() }
 
         AlertDialog.Builder(this)
             .setView(view)
             .setPositiveButton("🚀 Send to PC") { _, _ ->
                 val textToSend = etText?.text?.toString() ?: ""
-                if (textToSend.isBlank()) {
-                    Toast.makeText(this, "Please enter or paste some text first", Toast.LENGTH_SHORT).show()
-                } else {
-                    sendClipboardToPc(textToSend)
-                }
+                if (textToSend.isNotBlank()) sendClipboardToPc(textToSend)
             }
             .setNegativeButton("Cancel", null)
             .show()
@@ -2452,105 +2639,43 @@ class MainActivity : AppCompatActivity() {
 
     private fun sendClipboardToPc(text: String, isRetry: Boolean = false) {
         val preview = if (text.length > 80) text.take(80) + "..." else text
-        if (!isRetry) {
-            addUserMessage("📋 [Sent to PC Clipboard]:\n$preview")
-        }
+        if (!isRetry) addUserMessage("📋 [Sent to PC Clipboard]:\n$preview")
 
         val baseUrl = getBaseUrl()
-        val jsonPayload = JSONObject().apply {
-            put("text", text)
-        }.toString()
-
-        val requestBody = jsonPayload.toRequestBody("application/json; charset=utf-8".toMediaType())
-        val request = Request.Builder()
+        val req = Request.Builder()
             .url("$baseUrl/api/clipboard")
-            .post(requestBody)
+            .post(JSONObject().put("text", text).toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
             .build()
 
-        client.newCall(request).enqueue(object : Callback {
+        client.newCall(req).enqueue(object : Callback {
             override fun onFailure(call: Call, e: IOException) {
                 runOnUiThread {
                     if (!isRetry) {
-                        tvConnectionStatus.text = "🟡 Auto-discovering PC in network..."
-                        tvConnectionStatus.setTextColor(Color.parseColor("#F59E0B"))
                         discoverPcServer(
-                            onSuccess = {
-                                sendClipboardToPc(text, isRetry = true)
-                            },
-                            onFailed = {
-                                addPcMessage("❌ Failed to send text to PC clipboard ($baseUrl)\nCheck your connection and ensure the server is running.")
-                                markDisconnected(baseUrl)
-                                Toast.makeText(this@MainActivity, "Connection failed", Toast.LENGTH_SHORT).show()
-                            }
+                            onSuccess = { sendClipboardToPc(text, isRetry = true) },
+                            onFailed = { addPcMessage("❌ Failed to send clipboard ($baseUrl)."); markDisconnected(baseUrl) }
                         )
                     } else {
-                        addPcMessage("❌ Failed to send text to PC clipboard ($baseUrl)\nEnsure the server is running and connected to Wi-Fi.")
+                        addPcMessage("❌ Failed to send clipboard ($baseUrl).")
                         markDisconnected(baseUrl)
                     }
                 }
             }
-
             override fun onResponse(call: Call, response: Response) {
                 val body = response.body?.string() ?: ""
-                var success = response.isSuccessful
-                var message = "📋 Text copied to PC clipboard successfully!"
-                try {
-                    val json = JSONObject(body)
-                    if (json.has("message")) {
-                        message = json.getString("message")
-                    }
-                    if (json.optString("status") == "error") {
-                        success = false
-                    }
-                } catch (ignored: Exception) {}
-
+                val ok = response.isSuccessful
+                response.close()
+                var msg = "📋 Copied to PC clipboard!"
+                try { msg = JSONObject(body).optString("message", msg) } catch (_: Exception) {}
                 runOnUiThread {
                     markConnected(baseUrl)
-                    if (success) {
-                        val fullReply = "$message\n\nPreview: \"$preview\"\n\n💡 Ready! Press Ctrl + V on your PC to paste."
-                        addPcMessage(fullReply)
-                        Toast.makeText(this@MainActivity, "📋 Copied to PC clipboard!", Toast.LENGTH_SHORT).show()
-                    } else {
-                        addPcMessage("❌ Could not copy to PC clipboard: $message")
-                    }
+                    if (ok) {
+                        addPcMessage("$msg\n\nPreview: \"$preview\"\n💡 Smooth notification shown on PC — press Ctrl + V!")
+                        Toast.makeText(this@MainActivity, "📋 Copied to PC!", Toast.LENGTH_SHORT).show()
+                    } else addPcMessage("❌ $msg")
                 }
             }
         })
-    }
-
-    private fun showMoreMenu(anchor: View) {
-        val dialog = BottomSheetDialog(this)
-        val view = LayoutInflater.from(this).inflate(R.layout.bottom_sheet_more_menu, null)
-        dialog.setContentView(view)
-
-        view.findViewById<ImageButton>(R.id.btnCloseMoreMenu)?.setOnClickListener { dialog.dismiss() }
-
-        view.findViewById<View>(R.id.itemMenuClipboard)?.setOnClickListener {
-            dialog.dismiss()
-            showClipboardHistoryDialog()
-        }
-
-        view.findViewById<View>(R.id.itemMenuFiles)?.setOnClickListener {
-            dialog.dismiss()
-            showFileBrowserDialog()
-        }
-
-        view.findViewById<View>(R.id.itemMenuLoop)?.setOnClickListener {
-            dialog.dismiss()
-            showLoopVideoOptionsDialog()
-        }
-
-        view.findViewById<View>(R.id.itemMenuSettings)?.setOnClickListener {
-            dialog.dismiss()
-            showSettingsDialog()
-        }
-
-        view.findViewById<View>(R.id.itemMenuRefresh)?.setOnClickListener {
-            dialog.dismiss()
-            checkConnection(autoDiscoverOnFail = true)
-        }
-
-        dialog.show()
     }
 
     private fun showClipboardHistoryDialog() {
@@ -2568,90 +2693,93 @@ class MainActivity : AppCompatActivity() {
         val pbHistoryLoading = dialog.findViewById<ProgressBar>(R.id.pbHistoryLoading)
         val tvEmptyHistory = dialog.findViewById<TextView>(R.id.tvEmptyHistory)
         val rvClipboardHistory = dialog.findViewById<RecyclerView>(R.id.rvClipboardHistory)
+        val layoutClipboardImageBanner = dialog.findViewById<View>(R.id.layoutClipboardImageBanner)
 
         rvClipboardHistory.layoutManager = LinearLayoutManager(this)
-
         var allItems = listOf<PcClipboardHistoryItem>()
+        lateinit var loadHistory: () -> Unit
 
-        val adapter = ClipboardHistoryAdapter(
+        val clipAdapter = ClipboardHistoryAdapter(
             items = emptyList(),
             onCopyPhone = { item ->
-                val clipboardManager = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                val clip = android.content.ClipData.newPlainText("PC Clipboard", item.text)
-                clipboardManager?.setPrimaryClip(clip)
-                Toast.makeText(this, "📋 Copied to phone clipboard!", Toast.LENGTH_SHORT).show()
+                val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                cm?.setPrimaryClip(ClipData.newPlainText("PC Clipboard", item.text))
+                Toast.makeText(this, "📋 Copied to phone!", Toast.LENGTH_SHORT).show()
             },
             onSetPc = { item ->
                 sendClipboardToPc(item.text)
-                Toast.makeText(this, "💻 Activated on PC clipboard!", Toast.LENGTH_SHORT).show()
+                Toast.makeText(this, "💻 Activated on PC!", Toast.LENGTH_SHORT).show()
+            },
+            onPin = { item ->
+                val body = JSONObject().put("id", item.id).put("text", item.text).toString()
+                    .toRequestBody("application/json".toMediaType())
+                client.newCall(Request.Builder().url("${getBaseUrl()}/api/clipboard/pin").post(body).build()).enqueue(object : Callback {
+                    override fun onFailure(call: Call, e: IOException) {}
+                    override fun onResponse(call: Call, response: Response) {
+                        response.close()
+                        runOnUiThread { loadHistory() }
+                    }
+                })
+            },
+            onDelete = { item ->
+                val body = JSONObject().put("id", item.id).put("text", item.text).toString()
+                    .toRequestBody("application/json".toMediaType())
+                client.newCall(Request.Builder().url("${getBaseUrl()}/api/clipboard/delete").post(body).build()).enqueue(object : Callback {
+                    override fun onFailure(call: Call, e: IOException) {}
+                    override fun onResponse(call: Call, response: Response) {
+                        response.close()
+                        runOnUiThread { loadHistory() }
+                    }
+                })
             }
         )
-        rvClipboardHistory.adapter = adapter
+        rvClipboardHistory.adapter = clipAdapter
 
         fun applyFilter(query: String) {
             val q = query.trim().lowercase()
-            val filtered = if (q.isEmpty()) {
-                allItems
-            } else {
-                allItems.filter { it.text.lowercase().contains(q) }
-            }
-            adapter.updateList(filtered)
+            val filtered = if (q.isEmpty()) allItems else allItems.filter { it.text.lowercase().contains(q) }
+            clipAdapter.updateList(filtered)
             tvHistoryCount.text = "${filtered.size} item${if (filtered.size == 1) "" else "s"}"
-            if (filtered.isEmpty()) {
-                tvEmptyHistory.visibility = View.VISIBLE
-                if (allItems.isEmpty()) {
-                    tvEmptyHistory.text = "📋 No PC clipboard history yet.\n\nItems copied on your PC (or sent from this phone) will automatically appear here!"
-                } else {
-                    tvEmptyHistory.text = "🔍 No clipboard items matched \"$query\""
-                }
-            } else {
-                tvEmptyHistory.visibility = View.GONE
-            }
+            tvEmptyHistory.visibility = if (filtered.isEmpty()) View.VISIBLE else View.GONE
         }
 
-        fun loadHistory() {
+        loadHistory = {
             pbHistoryLoading.visibility = View.VISIBLE
             tvEmptyHistory.visibility = View.GONE
-            val baseUrl = getBaseUrl()
-
-            val request = Request.Builder()
-                .url("$baseUrl/api/clipboard/history")
-                .get()
-                .build()
-
-            client.newCall(request).enqueue(object : Callback {
+            client.newCall(Request.Builder().url("${getBaseUrl()}/api/clipboard/history").get().build()).enqueue(object : Callback {
                 override fun onFailure(call: Call, e: IOException) {
                     runOnUiThread {
                         pbHistoryLoading.visibility = View.GONE
                         tvEmptyHistory.visibility = View.VISIBLE
-                        tvEmptyHistory.text = "❌ Failed to connect to PC.\nMake sure the server is running."
-                        Toast.makeText(this@MainActivity, "Failed to load clipboard history", Toast.LENGTH_SHORT).show()
+                        tvEmptyHistory.text = "❌ Failed to connect to PC."
                     }
                 }
-
                 override fun onResponse(call: Call, response: Response) {
                     val body = response.body?.string() ?: ""
+                    response.close()
                     val list = mutableListOf<PcClipboardHistoryItem>()
+                    var hasImg = false
                     try {
                         val json = JSONObject(body)
-                        val historyArr = json.optJSONArray("history") ?: JSONArray()
-                        for (i in 0 until historyArr.length()) {
-                            val obj = historyArr.getJSONObject(i)
+                        hasImg = json.optBoolean("has_image", false)
+                        val arr = json.optJSONArray("history") ?: JSONArray()
+                        for (i in 0 until arr.length()) {
+                            val o = arr.getJSONObject(i)
                             list.add(
                                 PcClipboardHistoryItem(
-                                    text = obj.optString("text", ""),
-                                    time = obj.optString("time", ""),
-                                    timestamp = obj.optDouble("timestamp", 0.0),
-                                    length = obj.optInt("len", 0)
+                                    id = o.optString("id", ""),
+                                    text = o.optString("text", ""),
+                                    time = o.optString("time", ""),
+                                    timestamp = o.optDouble("timestamp", 0.0),
+                                    length = o.optInt("len", 0),
+                                    pinned = o.optBoolean("pinned", false)
                                 )
                             )
                         }
-                    } catch (e: Exception) {
-                        e.printStackTrace()
-                    }
-
+                    } catch (_: Exception) {}
                     runOnUiThread {
                         pbHistoryLoading.visibility = View.GONE
+                        layoutClipboardImageBanner.visibility = if (hasImg) View.VISIBLE else View.GONE
                         allItems = list
                         applyFilter(etSearchHistory.text?.toString() ?: "")
                     }
@@ -2659,49 +2787,39 @@ class MainActivity : AppCompatActivity() {
             })
         }
 
+        layoutClipboardImageBanner.setOnClickListener {
+            showFullscreenImage("${getBaseUrl()}/api/clipboard/image?t=${System.currentTimeMillis()}")
+        }
+
         etSearchHistory.addTextChangedListener(object : TextWatcher {
             override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
-            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
-                applyFilter(s?.toString() ?: "")
-            }
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) { applyFilter(s?.toString() ?: "") }
             override fun afterTextChanged(s: Editable?) {}
         })
 
         btnRefreshHistory.setOnClickListener { loadHistory() }
-
         btnClearHistory.setOnClickListener {
             AlertDialog.Builder(this)
-                .setTitle("Clear PC Clipboard History")
-                .setMessage("Are you sure you want to delete all saved PC clipboard history?")
-                .setPositiveButton("Clear All") { _, _ ->
-                    val baseUrl = getBaseUrl()
-                    val emptyBody = "".toRequestBody("application/json".toMediaTypeOrNull())
-                    val clearReq = Request.Builder()
-                        .url("$baseUrl/api/clipboard/clear")
-                        .post(emptyBody)
-                        .build()
-                    client.newCall(clearReq).enqueue(object : Callback {
-                        override fun onFailure(call: Call, e: IOException) {
-                            runOnUiThread {
-                                Toast.makeText(this@MainActivity, "Failed to clear history", Toast.LENGTH_SHORT).show()
-                            }
-                        }
-                        override fun onResponse(call: Call, response: Response) {
-                            runOnUiThread {
-                                Toast.makeText(this@MainActivity, "🗑️ Clipboard history cleared", Toast.LENGTH_SHORT).show()
-                                loadHistory()
-                            }
-                        }
-                    })
+                .setTitle("Clear Clipboard History")
+                .setMessage("Clear unpinned items or everything?")
+                .setPositiveButton("Clear Unpinned") { _, _ ->
+                    client.newCall(Request.Builder().url("${getBaseUrl()}/api/clipboard/clear").post("".toRequestBody("application/json".toMediaTypeOrNull())).build())
+                        .enqueue(object : Callback {
+                            override fun onFailure(call: Call, e: IOException) {}
+                            override fun onResponse(call: Call, response: Response) { response.close(); runOnUiThread { loadHistory() } }
+                        })
+                }
+                .setNeutralButton("Clear ALL") { _, _ ->
+                    client.newCall(Request.Builder().url("${getBaseUrl()}/api/clipboard/clear?all=1").post("".toRequestBody("application/json".toMediaTypeOrNull())).build())
+                        .enqueue(object : Callback {
+                            override fun onFailure(call: Call, e: IOException) {}
+                            override fun onResponse(call: Call, response: Response) { response.close(); runOnUiThread { loadHistory() } }
+                        })
                 }
                 .setNegativeButton("Cancel", null)
                 .show()
         }
-
-        btnQuickPasteToPc.setOnClickListener {
-            showPasteToPcDialog()
-        }
-
+        btnQuickPasteToPc.setOnClickListener { showPasteToPcDialog() }
         btnCloseHistory.setOnClickListener { dialog.dismiss() }
         btnCloseHistoryBottom.setOnClickListener { dialog.dismiss() }
 
@@ -2711,38 +2829,47 @@ class MainActivity : AppCompatActivity() {
 }
 
 data class PcClipboardHistoryItem(
+    val id: String,
     val text: String,
     val time: String,
     val timestamp: Double,
-    val length: Int
+    val length: Int,
+    val pinned: Boolean = false
 )
 
 class ClipboardHistoryAdapter(
     private var items: List<PcClipboardHistoryItem>,
     private val onCopyPhone: (PcClipboardHistoryItem) -> Unit,
-    private val onSetPc: (PcClipboardHistoryItem) -> Unit
+    private val onSetPc: (PcClipboardHistoryItem) -> Unit,
+    private val onPin: (PcClipboardHistoryItem) -> Unit,
+    private val onDelete: (PcClipboardHistoryItem) -> Unit
 ) : RecyclerView.Adapter<ClipboardHistoryAdapter.ViewHolder>() {
 
     class ViewHolder(view: View) : RecyclerView.ViewHolder(view) {
         val tvTime: TextView = view.findViewById(R.id.tvItemTime)
         val tvLength: TextView = view.findViewById(R.id.tvItemLength)
         val tvContent: TextView = view.findViewById(R.id.tvItemContent)
+        val btnPin: TextView = view.findViewById(R.id.btnItemPin)
+        val btnDelete: TextView = view.findViewById(R.id.btnItemDelete)
         val btnCopyPhone: TextView = view.findViewById(R.id.btnItemCopyPhone)
         val btnSetPc: TextView = view.findViewById(R.id.btnItemSetPc)
     }
 
     override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): ViewHolder {
-        val view = LayoutInflater.from(parent.context).inflate(R.layout.item_clipboard_history, parent, false)
-        return ViewHolder(view)
+        return ViewHolder(LayoutInflater.from(parent.context).inflate(R.layout.item_clipboard_history, parent, false))
     }
 
     override fun onBindViewHolder(holder: ViewHolder, position: Int) {
         val item = items[position]
-        holder.tvTime.text = if (item.time.isNotBlank()) "🕒 ${item.time}" else "🕒 Just now"
+        val pinPrefix = if (item.pinned) "📌 " else "🕒 "
+        holder.tvTime.text = pinPrefix + item.time.ifBlank { "Now" }
+        holder.btnPin.text = if (item.pinned) "📌" else "📍"
         val chars = if (item.length > 0) item.length else item.text.length
-        holder.tvLength.text = "• $chars chars"
+        holder.tvLength.text = "• ${chars}c"
         holder.tvContent.text = item.text
 
+        holder.btnPin.setOnClickListener { onPin(item) }
+        holder.btnDelete.setOnClickListener { onDelete(item) }
         holder.btnCopyPhone.setOnClickListener { onCopyPhone(item) }
         holder.btnSetPc.setOnClickListener { onSetPc(item) }
         holder.itemView.setOnClickListener { onCopyPhone(item) }
