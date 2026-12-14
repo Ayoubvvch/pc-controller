@@ -24,7 +24,7 @@ import urllib.parse
 import urllib.request
 import uuid
 
-APP_VERSION = "3.0.0"
+APP_VERSION = "3.1.0"
 PORT = 5050
 UI_PORT = 5052
 UDP_DISCOVERY_PORT = 5051
@@ -471,6 +471,37 @@ def handle_mouse_input(action, dx=0, dy=0, delta=0):
     else:
         return False
     return True
+
+LAST_SCREEN_BOUNDS = {}
+
+def click_at_normalized(norm_x, norm_y, action="left_click", screen_target="all", bounds=None, delta=0):
+    if not user32:
+        return False, None
+    b = bounds or LAST_SCREEN_BOUNDS.get(screen_target)
+    if not b or len(b) != 4 or b[2] <= 0 or b[3] <= 0:
+        # Fallback to virtual screen metrics
+        vx = user32.GetSystemMetrics(76)  # SM_XVIRTUALSCREEN
+        vy = user32.GetSystemMetrics(77)  # SM_YVIRTUALSCREEN
+        vw = user32.GetSystemMetrics(78) or 1920  # SM_CXVIRTUALSCREEN
+        vh = user32.GetSystemMetrics(79) or 1080  # SM_CYVIRTUALSCREEN
+        b = [vx, vy, vw, vh]
+
+    nx = max(0.0, min(1.0, float(norm_x)))
+    ny = max(0.0, min(1.0, float(norm_y)))
+    abs_x = int(round(b[0] + nx * (b[2] - 1)))
+    abs_y = int(round(b[1] + ny * (b[3] - 1)))
+
+    user32.SetCursorPos(abs_x, abs_y)
+    time.sleep(0.018)
+
+    if action in ("move", "hover"):
+        return True, (abs_x, abs_y)
+    if action == "scroll_up":
+        return handle_mouse_input("scroll", delta=abs(int(delta)) or 240), (abs_x, abs_y)
+    if action == "scroll_down":
+        return handle_mouse_input("scroll", delta=-(abs(int(delta)) or 240)), (abs_x, abs_y)
+    ok = handle_mouse_input(action, delta=delta)
+    return ok, (abs_x, abs_y)
 
 def turn_monitors_off():
     if user32:
@@ -1159,6 +1190,50 @@ def play_video_loop(video_path):
         return {"status": "error", "message": f"❌ Failed to launch video player: {str(ex)}"}
 
 # ---------------- Screenshot & File Explorer ----------------
+def _parse_screenshot_stdout(stdout_text, screen_target):
+    bounds = None
+    cursor = None
+    try:
+        line = (stdout_text or "").strip().splitlines()[-1]
+        if line.startswith("OK:"):
+            parts = line.split("|")
+            if len(parts) >= 2:
+                b = [int(v) for v in parts[1].split(",")]
+                if len(b) == 4:
+                    bounds = b
+                    LAST_SCREEN_BOUNDS[screen_target] = b
+            if len(parts) >= 3:
+                c = [int(v) for v in parts[2].split(",")]
+                if len(c) == 2:
+                    cursor = c
+    except Exception:
+        pass
+    return bounds, cursor
+
+def capture_screen_frame(screen_target="all", quality=68):
+    if not os.path.exists(SCREENSHOT_EXE):
+        return None, None, None, "screenshot.exe not found"
+    tmp_path = os.path.join(tempfile.gettempdir(), f"pc_live_{uuid.uuid4().hex[:10]}.jpg")
+    try:
+        res = subprocess.run(
+            [SCREENSHOT_EXE, tmp_path, screen_target, str(int(quality))],
+            capture_output=True, text=True, creationflags=NO_WINDOW_FLAG, timeout=8
+        )
+        if res.returncode == 0 and os.path.exists(tmp_path):
+            bounds, cursor = _parse_screenshot_stdout(res.stdout, screen_target)
+            with open(tmp_path, "rb") as f:
+                data = f.read()
+            return data, bounds, cursor, None
+        return None, None, None, (res.stderr.strip() or res.stdout.strip() or "Capture failed")
+    except Exception as e:
+        return None, None, None, str(e)
+    finally:
+        if os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except Exception:
+                pass
+
 def take_screenshot(screen_target="all"):
     try:
         os.makedirs(SCREENSHOTS_DIR, exist_ok=True)
@@ -1170,6 +1245,7 @@ def take_screenshot(screen_target="all"):
         res = subprocess.run([SCREENSHOT_EXE, filepath, screen_target],
                              capture_output=True, text=True, creationflags=NO_WINDOW_FLAG)
         if res.returncode == 0 and os.path.exists(filepath):
+            bounds, cursor = _parse_screenshot_stdout(res.stdout, screen_target)
             try:
                 files = [os.path.join(SCREENSHOTS_DIR, f) for f in os.listdir(SCREENSHOTS_DIR)
                          if f.startswith("ss_") and f.endswith(".jpg")]
@@ -1188,6 +1264,9 @@ def take_screenshot(screen_target="all"):
                 "type": "image",
                 "image_url": f"/screenshot/{filename}",
                 "filename": filename,
+                "bounds": bounds,
+                "cursor": cursor,
+                "screen": screen_target,
                 "message": f"📸 Screenshot captured from {screen_desc} ({format_size(file_size)})"
             }
         err_msg = res.stderr.strip() or res.stdout.strip() or "Unknown failure"
@@ -1865,6 +1944,7 @@ class RemoteHandler(http.server.BaseHTTPRequestHandler):
         self.send_header("Access-Control-Allow-Origin", "*")
         self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
         self.send_header("Access-Control-Allow-Headers", "Content-Type, X-Filename, X-Filename-B64, X-Auth-Token, X-Play-Loop, Range")
+        self.send_header("Access-Control-Expose-Headers", "X-Screen-Bounds, X-Cursor-Pos, X-Screen-Target")
 
     def _send_json(self, code, data):
         body = json.dumps(data, ensure_ascii=False).encode("utf-8")
@@ -1980,6 +2060,14 @@ class RemoteHandler(http.server.BaseHTTPRequestHandler):
                     self._send_json(200, {"status": "success", "jobs": jobs})
         elif parsed.path in ["/api/download", "/download"]:
             self._serve_file_download(parsed)
+        elif parsed.path == "/api/screen/frame":
+            params = urllib.parse.parse_qs(parsed.query)
+            screen_target = params.get("screen", ["all"])[0].strip() or "all"
+            try:
+                q = max(25, min(95, int(params.get("q", ["68"])[0])))
+            except Exception:
+                q = 68
+            self._serve_live_screen_frame(screen_target, q)
         elif parsed.path.startswith("/screenshot/"):
             filename = os.path.basename(parsed.path.replace("/screenshot/", "").strip())
             filepath = os.path.join(SCREENSHOTS_DIR, filename)
@@ -2051,6 +2139,24 @@ class RemoteHandler(http.server.BaseHTTPRequestHandler):
             self._send_json(200, {"status": "success", "type": "volume", "volume": st["volume"], "muted": st["muted"]})
         else:
             self._send_json(404, {"status": "error", "message": "Endpoint not found"})
+
+    def _serve_live_screen_frame(self, screen_target="all", quality=68):
+        data, bounds, cursor, err = capture_screen_frame(screen_target, quality)
+        if data is None:
+            self._send_json(500, {"status": "error", "message": err or "Screen capture failed"})
+            return
+        self.send_response(200)
+        self._send_cors_headers()
+        self.send_header("Content-Type", "image/jpeg")
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("X-Screen-Target", screen_target)
+        if bounds:
+            self.send_header("X-Screen-Bounds", ",".join(str(x) for x in bounds))
+        if cursor:
+            self.send_header("X-Cursor-Pos", ",".join(str(x) for x in cursor))
+        self.end_headers()
+        self.wfile.write(data)
 
     def _serve_file_download(self, parsed):
         params = urllib.parse.parse_qs(parsed.query)
@@ -2310,6 +2416,27 @@ class RemoteHandler(http.server.BaseHTTPRequestHandler):
                 payload.get("delta", 0),
             )
             self._send_json(200 if ok else 400, {"status": "success" if ok else "error"})
+        elif parsed.path == "/api/input/click_at":
+            payload, _ = self._read_json_body()
+            nx = payload.get("norm_x", 0.5)
+            ny = payload.get("norm_y", 0.5)
+            action = str(payload.get("action", "left_click")).lower()
+            screen_target = str(payload.get("screen", "all")).lower()
+            bounds = payload.get("bounds")
+            delta = payload.get("delta", 240)
+            do_refresh = bool(payload.get("refresh", True))
+            delay_ms = max(50, min(1500, int(payload.get("delay_ms", 350))))
+            q = max(25, min(95, int(payload.get("q", 68))))
+
+            ok, abs_pos = click_at_normalized(nx, ny, action, screen_target, bounds, delta)
+            if not ok:
+                self._send_json(400, {"status": "error", "message": "Invalid click parameters"})
+                return
+            if do_refresh:
+                time.sleep(delay_ms / 1000.0)
+                self._serve_live_screen_frame(screen_target, q)
+            else:
+                self._send_json(200, {"status": "success", "x": abs_pos[0], "y": abs_pos[1]})
         elif parsed.path == "/api/input/key":
             payload, _ = self._read_json_body()
             text = payload.get("text")

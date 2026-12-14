@@ -1,9 +1,9 @@
 @echo off
 cd /d "%~dp0"
-title PC Controller - Start Server (v3.0.0)
+title PC Controller - Start Server (v3.1.0)
 
 echo ========================================================
-echo          PC Controller Windows Server (v3.0.0)
+echo          PC Controller Windows Server (v3.1.0)
 echo ========================================================
 echo.
 

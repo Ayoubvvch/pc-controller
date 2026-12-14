@@ -59,16 +59,16 @@ jobs:
         run: ./gradlew assembleDebug --stacktrace
 
       - name: Rename APK for Release
-        run: cp app/build/outputs/apk/debug/app-debug.apk PCRemote-v3.0.0.apk
+        run: cp app/build/outputs/apk/debug/app-debug.apk PCRemote-v3.1.0.apk
 
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
           name: PCRemote-APK
-          path: PCRemote-v3.0.0.apk
+          path: PCRemote-v3.1.0.apk
 
   release:
-    name: Publish GitHub Release v3.0.0
+    name: Publish GitHub Release v3.1.0
     needs: [ build-windows, build-android ]
     runs-on: ubuntu-latest
     if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master'
@@ -86,33 +86,25 @@ jobs:
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v3.0.0
-          name: "PC Controller v3.0.0 — Revolutionary Edition"
+          tag_name: v3.1.0
+          name: "PC Controller v3.1.0 — Live Screen Clicker + Zero-CMD Glass UI"
           body: |
-            ### 🚀 PC Controller v3.0.0 — Revolutionary Update
+            ### 🚀 PC Controller v3.1.0 — Live Screen Clicker + Revolutionary Windows Glass UI
 
             #### 📦 Downloads
-            * **📱 Android App:** **`PCRemote-v3.0.0.apk`** (in-place upgrade over v2.x with preserved signing key).
-            * **💻 Windows Server:** **`pc-controller-server-windows.zip`** (pre-compiled native Windows Glass UI + Python 3 stdlib server).
+            * **📱 Android App:** **`PCRemote-v3.1.0.apk`** (in-place upgrade over v2.x / v3.0.0).
+            * **💻 Windows Server:** **`pc-controller-server-windows.zip`** (pre-compiled `PCRemoteUI.exe`, `screenshot.exe`, `vol.exe` + Python 3 stdlib server).
 
             ---
 
-            #### ✨ Highlights in v3.0.0
-            * **🪟 Zero-CMD Windows Glass Notification HUD & Studio Sound (`PCRemoteUI.exe`)**:
-              * Eliminates raw black CMD terminal popups completely!
-              * Smooth 60fps per-pixel alpha-blended dark glass floating cards slide in with live progress bars, speed (`MB/s`), ETA, Cancel button, **Open File / Open Folder** pills, and synthesized AirDrop-style studio chimes.
-              * Powered by invisible **ConPTY (`CreatePseudoConsole`)** for real-time SSH transfer progress + **System Tray Hub** (`NotifyIcon`) with Sound & Do-Not-Disturb toggles.
-              * Sleek glassmorphic Device Pairing Modal replaces legacy Win32 `MessageBoxW`.
-            * **🖱️ Wireless Trackpad, Media Deck & Unicode Keyboard**:
-              * Smooth accelerated 1-finger cursor control, tap/double-tap click, 2-finger scroll & right-click, media transport (`⏮ ⏯ ⏭`), shortcuts (`Alt+Tab`, `Win+D`, `Ctrl+C/V/Z`, `F11`), Display Off, and Unicode typing.
-            * **📊 Live PC System & Power Hub**:
-              * Real-time header telemetry bar + live Dashboard showing CPU %, RAM, Disk, Battery, Active Window, and scheduled power timers.
-            * **📁 Dual-Engine File Transfers + Live Cards**:
-              * Live cancelable progress cards in app for both Uploads & Downloads, sequential multi-file Share Sheet queue, and automatic Direct HTTP fallback (including full folder sync via `/api/files/manifest` and Android 10–15 `MediaStore` support).
-            * **📋 Enhanced Win+V Clipboard & Timeline**:
-              * Pin/unpin & delete individual clipboard items, view PC clipboard images directly on phone, and persistent activity history.
+            #### ✨ What's New in v3.1.0
+            * **🎯 Live Screen Clicker with 2.6x Precision Magnifier Loupe**:
+              * Open **`🎯 Screen Tap`** to view your PC screen directly, drag 1 finger to aim with a floating **2.6x Magnifier Loupe** (never blocked by your thumb!), micro-nudge ±4px, pinch-to-zoom, and tap **`👆 Click`**, **`2x Click`**, **`Right`**, or **Scroll ▲/▼**.
+              * **Auto-Refresh After Click** (or manual **`🔄 Refresh`** anytime) + inline **`⌨️ Type` & Quick Keys** (`Enter`, `Back`, `Esc`, `Ctrl+V`, `Alt+Tab`, `Win+D`) + monitor switcher (`All / Mon 1 / Mon 2`).
+            * **🪟 Zero-CMD Windows Glass Notifications + ConPTY + Studio Sound (`PCRemoteUI.exe`)**
+            * **🖱️ Wireless Trackpad, Media Deck, Live CPU/RAM/Disk/Battery Hub & Dual SSH/HTTP Transfers**
           files: |
-            PCRemote-v3.0.0.apk
+            PCRemote-v3.1.0.apk
             pc-controller-server-windows.zip
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

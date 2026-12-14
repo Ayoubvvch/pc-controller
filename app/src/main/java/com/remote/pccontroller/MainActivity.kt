@@ -455,6 +455,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun setupQuickChips() {
+        findViewById<TextView>(R.id.chipScreenControl)?.setOnClickListener { openScreenControlDialog() }
         findViewById<TextView>(R.id.chipTrackpad)?.setOnClickListener { openTrackpadDialog() }
         findViewById<TextView>(R.id.chipBrowseFiles)?.setOnClickListener { showFileBrowserDialog() }
         findViewById<TextView>(R.id.chipClipboardHistory)?.setOnClickListener { showClipboardHistoryDialog() }
@@ -463,6 +464,10 @@ class MainActivity : AppCompatActivity() {
         findViewById<TextView>(R.id.chipLoopVideo)?.setOnClickListener { showLoopVideoOptionsDialog() }
         findViewById<TextView>(R.id.chipPowerHub)?.setOnClickListener { openDashboardSheet() }
         findViewById<TextView>(R.id.chipStatus)?.setOnClickListener { sendCommand("status") }
+    }
+
+    private fun openScreenControlDialog(screen: String = "all") {
+        ScreenControlDialog(this, client, { getBaseUrl() }, initialScreen = screen).show()
     }
 
     private fun openTrackpadDialog() {
@@ -475,17 +480,19 @@ class MainActivity : AppCompatActivity() {
 
     private fun showScreenshotHubDialog() {
         val options = arrayOf(
-            "📸 Capture All Displays",
+            "🎯 Live Screen Clicker (Aim & Tap + Auto-Refresh)",
+            "📸 Capture All Displays (to Chat)",
             "🖥️ Capture Display 1 (Primary)",
             "🖥️ Capture Display 2 (Secondary)"
         )
         AlertDialog.Builder(this)
-            .setTitle("📸 Screen Capture")
+            .setTitle("📸 Screen Control & Capture")
             .setItems(options) { _, which ->
                 when (which) {
-                    0 -> sendCommand("screenshot all")
-                    1 -> sendCommand("screenshot 1")
-                    2 -> sendCommand("screenshot 2")
+                    0 -> openScreenControlDialog("all")
+                    1 -> sendCommand("screenshot all")
+                    2 -> sendCommand("screenshot 1")
+                    3 -> sendCommand("screenshot 2")
                 }
             }
             .setNegativeButton("Cancel", null)
@@ -2569,6 +2576,7 @@ class MainActivity : AppCompatActivity() {
         dialog.setContentView(view)
 
         view.findViewById<ImageButton>(R.id.btnCloseMoreMenu)?.setOnClickListener { dialog.dismiss() }
+        view.findViewById<View>(R.id.itemMenuScreenControl)?.setOnClickListener { dialog.dismiss(); openScreenControlDialog() }
         view.findViewById<View>(R.id.itemMenuTrackpad)?.setOnClickListener { dialog.dismiss(); openTrackpadDialog() }
         view.findViewById<View>(R.id.itemMenuDashboard)?.setOnClickListener { dialog.dismiss(); openDashboardSheet() }
         view.findViewById<View>(R.id.itemMenuClipboard)?.setOnClickListener { dialog.dismiss(); showClipboardHistoryDialog() }

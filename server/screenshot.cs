@@ -31,6 +31,13 @@ class ScreenCapture {
 
             string outputPath = args.Length > 0 ? args[0] : "screenshot.jpg";
             string targetScreen = args.Length > 1 ? args[1].ToLower().Trim() : "all";
+            long quality = 80L;
+            if (args.Length > 2) {
+                long q;
+                if (long.TryParse(args[2], out q)) {
+                    quality = Math.Max(25L, Math.Min(100L, q));
+                }
+            }
 
             Rectangle bounds;
 
@@ -44,7 +51,6 @@ class ScreenCapture {
                     bounds = Screen.PrimaryScreen.Bounds;
                 }
             } else {
-                // Default: capture all monitors combined
                 bounds = SystemInformation.VirtualScreen;
             }
 
@@ -63,13 +69,15 @@ class ScreenCapture {
 
                 if (jpegCodec != null) {
                     EncoderParameters encoderParams = new EncoderParameters(1);
-                    encoderParams.Param[0] = new EncoderParameter(System.Drawing.Imaging.Encoder.Quality, 80L);
+                    encoderParams.Param[0] = new EncoderParameter(System.Drawing.Imaging.Encoder.Quality, quality);
                     bitmap.Save(outputPath, jpegCodec, encoderParams);
                 } else {
                     bitmap.Save(outputPath, ImageFormat.Jpeg);
                 }
             }
-            Console.WriteLine("OK:" + outputPath);
+
+            Point cur = Cursor.Position;
+            Console.WriteLine("OK:" + outputPath + "|" + bounds.Left + "," + bounds.Top + "," + bounds.Width + "," + bounds.Height + "|" + cur.X + "," + cur.Y);
         } catch (Exception ex) {
             Console.Error.WriteLine("ERROR:" + ex.Message);
             Environment.Exit(1);

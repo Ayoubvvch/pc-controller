@@ -69,6 +69,26 @@
             android:layout_height="wrap_content"
             android:orientation="vertical">
 
+            <!-- 0. Live Screen Clicker -->
+            <LinearLayout
+                android:id="@+id/itemMenuScreenControl"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:background="@drawable/bg_card_interactive"
+                android:orientation="horizontal"
+                android:gravity="center_vertical"
+                android:padding="13dp"
+                android:clickable="true"
+                android:focusable="true"
+                android:layout_marginBottom="9dp">
+
+                <TextView android:layout_width="40dp" android:layout_height="40dp" android:background="@drawable/bg_chip" android:gravity="center" android:text="🎯" android:textSize="19sp" />
+                <LinearLayout android:layout_width="0dp" android:layout_height="wrap_content" android:layout_marginStart="14dp" android:layout_weight="1" android:orientation="vertical">
+                    <TextView android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="Live Screen Clicker (Loupe)" android:textColor="@color/accent" android:textSize="14.5sp" android:textStyle="bold" />
+                    <TextView android:layout_width="wrap_content" android:layout_height="wrap_content" android:layout_marginTop="2dp" android:text="See screenshot, aim with 2.6x magnifier &amp; click + refresh" android:textColor="@color/text_muted" android:textSize="11.5sp" />
+                </LinearLayout>
+            </LinearLayout>
+
             <!-- 1. Trackpad & Remote -->
             <LinearLayout
                 android:id="@+id/itemMenuTrackpad"

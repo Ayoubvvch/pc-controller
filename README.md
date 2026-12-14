@@ -1,4 +1,4 @@
-# 🎮 PC Controller (v3.0.0 — Revolutionary Edition)
+# 🎮 PC Controller (v3.1.0 — Revolutionary Edition)
 
 > A sleek, zero-bloat client-server command center to remotely control, monitor, and exchange files seamlessly between your Android phone and Windows PC over Wi-Fi.
 
@@ -35,8 +35,9 @@
 * **System Tray Hub:** Dark-themed Windows tray icon with Network Status, Downloads shortcut, Sound/Do-Not-Disturb toggles, Test Notification button, Restart Server, and Log viewer.
 * **Sleek Glass Pairing Modal:** Replaces legacy `MessageBoxW` with a modern dark confirmation window.
 
-### 2. 🖱️ Wireless Trackpad, Media Deck & Unicode Keyboard
-* **Multi-Gesture Touchpad:** Smooth 1-finger relative cursor control with adjustable sensitivity, tap-to-click, double-tap, 2-finger vertical scroll, and 2-finger right-click.
+### 2. 🎯 Live Screen Clicker (2.6x Precision Loupe) + Wireless Trackpad
+* **Visual Tap-to-Click (`🎯 Screen Tap`)**: View a live screenshot of all displays (or Monitor 1 / 2), drag 1 finger to aim with a **floating 2.6x Magnifier Loupe** (never blocked by your thumb!), fine-tune ±4px, pinch-to-zoom, and tap **`👆 Click`**, **`2x Click`**, **`Right`**, or **Scroll ▲/▼** with **Auto-Refresh After Click** and manual **`🔄 Refresh`** anytime.
+* **Multi-Gesture Touchpad**: Smooth 1-finger relative cursor control with adjustable sensitivity, tap-to-click, double-tap, 2-finger vertical scroll, and 2-finger right-click.
 * **Media & Display Controls:** Instant `⏮ Prev`, `⏯ Play/Pause`, `⏭ Next`, Volume, Mute, and `🖥️ Display Off`.
 * **Unicode Typing & Shortcuts:** Type directly onto Windows (including Arabic & emojis via Win32 `SendInput`) plus quick keys (`Esc`, `Space`, `Enter`, `Alt+Tab`, `Win+D`, `Ctrl+C/V/Z`, `F11`).
 
@@ -55,7 +56,7 @@
 ## 📦 Installation
 
 ### 📱 Android Phone
-Download **`PCRemote-v3.0.0.apk`** from [**GitHub Releases**](https://github.com/Ayoubvvch/pc-controller/releases) and install directly (upgrades seamlessly over v2.x with preserved signing key).
+Download **`PCRemote-v3.1.0.apk`** from [**GitHub Releases**](https://github.com/Ayoubvvch/pc-controller/releases) and install directly (upgrades seamlessly over v2.x / v3.0.0 with preserved signing key).
 
 ### 💻 Windows PC
 Download **`pc-controller-server-windows.zip`** from [**GitHub Releases**](https://github.com/Ayoubvvch/pc-controller/releases), extract anywhere, and double-click **`start.bat`** (Python 3.8+ in PATH required; zero pip installs needed; C# helpers are pre-compiled and also auto-compile via Windows `.NET 4.x csc.exe` if cloned via git).

@@ -3,7 +3,7 @@ cd /d "%~dp0"
 title PC Controller - Server Status
 
 echo ========================================================
-echo       PC Controller Windows Server (v3.0.0) - Status
+echo       PC Controller Windows Server (v3.1.0) - Status
 echo ========================================================
 echo.
 
