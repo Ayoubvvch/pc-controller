@@ -71,10 +71,11 @@
                 android:id="@+id/btnDashboard"
                 android:layout_width="38dp"
                 android:layout_height="38dp"
-                android:background="@drawable/bg_chip"
+                android:background="@drawable/bg_icon_circle"
                 android:contentDescription="PC Dashboard"
-                android:padding="8dp"
-                android:src="@drawable/ic_pc_launcher"
+                android:padding="9dp"
+                android:scaleType="fitCenter"
+                android:src="@drawable/ic_dashboard"
                 app:tint="@color/accent" />
 
             <ImageButton
@@ -82,9 +83,10 @@
                 android:layout_width="38dp"
                 android:layout_height="38dp"
                 android:layout_marginStart="8dp"
-                android:background="@drawable/bg_chip"
+                android:background="@drawable/bg_icon_circle"
                 android:contentDescription="Refresh"
-                android:padding="8dp"
+                android:padding="9dp"
+                android:scaleType="fitCenter"
                 android:src="@drawable/ic_refresh"
                 app:tint="@color/text_secondary" />
 
@@ -93,9 +95,10 @@
                 android:layout_width="38dp"
                 android:layout_height="38dp"
                 android:layout_marginStart="8dp"
-                android:background="@drawable/bg_chip"
+                android:background="@drawable/bg_icon_circle"
                 android:contentDescription="More Options"
-                android:padding="8dp"
+                android:padding="9dp"
+                android:scaleType="fitCenter"
                 android:src="@drawable/ic_more_vert"
                 app:tint="@color/text_primary" />
 

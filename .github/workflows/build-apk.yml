@@ -35,7 +35,7 @@ jobs:
             $iscc = @("C:\Program Files (x86)\Inno Setup 6\ISCC.exe", "C:\Program Files\Inno Setup 6\ISCC.exe") | Where-Object { Test-Path $_ } | Select-Object -First 1
           }
           if (-not $iscc) { throw "ISCC.exe not found!" }
-          & $iscc "/DAppVersion=4.0.0" "windows_app\installer.iss"
+          & $iscc "/DAppVersion=4.0.1" "windows_app\installer.iss"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Get-Item "windows_app\dist\PCControllerSetup.exe" | Format-List Name, Length
 
@@ -86,16 +86,16 @@ jobs:
         run: ./gradlew assembleDebug --stacktrace
 
       - name: Rename APK for Release
-        run: cp app/build/outputs/apk/debug/app-debug.apk PCRemote-v4.0.0.apk
+        run: cp app/build/outputs/apk/debug/app-debug.apk PCRemote-v4.0.1.apk
 
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
           name: PCRemote-APK
-          path: PCRemote-v4.0.0.apk
+          path: PCRemote-v4.0.1.apk
 
   release:
-    name: Publish GitHub Release v4.0.0
+    name: Publish GitHub Release v4.0.1
     needs: [ build-windows, build-android ]
     runs-on: ubuntu-latest
     if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master'
@@ -126,31 +126,25 @@ jobs:
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v4.0.0
-          name: "PC Controller v4.0.0 — Native Zero-Python Windows App & Setup Wizard"
+          tag_name: v4.0.1
+          name: "PC Controller v4.0.1 — Header Dashboard Icon Fix + Native Windows App"
           body: |
-            ### 🚀 PC Controller v4.0.0 — Full Windows Desktop App & 1-Click Installer Revolution
-
-            No Python installation, no ZIP extraction, no `.bat` launchers, and no manual file replacing!
+            ### 🚀 PC Controller v4.0.1 — Header Icon Fix & Windows Desktop App
 
             #### 📦 Downloads
-            * **🪟 Windows Installer (Recommended):** **`PCControllerSetup.exe`** — Standard native Windows Setup Wizard (Zero Python required, Desktop + Start Menu icons, optional auto-start with Windows, optional firewall rule setup, full uninstaller).
-            * **💼 Windows Portable EXE:** **`PCController.exe`** — Single standalone zero-dependency Windows executable (~200 KB).
-            * **📱 Android App:** **`PCRemote-v4.0.0.apk`** — In-place upgrade over v2.x / v3.x.
+            * **📱 Android App:** **`PCRemote-v4.0.1.apk`** — Fixes the solid blue square `btnDashboard` button in the top header with a clean circular Material dashboard icon (in-place upgrade over v3.x / v4.0.0).
+            * **🪟 Windows Installer (Recommended):** **`PCControllerSetup.exe`** — Native Windows Setup Wizard (Zero Python required, 1-Click in-app auto-updater).
+            * **💼 Windows Portable EXE:** **`PCController.exe`** — Standalone zero-dependency Windows executable.
             * **🐍 Legacy Python Bundle:** **`pc-controller-server-windows.zip`** — Classic fallback server scripts.
 
             ---
 
-            #### ✨ What's New in v4.0.0
-            * **🖥️ Full Native Windows Control Center (`PCController.exe`)**:
-              * **Zero Python / Zero Dependencies**: Pure compiled .NET Desktop Application running directly on Windows 10/11.
-              * **Dark Obsidian Control Center**: Live LAN IP & Quick Connect, real-time CPU/RAM/Disk/Volume & Power Timer monitor, Paired Devices management with instant token revocation, Downloads Folder picker, and live Transfer History cards.
-              * **🔄 1-Click Windows Auto-Updater**: Checks GitHub Releases automatically, downloads updates with live progress, and seamlessly installs & restarts PC Controller with one click — just like Android!
-              * **🪟 Glassmorphic HUD & Studio Audio + ConPTY SSH + Live Screen Clicker (2.6x Loupe)**: Full feature parity with v3.1.0 built directly into the native executable.
+            #### 🔧 Fixed in v4.0.1
+            * **UI Bugfix:** Replaced `ic_pc_launcher` (opaque full-bleed square background tinted blue via `app:tint`) on the header Dashboard button (`btnDashboard`) with a crisp transparent vector `ic_dashboard` inside `bg_icon_circle`.
           files: |
             PCControllerSetup.exe
             PCController.exe
-            PCRemote-v4.0.0.apk
+            PCRemote-v4.0.1.apk
             pc-controller-server-windows.zip
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
