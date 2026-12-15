@@ -35,7 +35,7 @@ jobs:
             $iscc = @("C:\Program Files (x86)\Inno Setup 6\ISCC.exe", "C:\Program Files\Inno Setup 6\ISCC.exe") | Where-Object { Test-Path $_ } | Select-Object -First 1
           }
           if (-not $iscc) { throw "ISCC.exe not found!" }
-          & $iscc "/DAppVersion=4.1.0" "windows_app\installer.iss"
+          & $iscc "/DAppVersion=4.1.1" "windows_app\installer.iss"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Get-Item "windows_app\dist\PCControllerSetup.exe" | Format-List Name, Length
 
@@ -86,16 +86,16 @@ jobs:
         run: ./gradlew assembleDebug --stacktrace
 
       - name: Rename APK for Release
-        run: cp app/build/outputs/apk/debug/app-debug.apk PCRemote-v4.1.0.apk
+        run: cp app/build/outputs/apk/debug/app-debug.apk PCRemote-v4.1.1.apk
 
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
           name: PCRemote-APK
-          path: PCRemote-v4.1.0.apk
+          path: PCRemote-v4.1.1.apk
 
   release:
-    name: Publish GitHub Release v4.1.0
+    name: Publish GitHub Release v4.1.1
     needs: [ build-windows, build-android ]
     runs-on: ubuntu-latest
     if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master'
@@ -126,27 +126,20 @@ jobs:
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v4.1.0
-          name: "PC Controller v4.1.0 — Windows-to-Phone Direct Share (Explorer, SendTo, Drag & Drop)"
+          tag_name: v4.1.1
+          name: "PC Controller v4.1.1 — Firewall Any-Profile, Port-Conflict Alert & Fast 2s Connection Check"
           body: |
-            ### 🚀 PC Controller v4.1.0 — Windows ➔ Phone Instant Share
+            ### 🚀 PC Controller v4.1.1 — Connection & Firewall Reliability Fix
 
             #### 📦 Downloads
-            * **🪟 Windows Installer (Recommended):** **`PCControllerSetup.exe`** — Registers **"Send to Phone (PC Controller)"** in Windows Right-Click / `Send to` (`shell:sendto`) + Drag & Drop onto the Control Center + Tray/Transfers file picker + Outbox HTTP delivery.
-            * **💼 Windows Portable EXE:** **`PCController.exe`** — Standalone zero-dependency Windows executable (also toggleable Windows Explorer integration inside Settings).
-            * **📱 Android App:** **`PCRemote-v4.1.0.apk`** — Automatically detects queued Windows Outbox shares & downloads files/folders with live cards!
+            * **🪟 Windows Installer:** **`PCControllerSetup.exe`** — Allows TCP 5050 / UDP 5051 + `PCController.exe` across **all Windows Firewall profiles (`profile=any`, including `Public` Wi-Fi)** and shows clear toast warning if an older `server.py` occupies port 5050.
+            * **💼 Windows Portable EXE:** **`PCController.exe`** — Standalone zero-dependency Windows executable.
+            * **📱 Android App:** **`PCRemote-v4.1.1.apk`** — Dedicated 2s `/ping` fast timeout (`pingClient`) so Checking immediately fails over to UDP auto-discovery instead of stalling 10–60 seconds.
             * **🐍 Legacy Python Bundle:** **`pc-controller-server-windows.zip`** — Classic fallback server scripts.
-
-            ---
-
-            #### ✨ What's New in v4.1.0
-            * **📤 Windows ➔ Phone Right-Click & SendTo (`--send`):** Select files or entire folders in Windows 11 Explorer (`Shift + Right Click ➔ Send to Phone`, or `Show more options ➔ Send to ➔ Send to Phone (PC Controller)`), or Drag & Drop directly onto PC Controller window!
-            * **⚡ Named Pipe Single-Instance Forwarding:** Sending files while PC Controller runs silently in Tray instantly queues them in memory (`OutboxManager`) without starting another instance.
-            * **📥 Auto-Receive on Phone (`/api/outbox`):** Opening PC Controller on Android immediately pulls queued files and folders cleanly over Wi-Fi (MediaStore + live transfer cards) and updates Windows with a Glass Toast confirmation when delivered.
           files: |
             PCControllerSetup.exe
             PCController.exe
-            PCRemote-v4.1.0.apk
+            PCRemote-v4.1.1.apk
             pc-controller-server-windows.zip
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

@@ -21,7 +21,7 @@ namespace PCControllerApp
 {
     internal static class AppPaths
     {
-        public const string Version = "4.1.0";
+        public const string Version = "4.1.1";
         public const string RepoOwner = "Ayoubvvch";
         public const string RepoName = "pc-controller";
 
@@ -284,10 +284,10 @@ namespace PCControllerApp
                 string exe = Application.ExecutablePath;
                 string cmd = string.Format(
                     "netsh advfirewall firewall delete rule name=\"PC Controller App\" >nul 2>&1 & " +
-                    "netsh advfirewall firewall add rule name=\"PC Controller App\" dir=in action=allow program=\"{0}\" enable=yes profile=private,domain & " +
+                    "netsh advfirewall firewall add rule name=\"PC Controller App\" dir=in action=allow program=\"{0}\" enable=yes profile=any & " +
                     "netsh advfirewall firewall delete rule name=\"PC Controller Ports\" >nul 2>&1 & " +
-                    "netsh advfirewall firewall add rule name=\"PC Controller Ports\" dir=in action=allow protocol=TCP localport={1} enable=yes profile=private,domain & " +
-                    "netsh advfirewall firewall add rule name=\"PC Controller UDP\" dir=in action=allow protocol=UDP localport={2} enable=yes profile=private,domain",
+                    "netsh advfirewall firewall add rule name=\"PC Controller Ports\" dir=in action=allow protocol=TCP localport={1} enable=yes profile=any & " +
+                    "netsh advfirewall firewall add rule name=\"PC Controller UDP\" dir=in action=allow protocol=UDP localport={2} enable=yes profile=any",
                     exe, tcpPort, udpPort);
 
                 ProcessStartInfo psi = new ProcessStartInfo();

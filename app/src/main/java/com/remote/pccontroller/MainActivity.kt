@@ -93,6 +93,15 @@ class MainActivity : AppCompatActivity() {
             .build()
     }
 
+    private val pingClient: OkHttpClient by lazy {
+        OkHttpClient.Builder()
+            .connectTimeout(2, TimeUnit.SECONDS)
+            .readTimeout(3, TimeUnit.SECONDS)
+            .writeTimeout(3, TimeUnit.SECONDS)
+            .addInterceptor(authInterceptor)
+            .build()
+    }
+
     private val transferClient: OkHttpClient by lazy {
         OkHttpClient.Builder()
             .connectTimeout(15, TimeUnit.SECONDS)
@@ -913,7 +922,7 @@ class MainActivity : AppCompatActivity() {
         val authToken = prefs.getString("auth_token", null)
 
         val req = Request.Builder().url("$baseUrl/ping").get().build()
-        client.newCall(req).enqueue(object : Callback {
+        pingClient.newCall(req).enqueue(object : Callback {
             override fun onFailure(call: Call, e: IOException) {
                 runOnUiThread {
                     if (autoDiscoverOnFail) {
@@ -952,7 +961,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun verifyAuthentication(baseUrl: String) {
         val req = Request.Builder().url("$baseUrl/api/volume").get().build()
-        client.newCall(req).enqueue(object : Callback {
+        pingClient.newCall(req).enqueue(object : Callback {
             override fun onFailure(call: Call, e: IOException) { runOnUiThread { markConnected(baseUrl) } }
             override fun onResponse(call: Call, response: Response) {
                 val code = response.code

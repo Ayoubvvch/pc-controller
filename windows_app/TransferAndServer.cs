@@ -1193,13 +1193,15 @@ namespace PCControllerApp
     {
         private static TcpListener _listener;
         private static volatile bool _running = false;
-        public static bool IsRunning { get { return _running; } }
+        private static volatile bool _bound = false;
+        public static bool IsRunning { get { return _running && _bound; } }
         public static event Action OnServerStateChanged;
 
         public static void Start(int port)
         {
             Stop();
             _running = true;
+            _bound = false;
             Thread t = new Thread(delegate() { ListenLoop(port); });
             t.IsBackground = true;
             t.Name = "HttpServerAccept";
@@ -1210,6 +1212,7 @@ namespace PCControllerApp
         public static void Stop()
         {
             _running = false;
+            _bound = false;
             try { if (_listener != null) _listener.Stop(); } catch { }
             _listener = null;
             RaiseState();
@@ -1223,12 +1226,16 @@ namespace PCControllerApp
 
         private static void ListenLoop(int port)
         {
+            bool alertedPortBusy = false;
             while (_running)
             {
                 try
                 {
                     _listener = new TcpListener(IPAddress.Any, port);
                     _listener.Start();
+                    _bound = true;
+                    alertedPortBusy = false;
+                    RaiseState();
                     AppLogger.Info("HTTP", string.Format("Server v{0} listening on port {1}", AppPaths.Version, port));
                     while (_running)
                     {
@@ -1236,10 +1243,27 @@ namespace PCControllerApp
                         ThreadPool.QueueUserWorkItem(delegate { HandleConnection(client); });
                     }
                 }
-                catch
+                catch (Exception ex)
                 {
+                    _bound = false;
+                    RaiseState();
                     if (!_running) break;
-                    Thread.Sleep(1500);
+                    AppLogger.Info("HTTP", string.Format("Port {0} bind error: {1}", port, ex.Message));
+                    if (!alertedPortBusy)
+                    {
+                        alertedPortBusy = true;
+                        ToastManager.ShowOrUpdate(new ToastPayload
+                        {
+                            id = "port_busy",
+                            kind = "error",
+                            title = string.Format("Port {0} Already In Use", port),
+                            subtitle = "Close older Python server.py / PCController instance.",
+                            badge = "PORT BUSY",
+                            duration_ms = 7000,
+                            sound = "error"
+                        });
+                    }
+                    Thread.Sleep(2000);
                 }
             }
         }

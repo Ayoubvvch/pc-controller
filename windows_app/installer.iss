@@ -1,5 +1,5 @@
 #ifndef AppVersion
-  #define AppVersion "4.1.0"
+  #define AppVersion "4.1.1"
 #endif
 
 [Setup]
@@ -68,7 +68,7 @@ begin
     ShellExec(
       'runas',
       ExpandConstant('{cmd}'),
-      '/c netsh advfirewall firewall delete rule name="PC Controller TCP" >nul 2>&1 & netsh advfirewall firewall add rule name="PC Controller TCP" dir=in action=allow protocol=TCP localport=5050 profile=private,domain >nul 2>&1 & netsh advfirewall firewall delete rule name="PC Controller UDP" >nul 2>&1 & netsh advfirewall firewall add rule name="PC Controller UDP" dir=in action=allow protocol=UDP localport=5051 profile=private,domain >nul 2>&1',
+      '/c netsh advfirewall firewall delete rule name="PC Controller TCP" >nul 2>&1 & netsh advfirewall firewall add rule name="PC Controller TCP" dir=in action=allow protocol=TCP localport=5050 profile=any >nul 2>&1 & netsh advfirewall firewall delete rule name="PC Controller UDP" >nul 2>&1 & netsh advfirewall firewall add rule name="PC Controller UDP" dir=in action=allow protocol=UDP localport=5051 profile=any >nul 2>&1 & netsh advfirewall firewall delete rule name="PC Controller App" >nul 2>&1 & netsh advfirewall firewall add rule name="PC Controller App" dir=in action=allow program="' + ExpandConstant('{app}\PCController.exe') + '" enable=yes profile=any >nul 2>&1',
       '',
       SW_HIDE,
       ewWaitUntilTerminated,
