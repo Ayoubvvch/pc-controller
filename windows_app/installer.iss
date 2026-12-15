@@ -1,5 +1,5 @@
 #ifndef AppVersion
-  #define AppVersion "4.0.3"
+  #define AppVersion "4.1.0"
 #endif
 
 [Setup]
@@ -33,6 +33,7 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"
+Name: "sendmenu"; Description: "Add 'Send to Phone' to Windows Send-To and Right-Click menus"; GroupDescription: "Windows Integration:"
 Name: "autostart"; Description: "Start PC Controller automatically when Windows starts (minimized to Tray)"; GroupDescription: "Startup & Network:"
 Name: "firewall"; Description: "Allow PC Controller ports (TCP 5050 / UDP 5051) in Windows Firewall"; GroupDescription: "Startup & Network:"
 
@@ -43,9 +44,16 @@ Source: "PCController.exe"; DestDir: "{app}"; Flags: ignoreversion
 Name: "{group}\PC Controller"; Filename: "{app}\PCController.exe"
 Name: "{group}\Uninstall PC Controller"; Filename: "{uninstallexe}"
 Name: "{autodesktop}\PC Controller"; Filename: "{app}\PCController.exe"; Tasks: desktopicon
+Name: "{usersendto}\Send to Phone (PC Controller)"; Filename: "{app}\PCController.exe"; Parameters: "--send"; IconFilename: "{app}\PCController.exe"; Comment: "Send directly to your phone via PC Controller"; Tasks: sendmenu
 
 [Registry]
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "PCController"; ValueData: """{app}\PCController.exe"" --minimized"; Tasks: autostart; Flags: uninsdeletevalue
+Root: HKCU; Subkey: "Software\Classes\*\shell\PCControllerSend"; ValueType: string; ValueName: ""; ValueData: "Send to Phone (PC Controller)"; Tasks: sendmenu; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\*\shell\PCControllerSend"; ValueType: string; ValueName: "Icon"; ValueData: """{app}\PCController.exe"",0"; Tasks: sendmenu; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\*\shell\PCControllerSend\command"; ValueType: string; ValueName: ""; ValueData: """{app}\PCController.exe"" --send ""%1"""; Tasks: sendmenu; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\Directory\shell\PCControllerSend"; ValueType: string; ValueName: ""; ValueData: "Send Folder to Phone (PC Controller)"; Tasks: sendmenu; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\Directory\shell\PCControllerSend"; ValueType: string; ValueName: "Icon"; ValueData: """{app}\PCController.exe"",0"; Tasks: sendmenu; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\Directory\shell\PCControllerSend\command"; ValueType: string; ValueName: ""; ValueData: """{app}\PCController.exe"" --send ""%1"""; Tasks: sendmenu; Flags: uninsdeletekey
 
 [Run]
 Filename: "{app}\PCController.exe"; Description: "{cm:LaunchProgram,PC Controller}"; Flags: nowait postinstall skipifsilent

@@ -127,6 +127,7 @@ namespace PCControllerApp
                 }
             }
             ConPtyTransferEngine.CancelJob(jobId);
+            OutboxManager.CancelByJobId(jobId);
             RaiseChanged();
         }
 
@@ -163,6 +164,199 @@ namespace PCControllerApp
         {
             Action cb = OnChanged;
             if (cb != null) { try { cb(); } catch { } }
+        }
+    }
+
+    internal sealed class OutboxItem
+    {
+        public string id = "";
+        public string name = "";
+        public string path = "";
+        public bool is_folder = false;
+        public long size_bytes = 0;
+        public string size_str = "";
+        public string status = "pending";
+        public string job_id = "";
+        public double created_at = 0;
+
+        public Dictionary<string, object> ToDict()
+        {
+            Dictionary<string, object> d = new Dictionary<string, object>();
+            d["id"] = id; d["name"] = name; d["path"] = path;
+            d["is_folder"] = is_folder; d["size_bytes"] = size_bytes;
+            d["size_str"] = size_str; d["status"] = status;
+            d["created_at"] = created_at;
+            return d;
+        }
+    }
+
+    internal static class OutboxManager
+    {
+        private static readonly object LockObj = new object();
+        private static readonly List<OutboxItem> Items = new List<OutboxItem>();
+
+        public static int GetPendingCount()
+        {
+            lock (LockObj)
+            {
+                int count = 0;
+                for (int i = 0; i < Items.Count; i++) if (Items[i].status == "pending") count++;
+                return count;
+            }
+        }
+
+        public static List<Dictionary<string, object>> GetPendingList()
+        {
+            lock (LockObj)
+            {
+                List<Dictionary<string, object>> list = new List<Dictionary<string, object>>();
+                for (int i = 0; i < Items.Count; i++)
+                {
+                    if (Items[i].status == "pending") list.Add(Items[i].ToDict());
+                }
+                return list;
+            }
+        }
+
+        public static int EnqueuePaths(string[] rawPaths)
+        {
+            if (rawPaths == null || rawPaths.Length == 0) return 0;
+            int added = 0;
+            string firstName = "";
+            string firstSize = "";
+            string lastId = "";
+
+            for (int i = 0; i < rawPaths.Length; i++)
+            {
+                string raw = rawPaths[i] != null ? rawPaths[i].Trim().Trim('"') : "";
+                if (string.IsNullOrEmpty(raw)) continue;
+
+                string full;
+                try { full = Path.GetFullPath(raw); } catch { continue; }
+                bool isDir = Directory.Exists(full);
+                bool isFile = !isDir && File.Exists(full);
+                if (!isDir && !isFile) continue;
+                if (isDir && FileBrowserEngine.IsDriveRoot(full)) continue;
+
+                string name = Path.GetFileName(full.TrimEnd('\\', '/'));
+                if (string.IsNullOrEmpty(name)) name = full;
+
+                long sz = 0;
+                string sizeStr = "";
+                if (isFile)
+                {
+                    try { sz = new FileInfo(full).Length; } catch { sz = 0; }
+                    sizeStr = FileBrowserEngine.FormatSize(sz);
+                }
+                else
+                {
+                    try
+                    {
+                        Dictionary<string, object> info = FileBrowserEngine.CheckFolderSizeSafe(full);
+                        if (info.ContainsKey("total_bytes")) sz = Convert.ToInt64(info["total_bytes"]);
+                        if (info.ContainsKey("total_size_str") && info["total_size_str"] != null) sizeStr = info["total_size_str"].ToString();
+                        if (string.IsNullOrEmpty(sizeStr)) sizeStr = "Folder";
+                    }
+                    catch { sizeStr = "Folder"; }
+                }
+
+                string jobId = null;
+                lock (LockObj)
+                {
+                    bool dup = false;
+                    for (int k = 0; k < Items.Count; k++)
+                    {
+                        if (Items[k].status == "pending" && string.Equals(Items[k].path, full, StringComparison.OrdinalIgnoreCase))
+                        {
+                            dup = true; break;
+                        }
+                    }
+                    if (!dup)
+                    {
+                        jobId = TransferRegistry.Create("pc_to_phone", name, sizeStr, "Android Phone (Wi-Fi)", sz, isDir, full);
+                        TransferRegistry.Update(jobId, "running", 0, 0, "", "", "Waiting for phone to receive...");
+                        OutboxItem it = new OutboxItem();
+                        it.id = jobId; it.job_id = jobId; it.name = name; it.path = full;
+                        it.is_folder = isDir; it.size_bytes = sz; it.size_str = sizeStr;
+                        it.status = "pending";
+                        it.created_at = (DateTime.UtcNow - new DateTime(1970, 1, 1)).TotalSeconds;
+                        Items.Add(it);
+                        added++;
+                        if (string.IsNullOrEmpty(firstName)) { firstName = name; firstSize = sizeStr; }
+                        lastId = jobId;
+                    }
+                }
+            }
+
+            if (added > 0)
+            {
+                AppLogger.Info("Outbox", string.Format("Queued {0} item(s) for phone: {1}", added, firstName));
+                ToastManager.ShowOrUpdate(new ToastPayload
+                {
+                    id = added == 1 ? lastId : "pc_outbox_" + DateTime.UtcNow.Ticks,
+                    kind = "transfer_out",
+                    title = added == 1 ? ("Ready for Phone: " + firstName) : string.Format("Ready for Phone: {0} items", added),
+                    subtitle = added == 1 ? firstSize : ("Starting with " + firstName),
+                    meta = "Open PC Controller on your phone — receives automatically",
+                    badge = "OUTBOX",
+                    progress = -2,
+                    can_cancel = added == 1,
+                    duration_ms = 5500,
+                    sound = "clip"
+                });
+            }
+            return added;
+        }
+
+        public static void Ack(string id, string outcome)
+        {
+            if (string.IsNullOrEmpty(id)) return;
+            OutboxItem target = null;
+            lock (LockObj)
+            {
+                for (int i = 0; i < Items.Count; i++)
+                {
+                    if (Items[i].id == id) { target = Items[i]; break; }
+                }
+                if (target != null)
+                {
+                    bool ok = string.IsNullOrEmpty(outcome) || outcome == "delivered" || outcome == "completed" || outcome == "ok";
+                    target.status = ok ? "delivered" : "cancelled";
+                    if (Items.Count > 60) Items.RemoveAt(0);
+                }
+            }
+
+            if (target != null)
+            {
+                bool ok = target.status == "delivered";
+                TransferRegistry.Update(target.job_id, ok ? "completed" : "cancelled", ok ? 100 : 0, ok ? target.size_bytes : -1, "", "",
+                    ok ? "Received on Android phone" : "Cancelled");
+                ToastManager.ShowOrUpdate(new ToastPayload
+                {
+                    id = target.job_id,
+                    kind = ok ? "success" : "warning",
+                    title = ok ? "Sent to Phone" : "Share Cancelled",
+                    subtitle = target.name + (string.IsNullOrEmpty(target.size_str) ? "" : (" (" + target.size_str + ")")),
+                    badge = ok ? "100%" : "Cancelled",
+                    progress = ok ? 100 : -1,
+                    duration_ms = 4200,
+                    sound = ok ? "done" : "error"
+                });
+            }
+        }
+
+        public static void CancelByJobId(string jobId)
+        {
+            lock (LockObj)
+            {
+                for (int i = 0; i < Items.Count; i++)
+                {
+                    if (Items[i].job_id == jobId && Items[i].status == "pending")
+                    {
+                        Items[i].status = "cancelled";
+                    }
+                }
+            }
         }
     }
 
@@ -1253,6 +1447,13 @@ namespace PCControllerApp
                 else if (path == "/api/browse" || path == "/browse") SendJson(ns, 200, FileBrowserEngine.Browse(q.ContainsKey("path") ? q["path"] : ""), ser);
                 else if (path == "/api/files/folder_info" || path == "/api/folder_info") SendJson(ns, 200, FileBrowserEngine.CheckFolderSizeSafe(q.ContainsKey("path") ? q["path"] : ""), ser);
                 else if (path == "/api/files/manifest") SendJson(ns, 200, FileBrowserEngine.BuildManifest(q.ContainsKey("path") ? q["path"] : ""), ser);
+                else if (path == "/api/outbox")
+                {
+                    Dictionary<string, object> r = new Dictionary<string, object>();
+                    r["status"] = "success";
+                    r["items"] = OutboxManager.GetPendingList();
+                    SendJson(ns, 200, r, ser);
+                }
                 else if (path == "/api/transfers")
                 {
                     string id = q.ContainsKey("id") ? q["id"] : "";
@@ -1472,6 +1673,13 @@ namespace PCControllerApp
                     else if (st == "error") ToastManager.ShowOrUpdate(new ToastPayload { id = tid, kind = "error", title = title, subtitle = sub, progress = -1, badge = "Failed", duration_ms = 4500, sound = "error" });
                     else ToastManager.ShowOrUpdate(new ToastPayload { id = tid, kind = "transfer_out", title = title, subtitle = sub, progress = pct, badge = pct + "%", duration_ms = 0, sound = st == "start" ? "start" : "" });
                     SendJson(ns, 200, MakeStatus("ok", ""), ser);
+                }
+                else if (path == "/api/outbox/ack")
+                {
+                    string oid = GetStr(p, "id", "");
+                    string st = GetStr(p, "status", "delivered");
+                    OutboxManager.Ack(oid, st);
+                    SendJson(ns, 200, MakeStatus("success", "Acknowledged"), ser);
                 }
                 else if (path == "/api/files/send_ssh" || path == "/api/send_ssh" || path == "/send_ssh")
                 {

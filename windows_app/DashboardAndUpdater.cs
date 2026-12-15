@@ -840,6 +840,9 @@ namespace PCControllerApp
             miOpen.Font = new Font(_menu.Font, FontStyle.Bold);
             miOpen.Click += delegate { _dashboard.ShowAndFocus(); };
 
+            ToolStripMenuItem miSendFiles = new ToolStripMenuItem("Send File(s) to Phone...");
+            miSendFiles.Click += delegate { _dashboard.ShowSendFilesPicker(); };
+
             ToolStripMenuItem miStatus = new ToolStripMenuItem("Show Status Glass Toast");
             miStatus.Click += delegate { ShowStatusToast(); };
 
@@ -900,6 +903,7 @@ namespace PCControllerApp
             miQuit.Click += delegate { Program.QuitApplication(); };
 
             _menu.Items.Add(miOpen);
+            _menu.Items.Add(miSendFiles);
             _menu.Items.Add(miStatus);
             _menu.Items.Add(miDownloads);
             _menu.Items.Add(miTestToast);
@@ -1022,6 +1026,7 @@ namespace PCControllerApp
         private ToggleSwitch _swSounds;
         private ToggleSwitch _swDnd;
         private ToggleSwitch _swAutoCheckUpdates;
+        private ToggleSwitch _swExplorerShare;
         private TextBox _txtPort;
         private TextBox _txtDiscoveryPort;
         private Label _lblUpdateStatus;
@@ -1171,6 +1176,25 @@ namespace PCControllerApp
             this.ForeColor = ThemeColors.TextPrimary;
             this.Font = new Font("Segoe UI", 9.5f);
             this.AutoScaleMode = AutoScaleMode.None;
+            this.AllowDrop = true;
+            this.DragEnter += delegate(object s, DragEventArgs e)
+            {
+                if (e.Data != null && e.Data.GetDataPresent(DataFormats.FileDrop))
+                    e.Effect = DragDropEffects.Copy;
+                else
+                    e.Effect = DragDropEffects.None;
+            };
+            this.DragDrop += delegate(object s, DragEventArgs e)
+            {
+                if (e.Data != null && e.Data.GetDataPresent(DataFormats.FileDrop))
+                {
+                    string[] paths = e.Data.GetData(DataFormats.FileDrop) as string[];
+                    if (paths != null && paths.Length > 0)
+                    {
+                        ThreadPool.QueueUserWorkItem(delegate { OutboxManager.EnqueuePaths(paths); });
+                    }
+                }
+            };
 
             // Left Sidebar
             Panel sidebar = new Panel();
@@ -1685,9 +1709,9 @@ namespace PCControllerApp
             page.BackColor = ThemeColors.WindowBg;
 
             ObsidianCard folderCard = new ObsidianCard();
-            folderCard.Size = new Size(760, 104);
+            folderCard.Size = new Size(760, 148);
             folderCard.Dock = DockStyle.Top;
-            folderCard.Height = 104;
+            folderCard.Height = 148;
 
             Label lblDirTitle = MakeCardTitle("DOWNLOADS & RECEIVE FOLDER", 18, 14);
             _txtUploadDir = new TextBox();
@@ -1738,6 +1762,22 @@ namespace PCControllerApp
             folderCard.Controls.Add(_txtUploadDir);
             folderCard.Controls.Add(btnBrowse);
             folderCard.Controls.Add(btnOpenDir);
+
+            AccentButton btnSendPhone = new AccentButton();
+            btnSendPhone.Text = "Send Files to Phone...";
+            btnSendPhone.Size = new Size(184, 34);
+            btnSendPhone.Location = new Point(18, 96);
+            btnSendPhone.Click += delegate { ShowSendFilesPicker(); };
+
+            Label lblDropTip = new Label();
+            lblDropTip.Text = "Or Drag & Drop files/folders onto this window, or use Windows Right-Click / Send To.";
+            lblDropTip.Font = new Font("Segoe UI", 8.5f);
+            lblDropTip.ForeColor = ThemeColors.TextSecondary;
+            lblDropTip.Location = new Point(214, 104);
+            lblDropTip.AutoSize = true;
+
+            folderCard.Controls.Add(btnSendPhone);
+            folderCard.Controls.Add(lblDropTip);
 
             _transfersListPanel = new Panel();
             _transfersListPanel.Dock = DockStyle.Fill;
@@ -1813,9 +1853,9 @@ namespace PCControllerApp
 
             // Preferences & Network Card
             ObsidianCard cardPrefs = new ObsidianCard();
-            cardPrefs.Size = new Size(760, 350);
+            cardPrefs.Size = new Size(760, 396);
             cardPrefs.Dock = DockStyle.Top;
-            cardPrefs.Height = 350;
+            cardPrefs.Height = 396;
 
             Label lblPrefsHdr = MakeCardTitle("PREFERENCES, STARTUP & NETWORK", 18, 16);
             cardPrefs.Controls.Add(lblPrefsHdr);
@@ -1852,11 +1892,17 @@ namespace PCControllerApp
                 Program.Settings.Save();
             });
 
+            _swExplorerShare = AddToggleRow(cardPrefs, "Add 'Send to Phone' to Windows Send-To & Right-Click menus", 258, delegate
+            {
+                bool ok = StartupManager.SetExplorerShareIntegration(_swExplorerShare.Checked);
+                if (!ok) _swExplorerShare.SetCheckedSilent(StartupManager.IsExplorerShareIntegrationEnabled());
+            });
+
             Label lblPorts = new Label();
             lblPorts.Text = "HTTP TCP Port / UDP Discovery Port:";
             lblPorts.Font = new Font("Segoe UI", 9.5f);
             lblPorts.ForeColor = ThemeColors.TextPrimary;
-            lblPorts.Location = new Point(18, 266);
+            lblPorts.Location = new Point(18, 308);
             lblPorts.AutoSize = true;
 
             _txtPort = new TextBox();
@@ -1864,7 +1910,7 @@ namespace PCControllerApp
             _txtPort.ForeColor = ThemeColors.TextPrimary;
             _txtPort.BorderStyle = BorderStyle.FixedSingle;
             _txtPort.Font = new Font("Consolas", 10f);
-            _txtPort.Location = new Point(268, 263);
+            _txtPort.Location = new Point(268, 305);
             _txtPort.Width = 74;
 
             _txtDiscoveryPort = new TextBox();
@@ -1872,13 +1918,13 @@ namespace PCControllerApp
             _txtDiscoveryPort.ForeColor = ThemeColors.TextPrimary;
             _txtDiscoveryPort.BorderStyle = BorderStyle.FixedSingle;
             _txtDiscoveryPort.Font = new Font("Consolas", 10f);
-            _txtDiscoveryPort.Location = new Point(352, 263);
+            _txtDiscoveryPort.Location = new Point(352, 305);
             _txtDiscoveryPort.Width = 74;
 
             AccentButton btnSavePorts = new AccentButton();
             btnSavePorts.Text = "Save & Restart";
             btnSavePorts.Size = new Size(126, 32);
-            btnSavePorts.Location = new Point(18, 302);
+            btnSavePorts.Location = new Point(18, 344);
             btnSavePorts.Click += delegate
             {
                 int tcp, udp;
@@ -1900,7 +1946,7 @@ namespace PCControllerApp
             btnFw.HoverColor = ThemeColors.SurfaceButtonHover;
             btnFw.BorderColor = ThemeColors.Border;
             btnFw.Size = new Size(202, 32);
-            btnFw.Location = new Point(154, 302);
+            btnFw.Location = new Point(154, 344);
             btnFw.Click += delegate { RunFirewallHelper(); };
 
             cardPrefs.Controls.Add(lblPorts);
@@ -1999,6 +2045,21 @@ namespace PCControllerApp
             RunUpdateCheckInteractive();
         }
 
+        public void ShowSendFilesPicker()
+        {
+            using (OpenFileDialog ofd = new OpenFileDialog())
+            {
+                ofd.Title = "Select File(s) to Send to Your Phone";
+                ofd.Multiselect = true;
+                ofd.Filter = "All Files (*.*)|*.*";
+                if (ofd.ShowDialog(this.Visible ? (IWin32Window)this : null) == DialogResult.OK && ofd.FileNames != null && ofd.FileNames.Length > 0)
+                {
+                    string[] chosen = ofd.FileNames;
+                    ThreadPool.QueueUserWorkItem(delegate { OutboxManager.EnqueuePaths(chosen); });
+                }
+            }
+        }
+
         public void SyncSettingsControls()
         {
             if (_txtUploadDir != null) _txtUploadDir.Text = Program.Settings.GetEffectiveUploadDir();
@@ -2007,6 +2068,7 @@ namespace PCControllerApp
             if (_swSounds != null) _swSounds.SetCheckedSilent(Program.Settings.sounds_enabled);
             if (_swDnd != null) _swDnd.SetCheckedSilent(Program.Settings.silent_mode);
             if (_swAutoCheckUpdates != null) _swAutoCheckUpdates.SetCheckedSilent(Program.Settings.auto_check_updates);
+            if (_swExplorerShare != null) _swExplorerShare.SetCheckedSilent(StartupManager.IsExplorerShareIntegrationEnabled());
             if (_txtPort != null) _txtPort.Text = Program.Settings.port.ToString();
             if (_txtDiscoveryPort != null) _txtDiscoveryPort.Text = Program.Settings.discovery_port.ToString();
             UpdateServerStatusUi();

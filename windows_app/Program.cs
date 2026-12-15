@@ -1,7 +1,11 @@
 using System;
+using System.Collections.Generic;
 using System.Drawing;
+using System.IO;
+using System.IO.Pipes;
 using System.Net;
 using System.Runtime.InteropServices;
+using System.Text;
 using System.Threading;
 using System.Windows.Forms;
 
@@ -17,23 +21,35 @@ namespace PCControllerApp
         public static TrayHub Tray;
         public static Icon AppIcon;
 
+        private const string PipeName = "PCController_CmdPipe_v4";
         private static DashboardWindow _mainWindow;
         private static Mutex _singleInstanceMutex;
-        private static EventWaitHandle _showWindowEvent;
         private static volatile bool _shuttingDown = false;
 
         [STAThread]
         public static void Main(string[] args)
         {
             bool hasMinimizedArg = false;
+            List<string> sendPaths = new List<string>();
             if (args != null)
             {
-                foreach (string arg in args)
+                for (int i = 0; i < args.Length; i++)
                 {
+                    string arg = args[i];
+                    if (string.IsNullOrWhiteSpace(arg)) continue;
                     if (string.Equals(arg, "--minimized", StringComparison.OrdinalIgnoreCase) ||
                         string.Equals(arg, "-m", StringComparison.OrdinalIgnoreCase))
                     {
                         hasMinimizedArg = true;
+                    }
+                    else if (string.Equals(arg, "--send", StringComparison.OrdinalIgnoreCase) ||
+                             string.Equals(arg, "/send", StringComparison.OrdinalIgnoreCase))
+                    {
+                        continue;
+                    }
+                    else if (!arg.StartsWith("-") && (File.Exists(arg) || Directory.Exists(arg)))
+                    {
+                        sendPaths.Add(arg);
                     }
                 }
             }
@@ -42,16 +58,18 @@ namespace PCControllerApp
             _singleInstanceMutex = new Mutex(true, "Local\\PCController_SingleInstance_v4", out createdNew);
             if (!createdNew)
             {
-                if (!hasMinimizedArg)
+                if (sendPaths.Count > 0)
                 {
-                    try
+                    StringBuilder sb = new StringBuilder("SEND");
+                    for (int i = 0; i < sendPaths.Count; i++)
                     {
-                        using (EventWaitHandle existingEvent = EventWaitHandle.OpenExisting("Local\\PCController_ShowWindow_v4"))
-                        {
-                            existingEvent.Set();
-                        }
+                        sb.Append("|").Append(Convert.ToBase64String(Encoding.UTF8.GetBytes(sendPaths[i])));
                     }
-                    catch { }
+                    SendPipeCommand(sb.ToString());
+                }
+                else if (!hasMinimizedArg)
+                {
+                    SendPipeCommand("SHOW");
                 }
                 return;
             }
@@ -67,15 +85,14 @@ namespace PCControllerApp
             AuthManager.Load();
             PowerManager.InitOnStartup();
 
-            bool startHidden = hasMinimizedArg || Settings.start_minimized;
+            bool startHidden = hasMinimizedArg || Settings.start_minimized || sendPaths.Count > 0;
             _mainWindow = new DashboardWindow(startHidden);
             UiHost = _mainWindow;
             Tray = new TrayHub(_mainWindow);
 
-            _showWindowEvent = new EventWaitHandle(false, EventResetMode.AutoReset, "Local\\PCController_ShowWindow_v4");
-            Thread showListener = new Thread(WaitForShowSignal);
-            showListener.IsBackground = true;
-            showListener.Start();
+            Thread pipeThread = new Thread(ListenPipeLoop);
+            pipeThread.IsBackground = true;
+            pipeThread.Start();
 
             SoundEngine.WarmUp();
             AudioEngine.WarmUp();
@@ -87,6 +104,12 @@ namespace PCControllerApp
             AppLogger.Info("Boot", string.Format("PC Controller v{0} started on {1}:{2} (hidden={3})",
                 AppPaths.Version, NetworkUtils.GetPrimaryLanIp(), Settings.port, startHidden));
 
+            if (sendPaths.Count > 0)
+            {
+                string[] queued = sendPaths.ToArray();
+                ThreadPool.QueueUserWorkItem(delegate { OutboxManager.EnqueuePaths(queued); });
+            }
+
             if (Settings.auto_check_updates)
             {
                 ScheduleStartupUpdateCheck();
@@ -94,6 +117,27 @@ namespace PCControllerApp
 
             Application.Run(_mainWindow);
             CleanupOnExit();
+        }
+
+        private static void SendPipeCommand(string line)
+        {
+            for (int attempt = 0; attempt < 3; attempt++)
+            {
+                try
+                {
+                    using (NamedPipeClientStream cli = new NamedPipeClientStream(".", PipeName, PipeDirection.Out))
+                    {
+                        cli.Connect(1200);
+                        using (StreamWriter sw = new StreamWriter(cli, Encoding.UTF8))
+                        {
+                            sw.WriteLine(line);
+                            sw.Flush();
+                        }
+                        return;
+                    }
+                }
+                catch { Thread.Sleep(100); }
+            }
         }
 
         private static Icon LoadExecutableIcon()
@@ -122,24 +166,56 @@ namespace PCControllerApp
             }
         }
 
-        private static void WaitForShowSignal()
+        private static void ListenPipeLoop()
         {
-            while (!_shuttingDown && _showWindowEvent != null)
+            while (!_shuttingDown)
             {
                 try
                 {
-                    if (_showWindowEvent.WaitOne())
+                    using (NamedPipeServerStream srv = new NamedPipeServerStream(PipeName, PipeDirection.In, 8))
                     {
+                        srv.WaitForConnection();
                         if (_shuttingDown) break;
-                        if (_mainWindow != null && !_mainWindow.IsDisposed && _mainWindow.IsHandleCreated)
+                        string line;
+                        using (StreamReader sr = new StreamReader(srv, Encoding.UTF8))
                         {
-                            _mainWindow.BeginInvoke((MethodInvoker)delegate { _mainWindow.ShowAndFocus(); });
+                            line = sr.ReadLine();
+                        }
+                        if (!string.IsNullOrEmpty(line))
+                        {
+                            HandlePipeMessage(line);
                         }
                     }
                 }
                 catch
                 {
                     if (_shuttingDown) break;
+                    Thread.Sleep(50);
+                }
+            }
+        }
+
+        private static void HandlePipeMessage(string line)
+        {
+            if (line == "SHOW")
+            {
+                if (_mainWindow != null && !_mainWindow.IsDisposed && _mainWindow.IsHandleCreated)
+                {
+                    _mainWindow.BeginInvoke((MethodInvoker)delegate { _mainWindow.ShowAndFocus(); });
+                }
+            }
+            else if (line.StartsWith("SEND|"))
+            {
+                string[] parts = line.Substring(5).Split('|');
+                List<string> paths = new List<string>();
+                for (int i = 0; i < parts.Length; i++)
+                {
+                    if (string.IsNullOrEmpty(parts[i])) continue;
+                    try { paths.Add(Encoding.UTF8.GetString(Convert.FromBase64String(parts[i]))); } catch { }
+                }
+                if (paths.Count > 0)
+                {
+                    OutboxManager.EnqueuePaths(paths.ToArray());
                 }
             }
         }
@@ -248,7 +324,7 @@ namespace PCControllerApp
             try { UdpDiscoveryEngine.Stop(); } catch { }
             try { HttpServerEngine.Stop(); } catch { }
             try { if (Tray != null) Tray.Dispose(); } catch { }
-            try { if (_showWindowEvent != null) _showWindowEvent.Set(); } catch { }
+            try { using (NamedPipeClientStream cli = new NamedPipeClientStream(".", PipeName, PipeDirection.Out)) cli.Connect(40); } catch { }
             try { if (_singleInstanceMutex != null) _singleInstanceMutex.ReleaseMutex(); } catch { }
         }
     }

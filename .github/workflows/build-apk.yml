@@ -23,7 +23,7 @@ jobs:
           "%CSC%" /nologo /target:winexe /optimize+ /platform:anycpu /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:System.Web.Extensions.dll /out:server\PCRemoteUI.exe server\PCRemoteUI.cs
           "%CSC%" /nologo /target:exe /optimize+ /r:System.Windows.Forms.dll /r:System.Drawing.dll /out:server\screenshot.exe server\screenshot.cs
           "%CSC%" /nologo /target:exe /optimize+ /out:server\vol.exe server\vol.cs
-          "%CSC%" /nologo /target:winexe /optimize+ /platform:anycpu /win32icon:windows_app\app.ico /out:windows_app\PCController.exe /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:System.Web.Extensions.dll windows_app\Core.cs windows_app\HardwareAndMedia.cs windows_app\GlassOverlay.cs windows_app\TransferAndServer.cs windows_app\DashboardAndUpdater.cs windows_app\Program.cs
+          "%CSC%" /nologo /target:winexe /optimize+ /platform:anycpu /win32icon:windows_app\app.ico /out:windows_app\PCController.exe /r:System.Core.dll /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:System.Web.Extensions.dll windows_app\Core.cs windows_app\HardwareAndMedia.cs windows_app\GlassOverlay.cs windows_app\TransferAndServer.cs windows_app\DashboardAndUpdater.cs windows_app\Program.cs
 
       - name: Build Windows Setup Wizard (Inno Setup 6)
         shell: pwsh
@@ -35,7 +35,7 @@ jobs:
             $iscc = @("C:\Program Files (x86)\Inno Setup 6\ISCC.exe", "C:\Program Files\Inno Setup 6\ISCC.exe") | Where-Object { Test-Path $_ } | Select-Object -First 1
           }
           if (-not $iscc) { throw "ISCC.exe not found!" }
-          & $iscc "/DAppVersion=4.0.3" "windows_app\installer.iss"
+          & $iscc "/DAppVersion=4.1.0" "windows_app\installer.iss"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Get-Item "windows_app\dist\PCControllerSetup.exe" | Format-List Name, Length
 
@@ -86,16 +86,16 @@ jobs:
         run: ./gradlew assembleDebug --stacktrace
 
       - name: Rename APK for Release
-        run: cp app/build/outputs/apk/debug/app-debug.apk PCRemote-v4.0.3.apk
+        run: cp app/build/outputs/apk/debug/app-debug.apk PCRemote-v4.1.0.apk
 
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
           name: PCRemote-APK
-          path: PCRemote-v4.0.3.apk
+          path: PCRemote-v4.1.0.apk
 
   release:
-    name: Publish GitHub Release v4.0.3
+    name: Publish GitHub Release v4.1.0
     needs: [ build-windows, build-android ]
     runs-on: ubuntu-latest
     if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master'
@@ -126,20 +126,27 @@ jobs:
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v4.0.3
-          name: "PC Controller v4.0.3 — 1-Tap Screen On & Wake Monitors"
+          tag_name: v4.1.0
+          name: "PC Controller v4.1.0 — Windows-to-Phone Direct Share (Explorer, SendTo, Drag & Drop)"
           body: |
-            ### 🚀 PC Controller v4.0.3 — Symmetry Screen On / Wake Controls
+            ### 🚀 PC Controller v4.1.0 — Windows ➔ Phone Instant Share
 
             #### 📦 Downloads
-            * **🪟 Windows Installer:** **`PCControllerSetup.exe`** — Added `PowerManager.TurnMonitorsOn()` (`SC_MONITORPOWER = -1` + `SetThreadExecutionState` + `SendInput` micro wake pulse) and `/api/screen/on` + `screen on` / `wake` / `تشغيل الشاشة`.
-            * **💼 Windows Portable EXE:** **`PCController.exe`** — Standalone zero-dependency Windows executable.
-            * **📱 Android App:** **`PCRemote-v4.0.3.apk`** — Added **`☀️ On`** right beside **`🖥️ Off`** in the System Dashboard & **`☀️ Display On`** in the Trackpad Deck.
+            * **🪟 Windows Installer (Recommended):** **`PCControllerSetup.exe`** — Registers **"Send to Phone (PC Controller)"** in Windows Right-Click / `Send to` (`shell:sendto`) + Drag & Drop onto the Control Center + Tray/Transfers file picker + Outbox HTTP delivery.
+            * **💼 Windows Portable EXE:** **`PCController.exe`** — Standalone zero-dependency Windows executable (also toggleable Windows Explorer integration inside Settings).
+            * **📱 Android App:** **`PCRemote-v4.1.0.apk`** — Automatically detects queued Windows Outbox shares & downloads files/folders with live cards!
             * **🐍 Legacy Python Bundle:** **`pc-controller-server-windows.zip`** — Classic fallback server scripts.
+
+            ---
+
+            #### ✨ What's New in v4.1.0
+            * **📤 Windows ➔ Phone Right-Click & SendTo (`--send`):** Select files or entire folders in Windows 11 Explorer (`Shift + Right Click ➔ Send to Phone`, or `Show more options ➔ Send to ➔ Send to Phone (PC Controller)`), or Drag & Drop directly onto PC Controller window!
+            * **⚡ Named Pipe Single-Instance Forwarding:** Sending files while PC Controller runs silently in Tray instantly queues them in memory (`OutboxManager`) without starting another instance.
+            * **📥 Auto-Receive on Phone (`/api/outbox`):** Opening PC Controller on Android immediately pulls queued files and folders cleanly over Wi-Fi (MediaStore + live transfer cards) and updates Windows with a Glass Toast confirmation when delivered.
           files: |
             PCControllerSetup.exe
             PCController.exe
-            PCRemote-v4.0.3.apk
+            PCRemote-v4.1.0.apk
             pc-controller-server-windows.zip
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

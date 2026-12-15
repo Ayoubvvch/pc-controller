@@ -7,6 +7,7 @@ using System.IO;
 using System.Net;
 using System.Net.NetworkInformation;
 using System.Net.Sockets;
+using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
@@ -20,7 +21,7 @@ namespace PCControllerApp
 {
     internal static class AppPaths
     {
-        public const string Version = "4.0.3";
+        public const string Version = "4.1.0";
         public const string RepoOwner = "Ayoubvvch";
         public const string RepoName = "pc-controller";
 
@@ -306,6 +307,80 @@ namespace PCControllerApp
             }
             catch { }
             return false;
+        }
+
+        private const string SendToShortcutName = "Send to Phone (PC Controller).lnk";
+        private const string ShellFileKeyPath = @"Software\Classes\*\shell\PCControllerSend";
+        private const string ShellDirKeyPath = @"Software\Classes\Directory\shell\PCControllerSend";
+
+        public static bool IsExplorerShareIntegrationEnabled()
+        {
+            try
+            {
+                string lnk = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.SendTo), SendToShortcutName);
+                if (File.Exists(lnk)) return true;
+                using (RegistryKey k = Registry.CurrentUser.OpenSubKey(ShellFileKeyPath, false))
+                {
+                    if (k != null) return true;
+                }
+            }
+            catch { }
+            return false;
+        }
+
+        public static bool SetExplorerShareIntegration(bool enabled)
+        {
+            try
+            {
+                string exe = Application.ExecutablePath;
+                string lnk = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.SendTo), SendToShortcutName);
+                if (enabled)
+                {
+                    // 1. Explorer Context Menu for files & folders (Shift+Right Click / Show more options in Win11)
+                    string[] keyPaths = new string[] { ShellFileKeyPath, ShellDirKeyPath };
+                    for (int i = 0; i < keyPaths.Length; i++)
+                    {
+                        using (RegistryKey key = Registry.CurrentUser.CreateSubKey(keyPaths[i]))
+                        {
+                            if (key != null)
+                            {
+                                key.SetValue("", "Send to Phone (PC Controller)", RegistryValueKind.String);
+                                key.SetValue("Icon", "\"" + exe + "\",0", RegistryValueKind.String);
+                                using (RegistryKey cmd = key.CreateSubKey("command"))
+                                {
+                                    if (cmd != null) cmd.SetValue("", "\"" + exe + "\" --send \"%1\"", RegistryValueKind.String);
+                                }
+                            }
+                        }
+                    }
+
+                    // 2. Windows Send-To shortcut (supports multi-file + folder selection at once)
+                    try
+                    {
+                        Type shellType = Type.GetTypeFromProgID("WScript.Shell");
+                        if (shellType != null)
+                        {
+                            object shell = Activator.CreateInstance(shellType);
+                            object shortcut = shellType.InvokeMember("CreateShortcut", BindingFlags.InvokeMethod, null, shell, new object[] { lnk });
+                            Type scType = shortcut.GetType();
+                            scType.InvokeMember("TargetPath", BindingFlags.SetProperty, null, shortcut, new object[] { exe });
+                            scType.InvokeMember("Arguments", BindingFlags.SetProperty, null, shortcut, new object[] { "--send" });
+                            scType.InvokeMember("IconLocation", BindingFlags.SetProperty, null, shortcut, new object[] { exe + ",0" });
+                            scType.InvokeMember("Description", BindingFlags.SetProperty, null, shortcut, new object[] { "Send directly to your phone via PC Controller" });
+                            scType.InvokeMember("Save", BindingFlags.InvokeMethod, null, shortcut, null);
+                        }
+                    }
+                    catch { }
+                }
+                else
+                {
+                    try { if (File.Exists(lnk)) File.Delete(lnk); } catch { }
+                    try { Registry.CurrentUser.DeleteSubKeyTree(ShellFileKeyPath, false); } catch { }
+                    try { Registry.CurrentUser.DeleteSubKeyTree(ShellDirKeyPath, false); } catch { }
+                }
+                return true;
+            }
+            catch { return false; }
         }
     }
 

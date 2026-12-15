@@ -601,6 +601,7 @@ namespace PCControllerApp
             d["active_window"] = GetActiveWindowTitle();
             d["power_timer"] = PowerManager.GetActiveStatus();
             d["active_transfers"] = TransferRegistry.GetActiveCount();
+            d["outbox_pending"] = OutboxManager.GetPendingCount();
             return d;
         }
     }
