@@ -1,4 +1,4 @@
-# 🎮 PC Controller (v4.1.1 — Direct Windows-to-Phone Share & Remote Hub)
+# 🎮 PC Controller (v4.2.0 — Windows 11 Native Share Sheet & Desktop App)
 
 > A sleek, zero-dependency client-server command center to remotely control, monitor, and exchange files seamlessly between your Android phone and Windows PC over Wi-Fi.
 
@@ -59,4 +59,4 @@
 *(A portable standalone **`PCController.exe`** is also attached in Releases if you prefer no installation.)*
 
 ### 📱 Android Phone
-Download **`PCRemote-v4.1.1.apk`** from [**GitHub Releases**](https://github.com/Ayoubvvch/pc-controller/releases) and install directly (upgrades seamlessly over v2.x / v3.x / v4.x with preserved signing key).
+Download **`PCRemote-v4.2.0.apk`** from [**GitHub Releases**](https://github.com/Ayoubvvch/pc-controller/releases) and install directly (upgrades seamlessly over v2.x / v3.x / v4.x with preserved signing key).

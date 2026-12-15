@@ -218,6 +218,30 @@ namespace PCControllerApp
                     OutboxManager.EnqueuePaths(paths.ToArray());
                 }
             }
+            else if (line.StartsWith("CLIP|"))
+            {
+                try
+                {
+                    string txt = Encoding.UTF8.GetString(Convert.FromBase64String(line.Substring(5)));
+                    if (!string.IsNullOrEmpty(txt))
+                    {
+                        ClipboardManagerService.SetWindowsClipboard(txt);
+                        string prev = txt.Length > 52 ? txt.Substring(0, 52).Replace("\n", " ").Replace("\r", "") : txt.Replace("\n", " ").Replace("\r", "");
+                        ToastManager.ShowOrUpdate(new ToastPayload
+                        {
+                            id = "win11_share_clip_" + DateTime.UtcNow.Ticks,
+                            kind = "clipboard",
+                            title = "Shared Link / Text Copied",
+                            subtitle = prev,
+                            meta = "Synced to PC & Phone Win+V Clipboard",
+                            badge = "WIN11 SHARE",
+                            duration_ms = 4200,
+                            sound = "clip"
+                        });
+                    }
+                }
+                catch { }
+            }
         }
 
         private static void ScheduleStartupUpdateCheck()
