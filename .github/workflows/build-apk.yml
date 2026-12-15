@@ -60,10 +60,13 @@ jobs:
           New-Item -ItemType Directory -Path $assetsDst -Force | Out-Null
           Copy-Item "windows_share\Assets\*" -Destination $assetsDst -Force
 
-          $sdkBin = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\10.*\x64" | Sort-Object Name -Descending | Select-Object -First 1 -ExpandProperty FullName
-          if (-not $sdkBin) { throw "Windows 10/11 SDK x64 bin folder not found!" }
-          $makeAppx = Join-Path $sdkBin "MakeAppx.exe"
-          $signTool = Join-Path $sdkBin "signtool.exe"
+          $makeAppx = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10" -Filter "makeappx.exe" -Recurse -ErrorAction SilentlyContinue |
+            Where-Object { $_.FullName -like "*\x64\*" } | Sort-Object FullName -Descending | Select-Object -First 1 -ExpandProperty FullName
+          $signTool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10" -Filter "signtool.exe" -Recurse -ErrorAction SilentlyContinue |
+            Where-Object { $_.FullName -like "*\x64\*" } | Sort-Object FullName -Descending | Select-Object -First 1 -ExpandProperty FullName
+          if (-not $makeAppx -or -not $signTool) { throw "MakeAppx.exe or signtool.exe not found under Windows Kits\10!" }
+          Write-Host "Using MakeAppx: $makeAppx"
+          Write-Host "Using SignTool: $signTool"
 
           $msixOut = Join-Path $shareStage "PCControllerShare.msix"
           & $makeAppx pack /o /d $pubDir /p $msixOut
