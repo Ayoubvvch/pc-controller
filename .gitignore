@@ -20,3 +20,7 @@ server/power_timer.json
 server/authorized_devices.json
 server/last_loop_video.txt
 server/ui_settings.json
+windows_app/dist/
+windows_app/win11_share/
+windows_app/PCController.exe
+PCController-Portable.zip

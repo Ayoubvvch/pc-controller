@@ -1,5 +1,5 @@
 #ifndef AppVersion
-  #define AppVersion "4.2.0"
+  #define AppVersion "4.3.0"
 #endif
 
 [Setup]
@@ -33,12 +33,14 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"
+Name: "win11share"; Description: "Register 'PC Controller' in Windows 11 native Share menu (MSIX)"; GroupDescription: "Windows Integration:"
 Name: "sendmenu"; Description: "Add 'Send to Phone' to Windows Send-To and Right-Click menus"; GroupDescription: "Windows Integration:"
 Name: "autostart"; Description: "Start PC Controller automatically when Windows starts (minimized to Tray)"; GroupDescription: "Startup & Network:"
 Name: "firewall"; Description: "Allow PC Controller ports (TCP 5050 / UDP 5051) in Windows Firewall"; GroupDescription: "Startup & Network:"
 
 [Files]
 Source: "PCController.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "win11_share\*"; DestDir: "{app}\win11_share"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
 Name: "{group}\PC Controller"; Filename: "{app}\PCController.exe"
@@ -47,7 +49,8 @@ Name: "{autodesktop}\PC Controller"; Filename: "{app}\PCController.exe"; Tasks: 
 Name: "{usersendto}\Send to Phone (PC Controller)"; Filename: "{app}\PCController.exe"; Parameters: "--send"; IconFilename: "{app}\PCController.exe"; Comment: "Send directly to your phone via PC Controller"; Tasks: sendmenu
 
 [Registry]
-Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "PCController"; ValueData: """{app}\PCController.exe"" --minimized"; Tasks: autostart; Flags: uninsdeletevalue
+Root: HKCU; Subkey: "Software\PCController"; ValueType: string; ValueName: "ExePath"; ValueData: "{app}\PCController.exe"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "PCControllerApp"; ValueData: """{app}\PCController.exe"" --minimized"; Tasks: autostart; Flags: uninsdeletevalue
 Root: HKCU; Subkey: "Software\Classes\*\shell\PCControllerSend"; ValueType: string; ValueName: ""; ValueData: "Send to Phone (PC Controller)"; Tasks: sendmenu; Flags: uninsdeletekey
 Root: HKCU; Subkey: "Software\Classes\*\shell\PCControllerSend"; ValueType: string; ValueName: "Icon"; ValueData: """{app}\PCController.exe"",0"; Tasks: sendmenu; Flags: uninsdeletekey
 Root: HKCU; Subkey: "Software\Classes\*\shell\PCControllerSend\command"; ValueType: string; ValueName: ""; ValueData: """{app}\PCController.exe"" --send ""%1"""; Tasks: sendmenu; Flags: uninsdeletekey
@@ -58,21 +61,74 @@ Root: HKCU; Subkey: "Software\Classes\Directory\shell\PCControllerSend\command";
 [Run]
 Filename: "{app}\PCController.exe"; Description: "{cm:LaunchProgram,PC Controller}"; Flags: nowait postinstall skipifsilent
 
+[UninstallRun]
+Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -Command ""Get-AppxPackage -Name 'Ayoubvvch.PCControllerShare' | Remove-AppxPackage -ErrorAction SilentlyContinue"""; Flags: runhidden; RunOnceId: "RemoveWin11SharePackage"
+
 [Code]
+function PsQuote(S: String): String;
+begin
+  StringChangeEx(S, '''', '''''', True);
+  Result := '''' + S + '''';
+end;
+
 procedure CurStepChanged(CurStep: TSetupStep);
 var
+  WantFw, WantShare: Boolean;
+  AdminScript, UserScript, AdminPsPath, UserPsPath: String;
+  AppExe, CerPath, MsixPath: String;
   ErrorCode: Integer;
 begin
-  if (CurStep = ssPostInstall) and WizardIsTaskSelected('firewall') and (not WizardSilent()) then
+  if (CurStep = ssPostInstall) and (not WizardSilent()) then
   begin
-    ShellExec(
-      'runas',
-      ExpandConstant('{cmd}'),
-      '/c netsh advfirewall firewall delete rule name="PC Controller TCP" >nul 2>&1 & netsh advfirewall firewall add rule name="PC Controller TCP" dir=in action=allow protocol=TCP localport=5050 profile=any >nul 2>&1 & netsh advfirewall firewall delete rule name="PC Controller UDP" >nul 2>&1 & netsh advfirewall firewall add rule name="PC Controller UDP" dir=in action=allow protocol=UDP localport=5051 profile=any >nul 2>&1 & netsh advfirewall firewall delete rule name="PC Controller App" >nul 2>&1 & netsh advfirewall firewall add rule name="PC Controller App" dir=in action=allow program="' + ExpandConstant('{app}\PCController.exe') + '" enable=yes profile=any >nul 2>&1',
-      '',
-      SW_HIDE,
-      ewWaitUntilTerminated,
-      ErrorCode
-    );
+    WantFw := WizardIsTaskSelected('firewall');
+    WantShare := WizardIsTaskSelected('win11share');
+
+    AppExe := ExpandConstant('{app}\PCController.exe');
+    CerPath := ExpandConstant('{app}\win11_share\PCControllerShare.cer');
+    MsixPath := ExpandConstant('{app}\win11_share\PCControllerShare.msix');
+
+    if WantFw or WantShare then
+    begin
+      AdminScript := '$ErrorActionPreference = "Continue"' + #13#10;
+      if WantFw then
+      begin
+        AdminScript := AdminScript +
+          'netsh advfirewall firewall delete rule name="PC Controller TCP" | Out-Null' + #13#10 +
+          'netsh advfirewall firewall add rule name="PC Controller TCP" dir=in action=allow protocol=TCP localport=5050 profile=any | Out-Null' + #13#10 +
+          'netsh advfirewall firewall delete rule name="PC Controller UDP" | Out-Null' + #13#10 +
+          'netsh advfirewall firewall add rule name="PC Controller UDP" dir=in action=allow protocol=UDP localport=5051 profile=any | Out-Null' + #13#10 +
+          'netsh advfirewall firewall delete rule name="PC Controller App" | Out-Null' + #13#10 +
+          'netsh advfirewall firewall add rule name="PC Controller App" dir=in action=allow program=' + PsQuote(AppExe) + ' enable=yes profile=any | Out-Null' + #13#10;
+      end;
+      if WantShare then
+      begin
+        AdminScript := AdminScript +
+          'if (Test-Path -LiteralPath ' + PsQuote(CerPath) + ') {' + #13#10 +
+          '  Import-Certificate -FilePath ' + PsQuote(CerPath) + ' -CertStoreLocation "Cert:\LocalMachine\TrustedPeople" | Out-Null' + #13#10 +
+          '}' + #13#10;
+      end;
+
+      AdminPsPath := ExpandConstant('{tmp}\pcc_setup_admin.ps1');
+      if SaveStringToFile(AdminPsPath, AdminScript, False) then
+      begin
+        ShellExec('runas', 'powershell.exe', '-NoProfile -ExecutionPolicy Bypass -File "' + AdminPsPath + '"', '', SW_HIDE, ewWaitUntilTerminated, ErrorCode);
+      end;
+    end;
+
+    if WantShare then
+    begin
+      UserScript :=
+        '$ErrorActionPreference = "SilentlyContinue"' + #13#10 +
+        'Get-AppxPackage -Name "Ayoubvvch.PCControllerShare" | Remove-AppxPackage -ErrorAction SilentlyContinue' + #13#10 +
+        'if (Test-Path -LiteralPath ' + PsQuote(MsixPath) + ') {' + #13#10 +
+        '  Add-AppxPackage -Path ' + PsQuote(MsixPath) + ' -ForceApplicationShutdown' + #13#10 +
+        '}' + #13#10;
+
+      UserPsPath := ExpandConstant('{tmp}\pcc_setup_user.ps1');
+      if SaveStringToFile(UserPsPath, UserScript, False) then
+      begin
+        ShellExec('', 'powershell.exe', '-NoProfile -ExecutionPolicy Bypass -File "' + UserPsPath + '"', '', SW_HIDE, ewWaitUntilTerminated, ErrorCode);
+      end;
+    end;
   end;
 end;

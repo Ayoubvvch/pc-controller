@@ -81,6 +81,7 @@ namespace PCControllerApp
             Application.SetCompatibleTextRenderingDefault(false);
 
             Settings = AppSettings.Load();
+            StartupManager.RecordExecutablePath();
             AppIcon = LoadExecutableIcon();
             AuthManager.Load();
             PowerManager.InitOnStartup();

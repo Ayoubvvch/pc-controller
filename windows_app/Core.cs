@@ -21,7 +21,7 @@ namespace PCControllerApp
 {
     internal static class AppPaths
     {
-        public const string Version = "4.2.0";
+        public const string Version = "4.3.0";
         public const string RepoOwner = "Ayoubvvch";
         public const string RepoName = "pc-controller";
 
@@ -381,6 +381,112 @@ namespace PCControllerApp
                 return true;
             }
             catch { return false; }
+        }
+
+        public static void RecordExecutablePath()
+        {
+            try
+            {
+                using (RegistryKey key = Registry.CurrentUser.CreateSubKey(@"Software\PCController"))
+                {
+                    if (key != null)
+                    {
+                        key.SetValue("ExePath", Application.ExecutablePath, RegistryValueKind.String);
+                    }
+                }
+            }
+            catch { }
+        }
+
+        public static string FindWin11SharePackageDir()
+        {
+            try
+            {
+                string baseDir = AppDomain.CurrentDomain.BaseDirectory;
+                string[] candidates = new string[]
+                {
+                    Path.Combine(baseDir, "win11_share"),
+                    Path.Combine(baseDir, "Win11-Share"),
+                    baseDir
+                };
+                for (int i = 0; i < candidates.Length; i++)
+                {
+                    string d = candidates[i];
+                    if (File.Exists(Path.Combine(d, "PCControllerShare.msix")) &&
+                        File.Exists(Path.Combine(d, "PCControllerShare.cer")))
+                    {
+                        return d;
+                    }
+                }
+            }
+            catch { }
+            return null;
+        }
+
+        public static bool InstallWin11Share(out string errorMessage)
+        {
+            errorMessage = "";
+            string dir = FindWin11SharePackageDir();
+            if (string.IsNullOrEmpty(dir))
+            {
+                errorMessage = "PCControllerShare.msix / .cer not found alongside application.";
+                return false;
+            }
+
+            string cer = Path.Combine(dir, "PCControllerShare.cer");
+            string msix = Path.Combine(dir, "PCControllerShare.msix");
+
+            try
+            {
+                string adminCmd = string.Format(
+                    "-NoProfile -ExecutionPolicy Bypass -Command \"Import-Certificate -FilePath '{0}' -CertStoreLocation 'Cert:\\LocalMachine\\TrustedPeople' | Out-Null\"",
+                    cer.Replace("'", "''"));
+                ProcessStartInfo psiAdmin = new ProcessStartInfo("powershell.exe", adminCmd);
+                psiAdmin.Verb = "runas";
+                psiAdmin.UseShellExecute = true;
+                psiAdmin.WindowStyle = ProcessWindowStyle.Hidden;
+                using (Process pAdmin = Process.Start(psiAdmin))
+                {
+                    if (pAdmin == null)
+                    {
+                        errorMessage = "Certificate elevation failed to launch.";
+                        return false;
+                    }
+                    pAdmin.WaitForExit(20000);
+                    if (pAdmin.ExitCode != 0)
+                    {
+                        errorMessage = "TrustedPeople certificate import returned code " + pAdmin.ExitCode;
+                        return false;
+                    }
+                }
+
+                string userCmd = string.Format(
+                    "-NoProfile -ExecutionPolicy Bypass -Command \"$ErrorActionPreference='Stop'; Get-AppxPackage -Name 'Ayoubvvch.PCControllerShare' | Remove-AppxPackage -ErrorAction SilentlyContinue; Add-AppxPackage -Path '{0}' -ForceApplicationShutdown\"",
+                    msix.Replace("'", "''"));
+                ProcessStartInfo psiUser = new ProcessStartInfo("powershell.exe", userCmd);
+                psiUser.UseShellExecute = false;
+                psiUser.CreateNoWindow = true;
+                psiUser.RedirectStandardError = true;
+                psiUser.RedirectStandardOutput = true;
+                using (Process pUser = Process.Start(psiUser))
+                {
+                    string stderr = pUser != null ? pUser.StandardError.ReadToEnd() : "";
+                    if (pUser != null) pUser.WaitForExit(30000);
+                    if (pUser == null || pUser.ExitCode != 0)
+                    {
+                        errorMessage = !string.IsNullOrWhiteSpace(stderr)
+                            ? stderr.Trim()
+                            : "Add-AppxPackage failed.";
+                        return false;
+                    }
+                }
+                return true;
+            }
+            catch (Exception ex)
+            {
+                errorMessage = ex.Message;
+                return false;
+            }
         }
     }
 

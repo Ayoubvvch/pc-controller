@@ -10,50 +10,35 @@ permissions:
 
 jobs:
   build-windows:
-    name: Build Windows Desktop App, Setup Wizard & Legacy Bundle
+    name: Build Windows Setup, Portable ZIP & Native Win11 Share MSIX
     runs-on: windows-latest
     steps:
       - name: Checkout Code
         uses: actions/checkout@v4
 
-      - name: Set up .NET 8 SDK
-        uses: actions/setup-dotnet@v4
+      - name: Set up MSVC x64 Developer Environment
+        uses: ilammy/msvc-dev-cmd@v1
         with:
-          dotnet-version: '8.0.x'
+          arch: x64
 
-      - name: Compile C# Desktop App & Native Helpers (.NET 4.x)
-        shell: cmd
-        run: |
-          set CSC=C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe
-          "%CSC%" /nologo /target:winexe /optimize+ /platform:anycpu /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:System.Web.Extensions.dll /out:server\PCRemoteUI.exe server\PCRemoteUI.cs
-          "%CSC%" /nologo /target:exe /optimize+ /r:System.Windows.Forms.dll /r:System.Drawing.dll /out:server\screenshot.exe server\screenshot.cs
-          "%CSC%" /nologo /target:exe /optimize+ /out:server\vol.exe server\vol.cs
-          "%CSC%" /nologo /target:winexe /optimize+ /platform:anycpu /win32icon:windows_app\app.ico /out:windows_app\PCController.exe /r:System.Core.dll /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:System.Web.Extensions.dll windows_app\Core.cs windows_app\HardwareAndMedia.cs windows_app\GlassOverlay.cs windows_app\TransferAndServer.cs windows_app\DashboardAndUpdater.cs windows_app\Program.cs
-
-      - name: Build Windows Setup Wizard (Inno Setup 6)
-        shell: pwsh
-        run: |
-          $iscc = @("C:\Program Files (x86)\Inno Setup 6\ISCC.exe", "C:\Program Files\Inno Setup 6\ISCC.exe") | Where-Object { Test-Path $_ } | Select-Object -First 1
-          if (-not $iscc) {
-            Write-Host "Installing Inno Setup 6 via Chocolatey..."
-            choco install innosetup -y --no-progress
-            $iscc = @("C:\Program Files (x86)\Inno Setup 6\ISCC.exe", "C:\Program Files\Inno Setup 6\ISCC.exe") | Where-Object { Test-Path $_ } | Select-Object -First 1
-          }
-          if (-not $iscc) { throw "ISCC.exe not found!" }
-          & $iscc "/DAppVersion=4.2.0" "windows_app\installer.iss"
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          Get-Item "windows_app\dist\PCControllerSetup.exe" | Format-List Name, Length
-
-      - name: Build Windows 11 Share Target MSIX Sideload Package
+      - name: Compile Native C++/WinRT Share Target & Build Tiny MSIX
         shell: pwsh
         run: |
           $pubDir = Join-Path $env:RUNNER_TEMP "win11_share_pub"
-          $shareStage = Join-Path $env:RUNNER_TEMP "win11_share_zip"
+          $objDir = Join-Path $env:RUNNER_TEMP "win11_share_obj"
+          $shareEmbedDir = "windows_app\win11_share"
           New-Item -ItemType Directory -Path $pubDir -Force | Out-Null
-          New-Item -ItemType Directory -Path $shareStage -Force | Out-Null
+          New-Item -ItemType Directory -Path $objDir -Force | Out-Null
+          New-Item -ItemType Directory -Path $shareEmbedDir -Force | Out-Null
 
-          dotnet publish windows_share\PCControllerShare.csproj -c Release -r win-x64 --self-contained true -o $pubDir
+          $exeOut = Join-Path $pubDir "PCControllerShare.exe"
+          $feArg = "/Fe:$exeOut"
+          $foArg = "/Fo:$objDir\"
+          & cl.exe /nologo /std:c++17 /EHsc /O1 /Os /GL /MT /W3 /DUNICODE /D_UNICODE /DWIN32_LEAN_AND_MEAN /DNOMINMAX `
+            $foArg $feArg windows_share\PCControllerShare.cpp `
+            /link /LTCG /OPT:REF /OPT:ICF /SUBSYSTEM:WINDOWS windowsapp.lib user32.lib advapi32.lib shell32.lib ole32.lib
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Get-Item $exeOut | Format-List Name, Length
 
           Copy-Item "windows_share\AppxManifest.xml" -Destination (Join-Path $pubDir "AppxManifest.xml") -Force
           $assetsDst = Join-Path $pubDir "Assets"
@@ -68,28 +53,62 @@ jobs:
           Write-Host "Using MakeAppx: $makeAppx"
           Write-Host "Using SignTool: $signTool"
 
-          $msixOut = Join-Path $shareStage "PCControllerShare.msix"
+          $msixOut = Join-Path $shareEmbedDir "PCControllerShare.msix"
           & $makeAppx pack /o /d $pubDir /p $msixOut
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
           $cert = New-SelfSignedCertificate -Type Custom -Subject "CN=Ayoubvvch PC Controller" -KeyUsage DigitalSignature -FriendlyName "PCControllerShare" -CertStoreLocation "Cert:\CurrentUser\My" -TextExtension @("2.5.29.37={text}1.3.6.1.5.5.7.3.3", "2.5.29.19={text}") -NotAfter (Get-Date).AddYears(5)
-          Export-Certificate -Cert $cert -FilePath (Join-Path $shareStage "PCControllerShare.cer") | Out-Null
+          Export-Certificate -Cert $cert -FilePath (Join-Path $shareEmbedDir "PCControllerShare.cer") | Out-Null
           & $signTool sign /fd SHA256 /sha1 $cert.Thumbprint $msixOut
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Remove-Item "Cert:\CurrentUser\My\$($cert.Thumbprint)" -Force -ErrorAction SilentlyContinue
 
-          Copy-Item "windows_share\Install-Win11-Share.ps1" -Destination $shareStage -Force
-          Copy-Item "windows_share\Install-Win11-Share.cmd" -Destination $shareStage -Force
-          Compress-Archive -Path "$shareStage\*" -DestinationPath "PCController-Win11-Share.zip" -Force
-          Get-Item "PCController-Win11-Share.zip" | Format-List Name, Length
+          Copy-Item "windows_share\Install-Win11-Share.ps1" -Destination $shareEmbedDir -Force
+          Copy-Item "windows_share\Install-Win11-Share.cmd" -Destination $shareEmbedDir -Force
+          Get-ChildItem $shareEmbedDir | Format-Table Name, Length
 
-      - name: Package Legacy Windows Python Server Bundle
+      - name: Compile C# Desktop App (.NET 4.x)
+        shell: cmd
+        run: |
+          set CSC=C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe
+          "%CSC%" /nologo /target:winexe /optimize+ /platform:anycpu /win32icon:windows_app\app.ico /out:windows_app\PCController.exe /r:System.Core.dll /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:System.Web.Extensions.dll windows_app\Core.cs windows_app\HardwareAndMedia.cs windows_app\GlassOverlay.cs windows_app\TransferAndServer.cs windows_app\DashboardAndUpdater.cs windows_app\Program.cs
+
+      - name: Build All-in-One Windows Setup Wizard (Inno Setup 6)
         shell: pwsh
         run: |
-          $stage = Join-Path $env:RUNNER_TEMP "pkg\server"
-          New-Item -ItemType Directory -Path $stage -Force | Out-Null
-          Copy-Item -Path "server\*" -Destination $stage -Recurse -Force -Exclude "*.log","__pycache__","screenshots","*.pyc","power_timer.json","clipboard_history.json","authorized_devices.json","last_loop_video.txt","ui_settings.json"
-          Compress-Archive -Path $stage -DestinationPath "pc-controller-server-windows.zip" -Force
+          $iscc = @("C:\Program Files (x86)\Inno Setup 6\ISCC.exe", "C:\Program Files\Inno Setup 6\ISCC.exe") | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $iscc) {
+            Write-Host "Installing Inno Setup 6 via Chocolatey..."
+            choco install innosetup -y --no-progress
+            $iscc = @("C:\Program Files (x86)\Inno Setup 6\ISCC.exe", "C:\Program Files\Inno Setup 6\ISCC.exe") | Where-Object { Test-Path $_ } | Select-Object -First 1
+          }
+          if (-not $iscc) { throw "ISCC.exe not found!" }
+          & $iscc "/DAppVersion=4.3.0" "windows_app\installer.iss"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Get-Item "windows_app\dist\PCControllerSetup.exe" | Format-List Name, Length
+
+      - name: Package Clean Portable Windows ZIP
+        shell: pwsh
+        run: |
+          $portableStage = Join-Path $env:RUNNER_TEMP "portable_stage"
+          $shareDst = Join-Path $portableStage "Win11-Share"
+          New-Item -ItemType Directory -Path $portableStage -Force | Out-Null
+          New-Item -ItemType Directory -Path $shareDst -Force | Out-Null
+
+          Copy-Item "windows_app\PCController.exe" -Destination $portableStage -Force
+          Copy-Item "windows_app\win11_share\*" -Destination $shareDst -Force
+          $readmeLines = @(
+            "PC Controller Portable v4.3.0",
+            "==============================",
+            "1. Double-click PCController.exe to start immediately (zero installation needed).",
+            "2. Windows 11 native Share menu (optional):",
+            "   Click Enable Win11 Share inside Settings, or run Win11-Share\Install-Win11-Share.cmd once.",
+            "3. Future updates apply in-place via Settings -> Check for Updates."
+          )
+          Set-Content -Path (Join-Path $portableStage "README.txt") -Value $readmeLines -Encoding UTF8
+
+          Compress-Archive -Path "$portableStage\*" -DestinationPath "PCController-Portable.zip" -Force
+          Get-Item "PCController-Portable.zip" | Format-List Name, Length
 
       - name: Upload Windows Setup Installer
         uses: actions/upload-artifact@v4
@@ -97,23 +116,11 @@ jobs:
           name: PC-Controller-Windows-Setup
           path: windows_app\dist\PCControllerSetup.exe
 
-      - name: Upload Windows Portable EXE
+      - name: Upload Windows Portable ZIP
         uses: actions/upload-artifact@v4
         with:
-          name: PC-Controller-Windows-Portable
-          path: windows_app\PCController.exe
-
-      - name: Upload Windows 11 Share Package
-        uses: actions/upload-artifact@v4
-        with:
-          name: PC-Controller-Win11-Share
-          path: PCController-Win11-Share.zip
-
-      - name: Upload Legacy Server Artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: PC-Controller-Server
-          path: pc-controller-server-windows.zip
+          name: PC-Controller-Windows-Portable-ZIP
+          path: PCController-Portable.zip
 
   build-android:
     name: Build Signed Android APK
@@ -136,16 +143,16 @@ jobs:
         run: ./gradlew assembleDebug --stacktrace
 
       - name: Rename APK for Release
-        run: cp app/build/outputs/apk/debug/app-debug.apk PCRemote-v4.2.0.apk
+        run: cp app/build/outputs/apk/debug/app-debug.apk PCRemote-v4.3.0.apk
 
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
           name: PCRemote-APK
-          path: PCRemote-v4.2.0.apk
+          path: PCRemote-v4.3.0.apk
 
   release:
-    name: Publish GitHub Release v4.2.0
+    name: Publish GitHub Release v4.3.0
     needs: [ build-windows, build-android ]
     runs-on: ubuntu-latest
     if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master'
@@ -155,55 +162,37 @@ jobs:
         with:
           name: PC-Controller-Windows-Setup
 
-      - name: Download Windows Portable EXE
+      - name: Download Windows Portable ZIP
         uses: actions/download-artifact@v4
         with:
-          name: PC-Controller-Windows-Portable
+          name: PC-Controller-Windows-Portable-ZIP
 
       - name: Download APK Artifact
         uses: actions/download-artifact@v4
         with:
           name: PCRemote-APK
 
-      - name: Download Legacy Server Artifact
-        uses: actions/download-artifact@v4
-        with:
-          name: PC-Controller-Server
-
-      - name: Download Windows 11 Share Package
-        uses: actions/download-artifact@v4
-        with:
-          name: PC-Controller-Win11-Share
-
-      - name: Verify Artifacts
+      - name: Verify 3 Release Assets
         run: ls -lh
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v4.2.0
-          name: "PC Controller v4.2.0 — Native Windows 11 Share Flyout (MSIX) + Desktop App"
+          tag_name: v4.3.0
+          name: "PC Controller v4.3.0 — Tiny Native Win11 Share + All-in-One Setup & Portable"
           body: |
-            ### 🚀 PC Controller v4.2.0 — True Windows 11 Share Sheet Integration (Like Sefirah!)
+            ### 🚀 PC Controller v4.3.0 — Ultra-Light Native Edition (3 Clean Assets)
 
             #### 📦 Downloads
-            * **🪟 Windows Installer (Main App):** **`PCControllerSetup.exe`** — Zero-Python Windows Control Center + Tray + Glass HUD + 1-Click Auto-Updater.
-            * **✨ Windows 11 Share Target Add-on:** **`PCController-Win11-Share.zip`** — Packaged MSIX (`windows.shareTarget` via `PCControllerShare.msix` + `.cer` + 1-click `Install-Win11-Share.cmd`) so **PC Controller** appears natively inside Windows 11's blue **`Share` (`مشاركة`)** dialog across Explorer, Photos, Edge, and Snipping Tool!
-            * **💼 Windows Portable EXE:** **`PCController.exe`** — Standalone zero-dependency executable.
-            * **📱 Android App:** **`PCRemote-v4.2.0.apk`** — Auto-receives Windows Outbox files/folders & synced links.
-            * **🐍 Legacy Python Bundle:** **`pc-controller-server-windows.zip`** — Classic fallback server scripts.
-
-            ---
-
-            #### ✨ How the Windows 11 Share Flyout Works in v4.2.0
-            1. Install `PCControllerSetup.exe` (or run `PCController.exe`).
-            2. Extract `PCController-Win11-Share.zip` and double-click **`Install-Win11-Share.cmd`** (adds the sideload cert to `LocalMachine\TrustedPeople` & registers `PCControllerShare.msix`).
-            3. Right-click **any file, folder, photo, or Edge webpage** ➔ click Microsoft's **`Share`** icon ➔ choose **`PC Controller`**!
+            1. **🪟 All-in-One Windows Installer:** **`PCControllerSetup.exe`**
+               Complete zero-dependency installer that configures **`PCController.exe`**, opens Windows Firewall (`5050/TCP`, `5051/UDP`), adds Explorer **`Send to Phone`**, enables silent Startup, and automatically registers **`PC Controller`** in **Windows 11's native `Share` flyout** (via a tiny ~200 KB native C++/WinRT MSIX — no 38 MB `.NET 8` bloat!).
+            2. **💼 Windows Portable Package:** **`PCController-Portable.zip`**
+               Ultra-light extract-and-run ZIP containing **`PCController.exe`**, **`Win11-Share/`** (1-click `Install-Win11-Share.cmd` + Settings integration), and automatic in-place updates.
+            3. **📱 Android App:** **`PCRemote-v4.3.0.apk`**
+               Control Center, Live Screen Clicker (`2.6x` Magnifier), Wireless Trackpad, Win+V Clipboard Sync, and automatic PC ➔ Phone Outbox receiver.
           files: |
             PCControllerSetup.exe
-            PCController-Win11-Share.zip
-            PCController.exe
-            PCRemote-v4.2.0.apk
-            pc-controller-server-windows.zip
+            PCController-Portable.zip
+            PCRemote-v4.3.0.apk
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

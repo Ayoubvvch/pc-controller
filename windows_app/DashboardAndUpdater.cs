@@ -29,6 +29,7 @@ namespace PCControllerApp
         public string ReleaseNotes = "";
         public string ReleaseHtmlUrl = "";
         public ReleaseAssetInfo PreferredInstallerAsset = null;
+        public ReleaseAssetInfo PortableZipAsset = null;
         public ReleaseAssetInfo PortableExeAsset = null;
         public ReleaseAssetInfo AndroidApkAsset = null;
     }
@@ -160,6 +161,10 @@ namespace PCControllerApp
                         {
                             res.PreferredInstallerAsset = asset;
                         }
+                        else if (asset.Name.Equals("PCController-Portable.zip", StringComparison.OrdinalIgnoreCase))
+                        {
+                            res.PortableZipAsset = asset;
+                        }
                         else if (asset.Name.Equals("PCController.exe", StringComparison.OrdinalIgnoreCase))
                         {
                             res.PortableExeAsset = asset;
@@ -205,29 +210,39 @@ namespace PCControllerApp
                         throw new InvalidOperationException("No valid release metadata found.");
                     }
 
-                    bool useInstaller = IsInstalledViaSetup() && release.PreferredInstallerAsset != null;
+                    bool isInstalled = IsInstalledViaSetup();
                     ReleaseAssetInfo targetAsset = null;
-                    bool isInstallerMode = false;
+                    string updateMode = "";
 
-                    if (useInstaller)
+                    if (isInstalled && release.PreferredInstallerAsset != null)
                     {
                         targetAsset = release.PreferredInstallerAsset;
-                        isInstallerMode = true;
+                        updateMode = "SetupExe";
                     }
-                    else if (release.PortableExeAsset != null && !IsInstalledViaSetup())
+                    else if (!isInstalled && release.PortableZipAsset != null)
+                    {
+                        targetAsset = release.PortableZipAsset;
+                        updateMode = "PortableZip";
+                    }
+                    else if (!isInstalled && release.PortableExeAsset != null)
                     {
                         targetAsset = release.PortableExeAsset;
-                        isInstallerMode = false;
+                        updateMode = "PortableExe";
                     }
                     else if (release.PreferredInstallerAsset != null)
                     {
                         targetAsset = release.PreferredInstallerAsset;
-                        isInstallerMode = true;
+                        updateMode = "SetupExe";
+                    }
+                    else if (release.PortableZipAsset != null)
+                    {
+                        targetAsset = release.PortableZipAsset;
+                        updateMode = "PortableZip";
                     }
                     else if (release.PortableExeAsset != null)
                     {
                         targetAsset = release.PortableExeAsset;
-                        isInstallerMode = false;
+                        updateMode = "PortableExe";
                     }
 
                     if (targetAsset == null || string.IsNullOrEmpty(targetAsset.DownloadUrl))
@@ -343,7 +358,7 @@ namespace PCControllerApp
                         DispatchToUi(delegate { onProgress(100, "Launching seamless installer..."); });
                     }
 
-                    LaunchSelfUpdaterScript(downloadPath, isInstallerMode);
+                    LaunchSelfUpdaterScript(downloadPath, updateMode);
                     Thread.Sleep(350);
                     DispatchToUi(delegate { Program.QuitApplication(); });
                 }
@@ -374,12 +389,13 @@ namespace PCControllerApp
             });
         }
 
-        private static void LaunchSelfUpdaterScript(string downloadedFile, bool isInstallerMode)
+        private static void LaunchSelfUpdaterScript(string downloadedFile, string updateMode)
         {
             string tempDir = Path.Combine(Path.GetTempPath(), "PCControllerUpdate");
             Directory.CreateDirectory(tempDir);
             string cmdPath = Path.Combine(tempDir, "apply_update.cmd");
             string currentExe = Application.ExecutablePath;
+            string currentDir = Path.GetDirectoryName(currentExe) ?? tempDir;
             int myPid = Process.GetCurrentProcess().Id;
 
             StringBuilder sb = new StringBuilder();
@@ -394,13 +410,23 @@ namespace PCControllerApp
             sb.AppendLine(")");
             sb.AppendLine("timeout /t 1 /nobreak >NUL");
 
-            if (isInstallerMode)
+            if (updateMode == "SetupExe")
             {
                 string installedExe = Path.Combine(
                     Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
                     "Programs", "PCController", "PCController.exe");
                 sb.AppendLine(string.Format("start /wait \"\" \"{0}\" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART", downloadedFile));
                 sb.AppendLine(string.Format("if exist \"{0}\" start \"\" \"{0}\"", installedExe));
+            }
+            else if (updateMode == "PortableZip")
+            {
+                string extractDir = Path.Combine(tempDir, "extracted");
+                sb.AppendLine(string.Format("powershell -NoProfile -ExecutionPolicy Bypass -Command \"Remove-Item -LiteralPath '{0}' -Recurse -Force -ErrorAction SilentlyContinue; Expand-Archive -LiteralPath '{1}' -DestinationPath '{0}' -Force\"",
+                    extractDir.Replace("'", "''"), downloadedFile.Replace("'", "''")));
+                sb.AppendLine(string.Format("if exist \"{0}\\PCController.exe\" copy /Y \"{0}\\PCController.exe\" \"{1}\"", extractDir, currentExe));
+                sb.AppendLine(string.Format("if exist \"{0}\\Win11-Share\" xcopy /E /I /Y \"{0}\\Win11-Share\" \"{1}\\Win11-Share\" >NUL 2>&1", extractDir, currentDir));
+                sb.AppendLine(string.Format("rmdir /S /Q \"{0}\" >NUL 2>&1", extractDir));
+                sb.AppendLine(string.Format("start \"\" \"{0}\"", currentExe));
             }
             else
             {
@@ -1814,7 +1840,7 @@ namespace PCControllerApp
             _lblUpdateStatus.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
 
             _lblUpdateNotes = new Label();
-            _lblUpdateNotes.Text = "Mode: " + (UpdateManager.IsInstalledViaSetup() ? "Installed App (Silent PCControllerSetup.exe upgrade)" : "Portable App (In-place self-swap upgrade)");
+            _lblUpdateNotes.Text = "Mode: " + (UpdateManager.IsInstalledViaSetup() ? "Installed App (Silent PCControllerSetup.exe upgrade)" : "Portable Mode (In-place PCController-Portable.zip upgrade)");
             _lblUpdateNotes.Font = new Font("Segoe UI", 8.5f);
             _lblUpdateNotes.ForeColor = ThemeColors.TextSecondary;
             _lblUpdateNotes.Location = new Point(18, 68);
@@ -1949,11 +1975,21 @@ namespace PCControllerApp
             btnFw.Location = new Point(154, 344);
             btnFw.Click += delegate { RunFirewallHelper(); };
 
+            AccentButton btnWin11Share = new AccentButton();
+            btnWin11Share.Text = "Enable Win11 Share";
+            btnWin11Share.NormalColor = ThemeColors.SurfaceButton;
+            btnWin11Share.HoverColor = ThemeColors.SurfaceButtonHover;
+            btnWin11Share.BorderColor = ThemeColors.Border;
+            btnWin11Share.Size = new Size(168, 32);
+            btnWin11Share.Location = new Point(366, 344);
+            btnWin11Share.Click += delegate { RunWin11ShareHelper(); };
+
             cardPrefs.Controls.Add(lblPorts);
             cardPrefs.Controls.Add(_txtPort);
             cardPrefs.Controls.Add(_txtDiscoveryPort);
             cardPrefs.Controls.Add(btnSavePorts);
             cardPrefs.Controls.Add(btnFw);
+            cardPrefs.Controls.Add(btnWin11Share);
 
             page.Controls.Add(cardPrefs);
             page.Controls.Add(spacer);
@@ -2396,6 +2432,36 @@ namespace PCControllerApp
                 badge = ok ? "ALLOWED" : "SKIPPED",
                 duration_ms = 4000,
                 sound = ok ? "done" : "error"
+            });
+        }
+
+        private void RunWin11ShareHelper()
+        {
+            ToastManager.ShowOrUpdate(new ToastPayload
+            {
+                id = "win11_share_cfg",
+                kind = "info",
+                title = "Setting up Windows 11 Share",
+                subtitle = "Importing trusted cert & registering MSIX share target...",
+                badge = "SETUP",
+                duration_ms = 0
+            });
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                string err;
+                bool ok = StartupManager.InstallWin11Share(out err);
+                ToastManager.ShowOrUpdate(new ToastPayload
+                {
+                    id = "win11_share_cfg",
+                    kind = ok ? "success" : "warning",
+                    title = ok ? "Windows 11 Share Enabled" : "Win11 Share Setup Cancelled",
+                    subtitle = ok
+                        ? "Right-click any file, photo or link -> Share -> PC Controller"
+                        : err,
+                    badge = ok ? "READY" : "FAILED",
+                    duration_ms = 5000,
+                    sound = ok ? "done" : "error"
+                });
             });
         }
 
