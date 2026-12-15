@@ -428,46 +428,86 @@ namespace PCControllerApp
 
         public static double CpuPercent = 0.0;
         private static volatile bool _running = false;
+        private static readonly AutoResetEvent _wakeSignal = new AutoResetEvent(false);
+        private static readonly object _sampleLock = new object();
+        private static long _lastRequestUtcTicks = 0;
+        private static long _lastSampleUtcTicks = 0;
+        private static ulong _prevI = 0, _prevK = 0, _prevU = 0;
 
         public static void Start()
         {
             _running = true;
             Thread t = new Thread(SamplerLoop);
             t.IsBackground = true;
+            t.Name = "TelemetryOnDemand";
             t.Start();
         }
 
-        public static void Stop() { _running = false; }
+        public static void Stop()
+        {
+            _running = false;
+            try { _wakeSignal.Set(); } catch { }
+        }
 
         private static ulong ToUInt64(FILETIME ft) { return ((ulong)ft.dwHighDateTime << 32) | ft.dwLowDateTime; }
 
+        private static void SampleCpuOnce()
+        {
+            lock (_sampleLock)
+            {
+                FILETIME fi, fk, fu;
+                if (GetSystemTimes(out fi, out fk, out fu))
+                {
+                    ulong iNow = ToUInt64(fi), kNow = ToUInt64(fk), uNow = ToUInt64(fu);
+                    if (_prevK > 0)
+                    {
+                        ulong di = iNow - _prevI;
+                        ulong dk = kNow - _prevK;
+                        ulong du = uNow - _prevU;
+                        ulong total = dk + du;
+                        if (total > 0)
+                        {
+                            CpuPercent = Math.Round(Math.Max(0.0, Math.Min(100.0, ((total - di) / (double)total) * 100.0)), 1);
+                        }
+                    }
+                    _prevI = iNow; _prevK = kNow; _prevU = uNow;
+                    Interlocked.Exchange(ref _lastSampleUtcTicks, DateTime.UtcNow.Ticks);
+                }
+            }
+        }
+
+        private static void EnsureFreshCpuOnDemand()
+        {
+            long nowTicks = DateTime.UtcNow.Ticks;
+            Interlocked.Exchange(ref _lastRequestUtcTicks, nowTicks);
+            long lastSample = Interlocked.Read(ref _lastSampleUtcTicks);
+            if (lastSample == 0 || (nowTicks - lastSample) > TimeSpan.FromSeconds(5).Ticks)
+            {
+                // Cold wake after idle: baseline + brief 120ms sample once so initial readout is live
+                lock (_sampleLock) { _prevK = 0; }
+                SampleCpuOnce();
+                Thread.Sleep(120);
+                SampleCpuOnce();
+            }
+            try { _wakeSignal.Set(); } catch { }
+        }
+
         private static void SamplerLoop()
         {
-            ulong prevI = 0, prevK = 0, prevU = 0;
             while (_running)
             {
-                try
+                // Block with 0 CPU wakeups until an active UI or Android client requests stats
+                _wakeSignal.WaitOne();
+                while (_running)
                 {
-                    FILETIME fi, fk, fu;
-                    if (GetSystemTimes(out fi, out fk, out fu))
+                    long elapsedTicks = DateTime.UtcNow.Ticks - Interlocked.Read(ref _lastRequestUtcTicks);
+                    if (elapsedTicks > TimeSpan.FromSeconds(12).Ticks)
                     {
-                        ulong iNow = ToUInt64(fi), kNow = ToUInt64(fk), uNow = ToUInt64(fu);
-                        if (prevK > 0)
-                        {
-                            ulong di = iNow - prevI;
-                            ulong dk = kNow - prevK;
-                            ulong du = uNow - prevU;
-                            ulong total = dk + du;
-                            if (total > 0)
-                            {
-                                CpuPercent = Math.Round(Math.Max(0.0, Math.Min(100.0, ((total - di) / (double)total) * 100.0)), 1);
-                            }
-                        }
-                        prevI = iNow; prevK = kNow; prevU = uNow;
+                        break;
                     }
+                    try { SampleCpuOnce(); } catch { }
+                    Thread.Sleep(1500);
                 }
-                catch { }
-                Thread.Sleep(1500);
             }
         }
 
@@ -486,6 +526,7 @@ namespace PCControllerApp
 
         public static Dictionary<string, object> GetStats()
         {
+            EnsureFreshCpuOnDemand();
             double ramTot = 0, ramUsed = 0;
             int ramPct = 0;
             try

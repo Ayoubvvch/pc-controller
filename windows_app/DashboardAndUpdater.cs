@@ -1036,6 +1036,7 @@ namespace PCControllerApp
             InitializeLayout();
             this.CreateHandle();
             ApplyDarkTitleBar();
+            ClipboardManagerService.RegisterWindowHook(this.Handle);
 
             AppLogger.OnLogAdded += HandleLogAdded;
             TransferRegistry.OnChanged += HandleTransfersChanged;
@@ -1044,13 +1045,51 @@ namespace PCControllerApp
             _refreshTimer = new System.Windows.Forms.Timer();
             _refreshTimer.Interval = 1500;
             _refreshTimer.Tick += delegate { RefreshLiveData(); };
-            _refreshTimer.Start();
 
             SyncSettingsControls();
             LoadInitialLogs();
             RefreshDevicesList();
             RefreshTransfersList();
-            RefreshLiveData();
+            if (!startHidden)
+            {
+                _refreshTimer.Start();
+                RefreshLiveData();
+            }
+        }
+
+        protected override void WndProc(ref Message m)
+        {
+            if (m.Msg == 0x031D)
+            {
+                ClipboardManagerService.OnClipboardUpdatedFromUi();
+            }
+            base.WndProc(ref m);
+        }
+
+        protected override void OnVisibleChanged(EventArgs e)
+        {
+            base.OnVisibleChanged(e);
+            UpdateRefreshTimerState();
+        }
+
+        protected override void OnResize(EventArgs e)
+        {
+            base.OnResize(e);
+            UpdateRefreshTimerState();
+        }
+
+        private void UpdateRefreshTimerState()
+        {
+            if (_refreshTimer == null || _realExit) return;
+            bool shouldPoll = this.Visible && this.WindowState != FormWindowState.Minimized;
+            if (shouldPoll && !_refreshTimer.Enabled)
+            {
+                _refreshTimer.Start();
+            }
+            else if (!shouldPoll && _refreshTimer.Enabled)
+            {
+                _refreshTimer.Stop();
+            }
         }
 
         protected override void SetVisibleCore(bool value)
@@ -1070,6 +1109,7 @@ namespace PCControllerApp
             if (this.WindowState == FormWindowState.Minimized) this.WindowState = FormWindowState.Normal;
             this.Activate();
             this.BringToFront();
+            UpdateRefreshTimerState();
             RefreshLiveData();
             RefreshDevicesList();
             RefreshTransfersList();
@@ -1079,6 +1119,7 @@ namespace PCControllerApp
         {
             _realExit = true;
             if (_refreshTimer != null) _refreshTimer.Stop();
+            ClipboardManagerService.UnregisterWindowHook();
             AppLogger.OnLogAdded -= HandleLogAdded;
             TransferRegistry.OnChanged -= HandleTransfersChanged;
             HttpServerEngine.OnServerStateChanged -= HandleServerStateChanged;
@@ -1091,6 +1132,7 @@ namespace PCControllerApp
             {
                 e.Cancel = true;
                 this.Hide();
+                UpdateRefreshTimerState();
                 ToastManager.ShowOrUpdate(new ToastPayload
                 {
                     id = "minimized_hint",
@@ -2047,7 +2089,7 @@ namespace PCControllerApp
                 if (_activeTabIndex == 1) RefreshDevicesList();
             }
 
-            if (!this.Visible && _activeTabIndex != 0) return;
+            if (!this.Visible || this.WindowState == FormWindowState.Minimized || _activeTabIndex != 0) return;
 
             Dictionary<string, object> stats = TelemetryEngine.GetStats();
             string primaryIp = stats["primary_ip"].ToString();

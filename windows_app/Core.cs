@@ -20,7 +20,7 @@ namespace PCControllerApp
 {
     internal static class AppPaths
     {
-        public const string Version = "4.0.1";
+        public const string Version = "4.0.2";
         public const string RepoOwner = "Ayoubvvch";
         public const string RepoName = "pc-controller";
 
@@ -557,23 +557,93 @@ namespace PCControllerApp
 
     internal static class ClipboardManagerService
     {
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern bool AddClipboardFormatListener(IntPtr hwnd);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern bool RemoveClipboardFormatListener(IntPtr hwnd);
+
         public static readonly object CondLock = new object();
         private static readonly List<Dictionary<string, object>> History = new List<Dictionary<string, object>>();
         private static string _currentText = "";
         private static int _version = 1;
         private static volatile bool _running = false;
+        private static volatile bool _nativeHookActive = false;
+        private static IntPtr _hookHwnd = IntPtr.Zero;
+
+        public static bool RegisterWindowHook(IntPtr hwnd)
+        {
+            if (hwnd == IntPtr.Zero) return false;
+            try
+            {
+                if (AddClipboardFormatListener(hwnd))
+                {
+                    _hookHwnd = hwnd;
+                    _nativeHookActive = true;
+                    return true;
+                }
+            }
+            catch { }
+            return false;
+        }
+
+        public static void UnregisterWindowHook()
+        {
+            if (_nativeHookActive && _hookHwnd != IntPtr.Zero)
+            {
+                try { RemoveClipboardFormatListener(_hookHwnd); } catch { }
+            }
+            _nativeHookActive = false;
+            _hookHwnd = IntPtr.Zero;
+        }
+
+        public static void OnClipboardUpdatedFromUi()
+        {
+            try
+            {
+                string txt = Clipboard.ContainsText() ? Clipboard.GetText() : null;
+                if (txt != null)
+                {
+                    lock (CondLock)
+                    {
+                        if (txt != _currentText)
+                        {
+                            _currentText = txt;
+                            _version++;
+                            Monitor.PulseAll(CondLock);
+                            if (!string.IsNullOrWhiteSpace(txt)) AddHistoryItem(txt);
+                        }
+                    }
+                }
+            }
+            catch { }
+        }
 
         public static void Start()
         {
             LoadHistory();
             _running = true;
+            if (_nativeHookActive)
+            {
+                // Seed initial clipboard text once without 24/7 polling loop
+                if (Program.UiHost != null && !Program.UiHost.IsDisposed && Program.UiHost.IsHandleCreated)
+                {
+                    try { Program.UiHost.BeginInvoke((MethodInvoker)delegate { OnClipboardUpdatedFromUi(); }); } catch { }
+                }
+                AppLogger.Info("Clipboard", "Using zero-CPU native OS clipboard listener (WM_CLIPBOARDUPDATE).");
+                return;
+            }
             Thread t = new Thread(WatcherLoop);
             t.IsBackground = true;
             t.Name = "ClipboardWatcher";
             t.Start();
         }
 
-        public static void Stop() { _running = false; }
+        public static void Stop()
+        {
+            _running = false;
+            UnregisterWindowHook();
+        }
 
         public static string GetCurrentTextDirect()
         {

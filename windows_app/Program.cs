@@ -128,7 +128,7 @@ namespace PCControllerApp
             {
                 try
                 {
-                    if (_showWindowEvent.WaitOne(1000))
+                    if (_showWindowEvent.WaitOne())
                     {
                         if (_shuttingDown) break;
                         if (_mainWindow != null && !_mainWindow.IsDisposed && _mainWindow.IsHandleCreated)
