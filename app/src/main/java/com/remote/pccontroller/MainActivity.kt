@@ -2577,7 +2577,6 @@ class MainActivity : AppCompatActivity() {
             override fun onResponse(call: Call, response: Response) {
                 if (!response.isSuccessful || response.body == null) {
                     response.close()
-                    onComplete?.invoke(false)
                     runOnUiThread { downloadDialog.dismiss(); Toast.makeText(this@MainActivity, "Server error ${response.code}", Toast.LENGTH_LONG).show() }
                     return
                 }
