@@ -428,6 +428,7 @@ class MainActivity : AppCompatActivity() {
                         } else {
                             val lower = trimmed.lowercase()
                             val isKnownCmd = lower.startsWith("screenshot") || lower.startsWith("ss") ||
+                                    lower.startsWith("screen") || lower == "wake" ||
                                     lower.startsWith("sound") || lower.startsWith("vol") || lower.startsWith("s ") ||
                                     lower.startsWith("mute") || lower.startsWith("sleep") || lower.startsWith("shutdown") ||
                                     lower.startsWith("hibernate") || lower.startsWith("restart") || lower.startsWith("loop") ||

@@ -51,6 +51,10 @@ class DashboardSheet(
             onSendCommand("screen off")
             dialog.dismiss()
         }
+        view.findViewById<View>(R.id.btnDashScreenOn)?.setOnClickListener {
+            onSendCommand("screen on")
+            dialog.dismiss()
+        }
         view.findViewById<View>(R.id.btnDashLock)?.setOnClickListener {
             onSendCommand("lock")
             dialog.dismiss()

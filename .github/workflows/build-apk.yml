@@ -35,7 +35,7 @@ jobs:
             $iscc = @("C:\Program Files (x86)\Inno Setup 6\ISCC.exe", "C:\Program Files\Inno Setup 6\ISCC.exe") | Where-Object { Test-Path $_ } | Select-Object -First 1
           }
           if (-not $iscc) { throw "ISCC.exe not found!" }
-          & $iscc "/DAppVersion=4.0.2" "windows_app\installer.iss"
+          & $iscc "/DAppVersion=4.0.3" "windows_app\installer.iss"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Get-Item "windows_app\dist\PCControllerSetup.exe" | Format-List Name, Length
 
@@ -86,16 +86,16 @@ jobs:
         run: ./gradlew assembleDebug --stacktrace
 
       - name: Rename APK for Release
-        run: cp app/build/outputs/apk/debug/app-debug.apk PCRemote-v4.0.2.apk
+        run: cp app/build/outputs/apk/debug/app-debug.apk PCRemote-v4.0.3.apk
 
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
           name: PCRemote-APK
-          path: PCRemote-v4.0.2.apk
+          path: PCRemote-v4.0.3.apk
 
   release:
-    name: Publish GitHub Release v4.0.2
+    name: Publish GitHub Release v4.0.3
     needs: [ build-windows, build-android ]
     runs-on: ubuntu-latest
     if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master'
@@ -126,28 +126,20 @@ jobs:
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v4.0.2
-          name: "PC Controller v4.0.2 — Zero-Wakeup Idle Architecture (Windows 0% CPU)"
+          tag_name: v4.0.3
+          name: "PC Controller v4.0.3 — 1-Tap Screen On & Wake Monitors"
           body: |
-            ### 🚀 PC Controller v4.0.2 — Zero-Wakeup Idle Architecture
+            ### 🚀 PC Controller v4.0.3 — Symmetry Screen On / Wake Controls
 
             #### 📦 Downloads
-            * **🪟 Windows Installer (Recommended):** **`PCControllerSetup.exe`** — Now upgraded to true **0-wakeup idle architecture** when minimized to System Tray.
+            * **🪟 Windows Installer:** **`PCControllerSetup.exe`** — Added `PowerManager.TurnMonitorsOn()` (`SC_MONITORPOWER = -1` + `SetThreadExecutionState` + `SendInput` micro wake pulse) and `/api/screen/on` + `screen on` / `wake` / `تشغيل الشاشة`.
             * **💼 Windows Portable EXE:** **`PCController.exe`** — Standalone zero-dependency Windows executable.
-            * **📱 Android App:** **`PCRemote-v4.0.2.apk`** — Unified version parity with foreground-only telemetry.
+            * **📱 Android App:** **`PCRemote-v4.0.3.apk`** — Added **`☀️ On`** right beside **`🖥️ Off`** in the System Dashboard & **`☀️ Display On`** in the Trackpad Deck.
             * **🐍 Legacy Python Bundle:** **`pc-controller-server-windows.zip`** — Classic fallback server scripts.
-
-            ---
-
-            #### ⚡ Idle Efficiency & Architecture Upgrades in v4.0.2
-            * **Zero 24/7 Telemetry Polling (`TelemetryEngine`):** CPU sampler now enters an infinite kernel wait (`AutoResetEvent.WaitOne()`) with **0 wakeups/sec** when idle, waking only on demand when Android is in the foreground or the Windows Overview window is open.
-            * **Paused Tray Timer (`DashboardWindow`):** Fixed `!Visible && tab != 0` condition and paused the 1.5s UI refresh timer completely whenever hidden or minimized to Tray.
-            * **Zero-Polling Clipboard Hook (`AddClipboardFormatListener`):** Replaced the 450ms background clipboard polling loop with native Win32 `WM_CLIPBOARDUPDATE` event delivery (**0 polling threads, 0 periodic wakes**).
-            * **Zero-Wakeup Show-Window IPC:** Replaced `WaitOne(1000)` loop with infinite kernel wait (`WaitOne()`).
           files: |
             PCControllerSetup.exe
             PCController.exe
-            PCRemote-v4.0.2.apk
+            PCRemote-v4.0.3.apk
             pc-controller-server-windows.zip
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

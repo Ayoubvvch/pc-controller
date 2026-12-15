@@ -72,6 +72,10 @@ class TrackpadDialog(
             postJson("/api/screen/off", JSONObject())
             Toast.makeText(context, "🖥️ Monitors turned off", Toast.LENGTH_SHORT).show()
         }
+        dialog.findViewById<View>(R.id.btnMediaScreenOn)?.setOnClickListener {
+            postJson("/api/screen/on", JSONObject())
+            Toast.makeText(context, "☀️ Monitors woken up", Toast.LENGTH_SHORT).show()
+        }
 
         // Mouse Buttons
         btnLeft.setOnClickListener { sendMouse("left_click") }

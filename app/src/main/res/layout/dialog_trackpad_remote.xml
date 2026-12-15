@@ -137,11 +137,23 @@
                 android:id="@+id/btnMediaScreenOff"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
+                android:layout_marginEnd="6dp"
                 android:background="@drawable/bg_chip"
                 android:clickable="true"
                 android:focusable="true"
                 android:text="🖥️ Display Off"
                 android:textColor="@color/accent_amber"
+                android:textSize="12.5sp" />
+
+            <TextView
+                android:id="@+id/btnMediaScreenOn"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:background="@drawable/bg_chip"
+                android:clickable="true"
+                android:focusable="true"
+                android:text="☀️ Display On"
+                android:textColor="@color/accent_emerald"
                 android:textSize="12.5sp" />
         </LinearLayout>
     </HorizontalScrollView>

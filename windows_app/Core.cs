@@ -20,7 +20,7 @@ namespace PCControllerApp
 {
     internal static class AppPaths
     {
-        public const string Version = "4.0.2";
+        public const string Version = "4.0.3";
         public const string RepoOwner = "Ayoubvvch";
         public const string RepoName = "pc-controller";
 
@@ -946,6 +946,9 @@ namespace PCControllerApp
         [DllImport("kernel32.dll")]
         private static extern ulong GetTickCount64();
 
+        [DllImport("kernel32.dll")]
+        private static extern uint SetThreadExecutionState(uint esFlags);
+
         private static readonly object PowerLock = new object();
         private static Dictionary<string, object> _activeDetails = null;
         private static ManualResetEvent _cancelEvent = new ManualResetEvent(false);
@@ -960,6 +963,19 @@ namespace PCControllerApp
         public static void TurnMonitorsOff()
         {
             try { PostMessageW((IntPtr)0xFFFF, 0x0112, (IntPtr)0xF170, (IntPtr)2); } catch { }
+        }
+
+        public static void TurnMonitorsOn()
+        {
+            try { SetThreadExecutionState(0x00000003u); } catch { }
+            try { PostMessageW((IntPtr)0xFFFF, 0x0112, (IntPtr)0xF170, (IntPtr)(-1)); } catch { }
+            try
+            {
+                InputEngine.HandleMouse("move", 1, 0, 0);
+                Thread.Sleep(25);
+                InputEngine.HandleMouse("move", -1, 0, 0);
+            }
+            catch { }
         }
 
         public static void InitOnStartup()

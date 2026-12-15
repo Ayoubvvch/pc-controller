@@ -817,10 +817,15 @@ namespace PCControllerApp
                 RunDelayed(delegate { PowerManager.LockScreen(); }, 300);
                 return MakeMsg("success", "🔒 PC screen locked.");
             }
-            if (cmd == "screen off" || cmd == "monitor off" || cmd == "display off" || cmd == "اطفاء الشاشة")
+            if (cmd == "screen off" || cmd == "monitor off" || cmd == "monitors off" || cmd == "display off" || cmd == "اطفاء الشاشة")
             {
                 RunDelayed(delegate { PowerManager.TurnMonitorsOff(); }, 250);
                 return MakeMsg("success", "🖥️ Monitors powered off.");
+            }
+            if (cmd == "screen on" || cmd == "monitor on" || cmd == "monitors on" || cmd == "display on" || cmd == "wake" || cmd == "تشغيل الشاشة")
+            {
+                PowerManager.TurnMonitorsOn();
+                return MakeMsg("success", "☀️ Monitors woken up!");
             }
 
             if (cmd == "mute" || cmd == "صامت" || cmd == "كتم")
@@ -1433,6 +1438,11 @@ namespace PCControllerApp
                 {
                     ThreadPool.QueueUserWorkItem(delegate { Thread.Sleep(200); PowerManager.TurnMonitorsOff(); });
                     SendJson(ns, 200, MakeStatus("success", "🖥️ Monitors powered off."), ser);
+                }
+                else if (path == "/api/screen/on")
+                {
+                    PowerManager.TurnMonitorsOn();
+                    SendJson(ns, 200, MakeStatus("success", "☀️ Monitors woken up!"), ser);
                 }
                 else if (path == "/api/notify/test")
                 {
