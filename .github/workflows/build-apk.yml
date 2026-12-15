@@ -34,7 +34,7 @@ jobs:
           $exeOut = Join-Path $pubDir "PCControllerShare.exe"
           $feArg = "/Fe:$exeOut"
           $foArg = "/Fo:$objDir\"
-          & cl.exe /nologo /std:c++17 /EHsc /O1 /Os /GL /MT /W3 /DUNICODE /D_UNICODE /DWIN32_LEAN_AND_MEAN /DNOMINMAX `
+          & cl.exe /nologo /std:c++20 /EHsc /O1 /Os /GL /MT /W3 /DUNICODE /D_UNICODE `
             $foArg $feArg windows_share\PCControllerShare.cpp `
             /link /LTCG /OPT:REF /OPT:ICF /SUBSYSTEM:WINDOWS windowsapp.lib user32.lib advapi32.lib shell32.lib ole32.lib
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
