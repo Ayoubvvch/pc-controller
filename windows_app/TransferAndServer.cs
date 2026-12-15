@@ -194,6 +194,7 @@ namespace PCControllerApp
     {
         private static readonly object LockObj = new object();
         private static readonly List<OutboxItem> Items = new List<OutboxItem>();
+        private static long _version = 1;
 
         public static int GetPendingCount()
         {
@@ -205,16 +206,56 @@ namespace PCControllerApp
             }
         }
 
+        private static bool HasPendingUnsafe()
+        {
+            for (int i = 0; i < Items.Count; i++)
+            {
+                if (Items[i].status == "pending") return true;
+            }
+            return false;
+        }
+
+        private static List<Dictionary<string, object>> GetPendingListUnsafe()
+        {
+            List<Dictionary<string, object>> list = new List<Dictionary<string, object>>();
+            for (int i = 0; i < Items.Count; i++)
+            {
+                if (Items[i].status == "pending") list.Add(Items[i].ToDict());
+            }
+            return list;
+        }
+
         public static List<Dictionary<string, object>> GetPendingList()
         {
             lock (LockObj)
             {
-                List<Dictionary<string, object>> list = new List<Dictionary<string, object>>();
-                for (int i = 0; i < Items.Count; i++)
+                return GetPendingListUnsafe();
+            }
+        }
+
+        public static Dictionary<string, object> WaitAndGetPending(long clientVersion, int waitSeconds)
+        {
+            int clamped = Math.Max(0, Math.Min(waitSeconds, 20));
+            lock (LockObj)
+            {
+                if (clamped > 0 && !HasPendingUnsafe() && (clientVersion <= 0 || clientVersion == _version))
                 {
-                    if (Items[i].status == "pending") list.Add(Items[i].ToDict());
+                    Monitor.Wait(LockObj, clamped * 1000);
                 }
-                return list;
+                Dictionary<string, object> r = new Dictionary<string, object>();
+                r["status"] = "success";
+                r["version"] = _version;
+                r["items"] = GetPendingListUnsafe();
+                return r;
+            }
+        }
+
+        public static void WakeWaiters()
+        {
+            lock (LockObj)
+            {
+                _version++;
+                Monitor.PulseAll(LockObj);
             }
         }
 
@@ -290,14 +331,19 @@ namespace PCControllerApp
 
             if (added > 0)
             {
+                lock (LockObj)
+                {
+                    _version++;
+                    Monitor.PulseAll(LockObj);
+                }
                 AppLogger.Info("Outbox", string.Format("Queued {0} item(s) for phone: {1}", added, firstName));
                 ToastManager.ShowOrUpdate(new ToastPayload
                 {
                     id = added == 1 ? lastId : "pc_outbox_" + DateTime.UtcNow.Ticks,
                     kind = "transfer_out",
-                    title = added == 1 ? ("Ready for Phone: " + firstName) : string.Format("Ready for Phone: {0} items", added),
+                    title = added == 1 ? ("Sending to Phone: " + firstName) : string.Format("Sending to Phone: {0} items", added),
                     subtitle = added == 1 ? firstSize : ("Starting with " + firstName),
-                    meta = "Open PC Controller on your phone — receives automatically",
+                    meta = "Delivering automatically over Wi-Fi (background link active)",
                     badge = "OUTBOX",
                     progress = -2,
                     can_cancel = added == 1,
@@ -323,6 +369,8 @@ namespace PCControllerApp
                     bool ok = string.IsNullOrEmpty(outcome) || outcome == "delivered" || outcome == "completed" || outcome == "ok";
                     target.status = ok ? "delivered" : "cancelled";
                     if (Items.Count > 60) Items.RemoveAt(0);
+                    _version++;
+                    Monitor.PulseAll(LockObj);
                 }
             }
 
@@ -354,6 +402,8 @@ namespace PCControllerApp
                     if (Items[i].job_id == jobId && Items[i].status == "pending")
                     {
                         Items[i].status = "cancelled";
+                        _version++;
+                        Monitor.PulseAll(LockObj);
                     }
                 }
             }
@@ -1202,6 +1252,7 @@ namespace PCControllerApp
             Stop();
             _running = true;
             _bound = false;
+            try { ThreadPool.SetMinThreads(16, 16); } catch { }
             Thread t = new Thread(delegate() { ListenLoop(port); });
             t.IsBackground = true;
             t.Name = "HttpServerAccept";
@@ -1213,6 +1264,7 @@ namespace PCControllerApp
         {
             _running = false;
             _bound = false;
+            OutboxManager.WakeWaiters();
             try { if (_listener != null) _listener.Stop(); } catch { }
             _listener = null;
             RaiseState();
@@ -1477,6 +1529,13 @@ namespace PCControllerApp
                     r["status"] = "success";
                     r["items"] = OutboxManager.GetPendingList();
                     SendJson(ns, 200, r, ser);
+                }
+                else if (path == "/api/outbox/wait")
+                {
+                    long ver = 0; int wait = 20;
+                    if (q.ContainsKey("version")) long.TryParse(q["version"], out ver);
+                    if (q.ContainsKey("wait")) int.TryParse(q["wait"], out wait);
+                    SendJson(ns, 200, OutboxManager.WaitAndGetPending(ver, wait), ser);
                 }
                 else if (path == "/api/transfers")
                 {

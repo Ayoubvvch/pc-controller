@@ -21,7 +21,7 @@ namespace PCControllerApp
 {
     internal static class AppPaths
     {
-        public const string Version = "4.3.0";
+        public const string Version = "4.4.0";
         public const string RepoOwner = "Ayoubvvch";
         public const string RepoName = "pc-controller";
 

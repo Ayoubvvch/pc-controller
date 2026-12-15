@@ -32,6 +32,14 @@ data class ChatMessage(
             if (imageUrl != null) put("imageUrl", imageUrl)
             put("isVolumeControl", isVolumeControl)
             put("volumeLevel", volumeLevel)
+            if (isTransferCard) {
+                put("isTransferCard", true)
+                put("transferTitle", transferTitle)
+                put("transferDetail", transferDetail)
+                put("transferProgress", if (transferState == "completed") 100 else 0)
+                put("transferBadge", transferBadge)
+                put("transferState", transferState)
+            }
         }
     }
 
@@ -44,7 +52,14 @@ data class ChatMessage(
                 isSuccess = obj.optBoolean("isSuccess", true),
                 imageUrl = if (obj.has("imageUrl") && !obj.isNull("imageUrl")) obj.optString("imageUrl") else null,
                 isVolumeControl = obj.optBoolean("isVolumeControl", false),
-                volumeLevel = obj.optInt("volumeLevel", 50)
+                volumeLevel = obj.optInt("volumeLevel", 50),
+                isTransferCard = obj.optBoolean("isTransferCard", false),
+                transferTitle = obj.optString("transferTitle", ""),
+                transferDetail = obj.optString("transferDetail", ""),
+                transferProgress = obj.optInt("transferProgress", 0),
+                transferBadge = obj.optString("transferBadge", ""),
+                transferCanCancel = false,
+                transferState = obj.optString("transferState", "completed")
             )
         }
     }

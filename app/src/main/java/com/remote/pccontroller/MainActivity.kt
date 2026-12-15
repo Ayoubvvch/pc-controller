@@ -156,8 +156,42 @@ class MainActivity : AppCompatActivity() {
     private var isUploadingQueueActive = false
     private val activeTransfersCalls = Collections.synchronizedMap(mutableMapOf<String, Call>())
     private val cancelledLocalTransfers = Collections.synchronizedSet(mutableSetOf<String>())
-    private val handledOutboxIds = Collections.synchronizedSet(mutableSetOf<String>())
-    private val outboxFetching = AtomicBoolean(false)
+    private val outboxUiHooks = object : PcOutboxSyncEngine.UiHooks {
+        override fun onTransferCardAdded(card: ChatMessage) {
+            if (!isFinishing && !isDestroyed) {
+                addOrUpdateTransferCard(card)
+            }
+        }
+
+        override fun onTransferCardUpdated(
+            cardId: String,
+            detail: String?,
+            progress: Int?,
+            badge: String?,
+            canCancel: Boolean?,
+            state: String?
+        ) {
+            if (!isFinishing && !isDestroyed) {
+                updateTransferCard(
+                    cardId = cardId,
+                    detail = detail,
+                    progress = progress,
+                    badge = badge,
+                    canCancel = canCancel,
+                    state = state
+                )
+                if (state != null && state != "running") {
+                    saveChatHistory()
+                }
+            }
+        }
+
+        override fun onShowToast(message: String) {
+            if (!isFinishing && !isDestroyed && isForeground) {
+                Toast.makeText(this@MainActivity, message, Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
 
     private val filePickerLauncher = registerForActivityResult(ActivityResultContracts.GetContent()) { uri: Uri? ->
         if (uri != null) enqueueUpload(uri, playLoop = false)
@@ -279,9 +313,23 @@ class MainActivity : AppCompatActivity() {
         setupQuickChips()
         checkConnection()
         handleIncomingShareIntent(intent)
+        PcOutboxSyncEngine.setUiHooks(outboxUiHooks)
 
-        if (prefs.getBoolean("keep_background", false)) {
+        if (!prefs.getBoolean("keep_bg_v44_init", false)) {
+            prefs.edit()
+                .putBoolean("keep_background", true)
+                .putBoolean("keep_bg_v44_init", true)
+                .apply()
+        }
+        if (prefs.getBoolean("keep_background", true)) {
             PcBackgroundService.start(this)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED &&
+                !prefs.getBoolean("asked_notif_v44", false)
+            ) {
+                prefs.edit().putBoolean("asked_notif_v44", true).apply()
+                requestNotificationPermissionLauncher.launch(android.Manifest.permission.POST_NOTIFICATIONS)
+            }
         }
     }
 
@@ -302,8 +350,16 @@ class MainActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         isForeground = true
+        PcOutboxSyncEngine.setUiHooks(outboxUiHooks)
+        if (PcOutboxSyncEngine.consumeHistoryDirty() && messages.none { it.isTransferCard && it.transferState == "running" }) {
+            messages.clear()
+            loadChatHistory()
+            adapter.notifyDataSetChanged()
+        }
         if (!isPcConnected && !isCheckingConnection) {
             checkConnection(autoDiscoverOnFail = true)
+        } else {
+            PcBackgroundService.nudge()
         }
         telemetryHandler.removeCallbacks(telemetryRunnable)
         telemetryHandler.postDelayed(telemetryRunnable, 1200)
@@ -318,6 +374,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         super.onDestroy()
+        PcOutboxSyncEngine.setUiHooks(null)
         connectionHandler.removeCallbacks(connectionTimeoutRunnable)
         telemetryHandler.removeCallbacks(telemetryRunnable)
     }
@@ -402,7 +459,7 @@ class MainActivity : AppCompatActivity() {
                             }
                         }
                         if (outboxPending > 0) {
-                            fetchAndReceiveOutbox()
+                            PcOutboxSyncEngine.fetchOutboxOnceAsync(this@MainActivity)
                         }
                     }
                 } catch (_: Exception) {}
@@ -601,6 +658,7 @@ class MainActivity : AppCompatActivity() {
             try { action.invoke() } catch (e: Exception) { e.printStackTrace() }
         }
         fetchHeaderTelemetry()
+        PcBackgroundService.nudge()
     }
 
     private fun markDisconnected(baseUrl: String, errorMessage: String? = null) {
@@ -911,6 +969,7 @@ class MainActivity : AppCompatActivity() {
         prefs.edit().putString("auth_token", token).apply()
         pairingDialog?.dismiss()
         Toast.makeText(this, "✅ Phone paired successfully with PC!", Toast.LENGTH_SHORT).show()
+        PcBackgroundService.nudge()
         checkConnection(autoDiscoverOnFail = false)
     }
 
@@ -1212,6 +1271,7 @@ class MainActivity : AppCompatActivity() {
         val id = card.id
         cancelledLocalTransfers.add(id)
         activeTransfersCalls[id]?.cancel()
+        PcOutboxSyncEngine.cancelTransfer(id)
         val jobId = card.transferJobId
         if (!jobId.isNullOrEmpty() && jobId != id) {
             val req = Request.Builder()
@@ -1572,7 +1632,7 @@ class MainActivity : AppCompatActivity() {
             if (prefs.getBoolean("prefer_ssh", true)) {
                 startSshTransfer(item, destPath, sizeStr, isFolder = true)
             } else {
-                downloadFolderHttpWithManifest(item, destPath)
+                PcOutboxSyncEngine.enqueueManualFolderDownload(this, item, destPath)
             }
         }
         dialog.show()
@@ -1591,7 +1651,7 @@ class MainActivity : AppCompatActivity() {
         if (!forceHttp && prefs.getBoolean("prefer_ssh", true)) {
             startSshTransfer(item, targetDest, item.sizeStr, isFolder = false)
         } else {
-            downloadFileHttpWithProgress(item)
+            PcOutboxSyncEngine.enqueueManualFileDownload(this, item)
         }
     }
 
@@ -1635,7 +1695,11 @@ class MainActivity : AppCompatActivity() {
             override fun onFailure(call: Call, e: IOException) {
                 runOnUiThread {
                     updateTransferCard(cardId, detail = "SSH request unreachable, switching to Direct HTTP...", badge = "Fallback", canCancel = false, state = "cancelled")
-                    if (isFolder) downloadFolderHttpWithManifest(item, destPath) else downloadFileHttpWithProgress(item)
+                    if (isFolder) {
+                        PcOutboxSyncEngine.enqueueManualFolderDownload(this@MainActivity, item, destPath)
+                    } else {
+                        PcOutboxSyncEngine.enqueueManualFileDownload(this@MainActivity, item)
+                    }
                 }
             }
 
@@ -1660,7 +1724,11 @@ class MainActivity : AppCompatActivity() {
 
                 runOnUiThread {
                     updateTransferCard(cardId, detail = "Switching to Direct HTTP download...", badge = "HTTP", canCancel = false, state = "cancelled")
-                    if (isFolder) downloadFolderHttpWithManifest(item, destPath) else downloadFileHttpWithProgress(item)
+                    if (isFolder) {
+                        PcOutboxSyncEngine.enqueueManualFolderDownload(this@MainActivity, item, destPath)
+                    } else {
+                        PcOutboxSyncEngine.enqueueManualFileDownload(this@MainActivity, item)
+                    }
                 }
             }
         })
@@ -1702,7 +1770,11 @@ class MainActivity : AppCompatActivity() {
                                     "cancelled" -> updateTransferCard(cardId, detail = "⏹ Transfer cancelled", progress = 0, badge = "Cancelled", canCancel = false, state = "cancelled")
                                     "failed" -> {
                                         updateTransferCard(cardId, detail = "SSH unreachable ($msg) — auto-switching to HTTP...", progress = 0, badge = "HTTP Fallback", canCancel = false, state = "failed")
-                                        if (isFolder) downloadFolderHttpWithManifest(item, destPath) else downloadFileHttpWithProgress(item)
+                                        if (isFolder) {
+                                            PcOutboxSyncEngine.enqueueManualFolderDownload(this@MainActivity, item, destPath)
+                                        } else {
+                                            PcOutboxSyncEngine.enqueueManualFileDownload(this@MainActivity, item)
+                                        }
                                     }
                                     else -> {
                                         updateTransferCard(cardId, detail = detail, progress = if (pct > 0) pct else -1, badge = "$pct%")
@@ -1717,369 +1789,6 @@ class MainActivity : AppCompatActivity() {
                 }
             })
         }, 400L)
-    }
-
-    private fun fetchAndReceiveOutbox() {
-        if (!outboxFetching.compareAndSet(false, true)) return
-        val req = Request.Builder().url("${getBaseUrl()}/api/outbox").get().build()
-        client.newCall(req).enqueue(object : Callback {
-            override fun onFailure(call: Call, e: IOException) {
-                outboxFetching.set(false)
-            }
-            override fun onResponse(call: Call, response: Response) {
-                val body = response.body?.string() ?: ""
-                response.close()
-                outboxFetching.set(false)
-                try {
-                    val json = JSONObject(body)
-                    val items = json.optJSONArray("items") ?: return
-                    for (i in 0 until items.length()) {
-                        val obj = items.getJSONObject(i)
-                        val outboxId = obj.optString("id", "")
-                        if (outboxId.isEmpty() || !handledOutboxIds.add(outboxId)) continue
-                        val name = obj.optString("name", "PC_Share")
-                        val path = obj.optString("path", "")
-                        val isFolder = obj.optBoolean("is_folder", false)
-                        val sizeStr = obj.optString("size_str", "")
-                        val sizeBytes = obj.optLong("size_bytes", 0L)
-                        if (path.isEmpty()) continue
-
-                        val pcItem = PcFileItem(
-                            name = name,
-                            path = path,
-                            isDirectory = isFolder,
-                            sizeStr = sizeStr,
-                            sizeBytes = sizeBytes,
-                            ext = name.substringAfterLast('.', "")
-                        )
-                        runOnUiThread {
-                            Toast.makeText(this@MainActivity, "📥 Receiving from PC: $name", Toast.LENGTH_SHORT).show()
-                            if (isFolder) {
-                                downloadFolderHttpWithManifest(pcItem, "/sdcard/Download/") { ok ->
-                                    ackOutboxItem(outboxId, ok)
-                                }
-                            } else {
-                                downloadFileHttpWithProgress(pcItem) { ok ->
-                                    ackOutboxItem(outboxId, ok)
-                                }
-                            }
-                        }
-                    }
-                } catch (_: Exception) {}
-            }
-        })
-    }
-
-    private fun ackOutboxItem(outboxId: String, delivered: Boolean) {
-        val body = JSONObject()
-            .put("id", outboxId)
-            .put("status", if (delivered) "delivered" else "cancelled")
-            .toString()
-            .toRequestBody("application/json".toMediaType())
-        client.newCall(Request.Builder().url("${getBaseUrl()}/api/outbox/ack").post(body).build())
-            .enqueue(object : Callback {
-                override fun onFailure(call: Call, e: IOException) {}
-                override fun onResponse(call: Call, response: Response) { response.close() }
-            })
-    }
-
-    // Direct HTTP Single-File Download (Android 10-15 MediaStore + Live Card)
-    private fun downloadFileHttpWithProgress(item: PcFileItem, onComplete: ((Boolean) -> Unit)? = null) {
-        val baseUrl = getBaseUrl()
-        val encoded = URLEncoder.encode(item.path, "UTF-8")
-        val url = "$baseUrl/api/download?path=$encoded"
-        val ext = item.name.substringAfterLast('.', "").lowercase()
-        val isImage = ext in listOf("jpg", "jpeg", "png", "gif", "webp", "bmp", "heic", "heif")
-        val isVideo = ext in listOf("mp4", "mkv", "mov", "avi", "webm", "flv", "wmv", "3gp", "m4v", "ts")
-
-        val cardId = UUID.randomUUID().toString()
-        val card = ChatMessage(
-            message = "",
-            isUser = false,
-            time = timeFormat.format(Date()),
-            id = cardId,
-            isTransferCard = true,
-            transferJobId = cardId,
-            transferTitle = "⬇️ Downloading ${item.name}",
-            transferDetail = "Connecting via HTTP...",
-            transferProgress = 0,
-            transferBadge = "0%",
-            transferCanCancel = true,
-            transferState = "running"
-        )
-        addOrUpdateTransferCard(card)
-
-        val call = transferClient.newCall(Request.Builder().url(url).build())
-        activeTransfersCalls[cardId] = call
-
-        call.enqueue(object : Callback {
-            override fun onFailure(call: Call, e: IOException) {
-                activeTransfersCalls.remove(cardId)
-                onComplete?.invoke(false)
-                runOnUiThread {
-                    val cancelled = call.isCanceled() || cancelledLocalTransfers.remove(cardId)
-                    updateTransferCard(
-                        cardId,
-                        detail = if (cancelled) "Download cancelled" else "Failed: ${e.message}",
-                        progress = 0,
-                        badge = if (cancelled) "Cancelled" else "Failed",
-                        canCancel = false,
-                        state = if (cancelled) "cancelled" else "failed"
-                    )
-                }
-            }
-
-            override fun onResponse(call: Call, response: Response) {
-                activeTransfersCalls.remove(cardId)
-                if (!response.isSuccessful || response.body == null) {
-                    response.close()
-                    onComplete?.invoke(false)
-                    runOnUiThread {
-                        updateTransferCard(cardId, detail = "HTTP error ${response.code}", progress = 0, badge = "Failed", canCancel = false, state = "failed")
-                    }
-                    return
-                }
-
-                val totalBytes = response.body!!.contentLength()
-                val startMs = System.currentTimeMillis()
-                var lastUiMs = 0L
-                val relDir = when {
-                    isImage -> Environment.DIRECTORY_PICTURES
-                    isVideo -> Environment.DIRECTORY_MOVIES
-                    else -> Environment.DIRECTORY_DOWNLOADS
-                }
-
-                try {
-                    val savedLocation = saveStreamToDevice(item.name, relDir, null) { outStream ->
-                        response.body!!.byteStream().use { input ->
-                            val buf = ByteArray(131072)
-                            var bytesDone = 0L
-                            var n: Int
-                            while (input.read(buf).also { n = it } != -1) {
-                                if (cancelledLocalTransfers.contains(cardId)) throw IOException("Cancelled")
-                                outStream.write(buf, 0, n)
-                                bytesDone += n
-                                val now = System.currentTimeMillis()
-                                if (now - lastUiMs >= 120 || bytesDone == totalBytes) {
-                                    lastUiMs = now
-                                    val pct = if (totalBytes > 0) ((bytesDone * 100) / totalBytes).toInt().coerceIn(0, 100) else -1
-                                    val spd = formatFileSize((bytesDone / ((now - startMs) / 1000.0).coerceAtLeast(0.05)).toLong()) + "/s"
-                                    val totalStr = if (totalBytes > 0) formatFileSize(totalBytes) else item.sizeStr
-                                    runOnUiThread {
-                                        updateTransferCard(cardId, detail = "${formatFileSize(bytesDone)} / $totalStr • $spd", progress = pct, badge = if (pct >= 0) "$pct%" else "...")
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    response.close()
-                    onComplete?.invoke(true)
-                    runOnUiThread {
-                        updateTransferCard(cardId, detail = "✅ Saved to $savedLocation", progress = 100, badge = "Saved ✅", canCancel = false, state = "completed")
-                        Toast.makeText(this@MainActivity, "✅ Saved ${item.name}", Toast.LENGTH_SHORT).show()
-                    }
-                } catch (e: Exception) {
-                    response.close()
-                    val cancelled = cancelledLocalTransfers.remove(cardId)
-                    onComplete?.invoke(false)
-                    runOnUiThread {
-                        updateTransferCard(
-                            cardId,
-                            detail = if (cancelled) "Cancelled" else "Error: ${e.message}",
-                            progress = 0,
-                            badge = if (cancelled) "Cancelled" else "Failed",
-                            canCancel = false,
-                            state = if (cancelled) "cancelled" else "failed"
-                        )
-                    }
-                }
-            }
-        })
-    }
-
-    // Direct HTTP Folder Sync via Manifest (works without SSH!)
-    private fun downloadFolderHttpWithManifest(item: PcFileItem, destHint: String, onComplete: ((Boolean) -> Unit)? = null) {
-        val baseUrl = getBaseUrl()
-        val encoded = URLEncoder.encode(item.path, "UTF-8")
-        val cardId = UUID.randomUUID().toString()
-        val card = ChatMessage(
-            message = "",
-            isUser = false,
-            time = timeFormat.format(Date()),
-            id = cardId,
-            isTransferCard = true,
-            transferJobId = cardId,
-            transferTitle = "📁 Syncing Folder: ${item.name}",
-            transferDetail = "Scanning folder manifest...",
-            transferProgress = -1,
-            transferBadge = "0%",
-            transferCanCancel = true,
-            transferState = "running"
-        )
-        addOrUpdateTransferCard(card)
-
-        val rootBaseDir = when {
-            destHint.contains("Pictures", ignoreCase = true) -> Environment.DIRECTORY_PICTURES
-            destHint.contains("Documents", ignoreCase = true) -> Environment.DIRECTORY_DOCUMENTS
-            destHint.contains("Movies", ignoreCase = true) -> Environment.DIRECTORY_MOVIES
-            destHint.contains("Music", ignoreCase = true) -> Environment.DIRECTORY_MUSIC
-            else -> Environment.DIRECTORY_DOWNLOADS
-        }
-
-        client.newCall(Request.Builder().url("$baseUrl/api/files/manifest?path=$encoded").build()).enqueue(object : Callback {
-            override fun onFailure(call: Call, e: IOException) {
-                onComplete?.invoke(false)
-                runOnUiThread {
-                    updateTransferCard(cardId, detail = "Manifest failed: ${e.message}", progress = 0, badge = "Failed", canCancel = false, state = "failed")
-                }
-            }
-
-            override fun onResponse(call: Call, response: Response) {
-                val body = response.body?.string() ?: ""
-                response.close()
-                try {
-                    val json = JSONObject(body)
-                    if (json.optString("status") != "success") {
-                        onComplete?.invoke(false)
-                        runOnUiThread {
-                            updateTransferCard(cardId, detail = json.optString("message", "Error"), progress = 0, badge = "Failed", canCancel = false, state = "failed")
-                        }
-                        return
-                    }
-                    val folderName = json.optString("folder_name", item.name)
-                    val filesArr = json.optJSONArray("files") ?: JSONArray()
-                    val totalBytes = json.optLong("total_bytes", 0L).coerceAtLeast(1L)
-                    val totalFiles = filesArr.length()
-                    if (totalFiles == 0) {
-                        onComplete?.invoke(true)
-                        runOnUiThread {
-                            updateTransferCard(cardId, detail = "Folder is empty", progress = 100, badge = "Done", canCancel = false, state = "completed")
-                        }
-                        return
-                    }
-
-                    notifyPcHttpFolderProgress(cardId, "start", "Sending Folder: $folderName", "0 / $totalFiles files", 0)
-
-                    var doneBytes = 0L
-                    var lastPcNotifyMs = 0L
-                    val t0 = System.currentTimeMillis()
-
-                    for (i in 0 until totalFiles) {
-                        if (cancelledLocalTransfers.contains(cardId)) {
-                            notifyPcHttpFolderProgress(cardId, "error", "Transfer Cancelled", folderName, 0)
-                            runOnUiThread {
-                                updateTransferCard(cardId, detail = "Cancelled ($i/$totalFiles)", progress = 0, badge = "Cancelled", canCancel = false, state = "cancelled")
-                            }
-                            return
-                        }
-                        val fObj = filesArr.getJSONObject(i)
-                        val relPath = fObj.getString("rel_path")
-                        val pcPath = fObj.getString("path")
-                        val fileName = relPath.substringAfterLast('/')
-                        val subRelDir = relPath.substringBeforeLast('/', "")
-                        val targetSubDir = if (subRelDir.isEmpty()) folderName else "$folderName/$subRelDir"
-
-                        val dlUrl = "$baseUrl/api/download?path=${URLEncoder.encode(pcPath, "UTF-8")}&toast=0"
-                        val dlCall = transferClient.newCall(Request.Builder().url(dlUrl).build())
-                        activeTransfersCalls[cardId] = dlCall
-                        val dlResp = dlCall.execute()
-                        try {
-                            if (dlResp.isSuccessful && dlResp.body != null) {
-                                saveStreamToDevice(fileName, rootBaseDir, targetSubDir) { out ->
-                                    dlResp.body!!.byteStream().use { inp ->
-                                        val buf = ByteArray(131072)
-                                        var n: Int
-                                        while (inp.read(buf).also { n = it } != -1) {
-                                            if (cancelledLocalTransfers.contains(cardId)) throw IOException("Cancelled")
-                                            out.write(buf, 0, n)
-                                            doneBytes += n
-                                        }
-                                    }
-                                }
-                            }
-                        } finally {
-                            dlResp.close()
-                        }
-
-                        val pct = ((doneBytes * 100) / totalBytes).toInt().coerceIn(0, 100)
-                        val now = System.currentTimeMillis()
-                        val spd = formatFileSize((doneBytes / ((now - t0) / 1000.0).coerceAtLeast(0.05)).toLong()) + "/s"
-                        val statusText = "(${i + 1}/$totalFiles) $fileName • $spd"
-                        runOnUiThread {
-                            updateTransferCard(cardId, detail = statusText, progress = pct, badge = "$pct%")
-                        }
-                        if (now - lastPcNotifyMs >= 250 || i == totalFiles - 1) {
-                            lastPcNotifyMs = now
-                            notifyPcHttpFolderProgress(cardId, "progress", "Sending Folder: $folderName", statusText, pct)
-                        }
-                    }
-
-                    activeTransfersCalls.remove(cardId)
-                    onComplete?.invoke(true)
-                    notifyPcHttpFolderProgress(cardId, "done", "Folder Sent to Phone", "$folderName ($totalFiles files)", 100)
-                    runOnUiThread {
-                        updateTransferCard(cardId, detail = "✅ Saved $totalFiles files to $rootBaseDir/$folderName", progress = 100, badge = "100% ✅", canCancel = false, state = "completed")
-                    }
-                } catch (e: Exception) {
-                    activeTransfersCalls.remove(cardId)
-                    val cancelled = cancelledLocalTransfers.remove(cardId)
-                    onComplete?.invoke(false)
-                    notifyPcHttpFolderProgress(cardId, "error", if (cancelled) "Cancelled" else "Folder Sync Failed", item.name, 0)
-                    runOnUiThread {
-                        updateTransferCard(cardId, detail = if (cancelled) "Cancelled" else "Error: ${e.message}", progress = 0, badge = if (cancelled) "Cancelled" else "Failed", canCancel = false, state = if (cancelled) "cancelled" else "failed")
-                    }
-                }
-            }
-        })
-    }
-
-    private fun notifyPcHttpFolderProgress(id: String, state: String, title: String, subtitle: String, progress: Int) {
-        val body = JSONObject().apply {
-            put("id", id)
-            put("state", state)
-            put("title", title)
-            put("subtitle", subtitle)
-            put("progress", progress)
-        }.toString().toRequestBody("application/json".toMediaType())
-        client.newCall(Request.Builder().url("${getBaseUrl()}/api/transfers/http_notify").post(body).build()).enqueue(object : Callback {
-            override fun onFailure(call: Call, e: IOException) {}
-            override fun onResponse(call: Call, response: Response) { response.close() }
-        })
-    }
-
-    private fun saveStreamToDevice(fileName: String, rootPublicDir: String, subFolder: String?, writer: (OutputStream) -> Unit): String {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            val relPath = if (subFolder.isNullOrBlank()) "$rootPublicDir/" else "$rootPublicDir/$subFolder/"
-            val values = ContentValues().apply {
-                put(MediaStore.MediaColumns.DISPLAY_NAME, fileName)
-                put(MediaStore.MediaColumns.RELATIVE_PATH, relPath)
-                put(MediaStore.MediaColumns.IS_PENDING, 1)
-            }
-            val collection = when (rootPublicDir) {
-                Environment.DIRECTORY_PICTURES -> MediaStore.Images.Media.EXTERNAL_CONTENT_URI
-                Environment.DIRECTORY_MOVIES -> MediaStore.Video.Media.EXTERNAL_CONTENT_URI
-                Environment.DIRECTORY_MUSIC -> MediaStore.Audio.Media.EXTERNAL_CONTENT_URI
-                else -> MediaStore.Downloads.EXTERNAL_CONTENT_URI
-            }
-            val itemUri = contentResolver.insert(collection, values)
-                ?: contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
-                ?: throw IOException("Could not create MediaStore target")
-
-            contentResolver.openOutputStream(itemUri)?.use { out -> writer(out) }
-                ?: throw IOException("Could not open MediaStore stream")
-
-            values.clear()
-            values.put(MediaStore.MediaColumns.IS_PENDING, 0)
-            contentResolver.update(itemUri, values, null, null)
-            return "$relPath$fileName"
-        } else {
-            val baseDir = Environment.getExternalStoragePublicDirectory(rootPublicDir)
-            val targetDir = if (subFolder.isNullOrBlank()) baseDir else File(baseDir, subFolder)
-            if (!targetDir.exists()) targetDir.mkdirs()
-            val targetFile = File(targetDir, fileName)
-            FileOutputStream(targetFile).use { out -> writer(out) }
-            return targetFile.absolutePath
-        }
     }
 
     // ==========================================
@@ -2155,7 +1864,7 @@ class MainActivity : AppCompatActivity() {
                 }
 
                 if (bytes != null) {
-                    saveStreamToDevice(filename, Environment.DIRECTORY_PICTURES, "PCController") { out ->
+                    PcOutboxSyncEngine.saveStreamToDevice(this@MainActivity, filename, Environment.DIRECTORY_PICTURES, "PCController") { out ->
                         out.write(bytes)
                     }
                     val shareFile = File(cacheDir, filename).apply { writeBytes(bytes) }
@@ -2405,7 +2114,7 @@ class MainActivity : AppCompatActivity() {
         tvVersionBadge?.text = "v${getAppVersionName()}"
         etIp.setText(prefs.getString("pc_ip", "192.168.11.110"))
         etPort.setText(prefs.getString("pc_port", "5050"))
-        switchKeepBackground?.isChecked = prefs.getBoolean("keep_background", false)
+        switchKeepBackground?.isChecked = prefs.getBoolean("keep_background", true)
         switchHwVolume?.isChecked = prefs.getBoolean("hw_volume_control", true)
         switchPreferSsh?.isChecked = prefs.getBoolean("prefer_ssh", true)
 
@@ -2455,7 +2164,7 @@ class MainActivity : AppCompatActivity() {
         btnSaveSettings?.setOnClickListener {
             val newIp = etIp.text.toString().trim()
             val newPort = etPort.text.toString().trim()
-            val isBgEnabled = switchKeepBackground?.isChecked ?: false
+            val isBgEnabled = switchKeepBackground?.isChecked ?: true
             val isHwVolEnabled = switchHwVolume?.isChecked ?: true
             val isPreferSsh = switchPreferSsh?.isChecked ?: true
 
@@ -2467,10 +2176,11 @@ class MainActivity : AppCompatActivity() {
             if (newIp.isNotEmpty()) {
                 prefs.edit().putString("pc_ip", newIp).putString("pc_port", newPort.ifEmpty { "5050" }).apply()
                 Toast.makeText(this, "Settings saved", Toast.LENGTH_SHORT).show()
+                PcBackgroundService.nudge()
                 checkConnection()
             }
 
-            val wasBgEnabled = prefs.getBoolean("keep_background", false)
+            val wasBgEnabled = prefs.getBoolean("keep_background", true)
             if (isBgEnabled != wasBgEnabled) {
                 if (isBgEnabled) {
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&

@@ -83,7 +83,7 @@ jobs:
             $iscc = @("C:\Program Files (x86)\Inno Setup 6\ISCC.exe", "C:\Program Files\Inno Setup 6\ISCC.exe") | Where-Object { Test-Path $_ } | Select-Object -First 1
           }
           if (-not $iscc) { throw "ISCC.exe not found!" }
-          & $iscc "/DAppVersion=4.3.0" "windows_app\installer.iss"
+          & $iscc "/DAppVersion=4.4.0" "windows_app\installer.iss"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Get-Item "windows_app\dist\PCControllerSetup.exe" | Format-List Name, Length
 
@@ -98,7 +98,7 @@ jobs:
           Copy-Item "windows_app\PCController.exe" -Destination $portableStage -Force
           Copy-Item "windows_app\win11_share\*" -Destination $shareDst -Force
           $readmeLines = @(
-            "PC Controller Portable v4.3.0",
+            "PC Controller Portable v4.4.0",
             "==============================",
             "1. Double-click PCController.exe to start immediately (zero installation needed).",
             "2. Windows 11 native Share menu (optional):",
@@ -143,16 +143,16 @@ jobs:
         run: ./gradlew assembleDebug --stacktrace
 
       - name: Rename APK for Release
-        run: cp app/build/outputs/apk/debug/app-debug.apk PCRemote-v4.3.0.apk
+        run: cp app/build/outputs/apk/debug/app-debug.apk PCRemote-v4.4.0.apk
 
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
           name: PCRemote-APK
-          path: PCRemote-v4.3.0.apk
+          path: PCRemote-v4.4.0.apk
 
   release:
-    name: Publish GitHub Release v4.3.0
+    name: Publish GitHub Release v4.4.0
     needs: [ build-windows, build-android ]
     runs-on: ubuntu-latest
     if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master'
@@ -178,21 +178,23 @@ jobs:
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v4.3.0
-          name: "PC Controller v4.3.0 — Tiny Native Win11 Share + All-in-One Setup & Portable"
+          tag_name: v4.4.0
+          name: "PC Controller v4.4.0 — Instant Background Delivery + Tiny Native Win11 Share"
           body: |
-            ### 🚀 PC Controller v4.3.0 — Ultra-Light Native Edition (3 Clean Assets)
+            ### 🚀 PC Controller v4.4.0 — True Background Receiving (Zero-Wait!)
 
-            #### 📦 Downloads
-            1. **🪟 All-in-One Windows Installer:** **`PCControllerSetup.exe`**
-               Complete zero-dependency installer that configures **`PCController.exe`**, opens Windows Firewall (`5050/TCP`, `5051/UDP`), adds Explorer **`Send to Phone`**, enables silent Startup, and automatically registers **`PC Controller`** in **Windows 11's native `Share` flyout** (via a tiny ~200 KB native C++/WinRT MSIX — no 38 MB `.NET 8` bloat!).
-            2. **💼 Windows Portable Package:** **`PCController-Portable.zip`**
-               Ultra-light extract-and-run ZIP containing **`PCController.exe`**, **`Win11-Share/`** (1-click `Install-Win11-Share.cmd` + Settings integration), and automatic in-place updates.
-            3. **📱 Android App:** **`PCRemote-v4.3.0.apk`**
-               Control Center, Live Screen Clicker (`2.6x` Magnifier), Wireless Trackpad, Win+V Clipboard Sync, and automatic PC ➔ Phone Outbox receiver.
+            #### ✨ What's New in v4.4.0
+            * **⚡ Instant Background PC ➔ Phone File Receiving (Even When App Is Closed / Screen Locked):**
+              * Moved the Outbox listener & MediaStore downloader into **`PcBackgroundService`** powered by an event-driven **`/api/outbox/wait`** HTTP long-poll (wakes in `<1ms` on `OutboxManager` enqueue, pauses at 0% CPU when away from Wi-Fi via `ConnectivityManager.NetworkCallback`, and auto-restarts on boot/update via `BootReceiver`).
+              * Files, folders, photos, and screenshots shared from Windows (`Share`, `Send to Phone`, Drag & Drop) now download directly to your phone's **`Downloads/`**, **`Pictures/`**, or **`Movies/`** in the background without ever waiting for you to open `PC Controller`!
+
+            #### 📦 Downloads (3 Clean Assets Only)
+            1. **`PCControllerSetup.exe`** — All-in-One Installer (Desktop App + Native C++/WinRT Win11 Share `MSIX` + Firewall + Context Menu + Autostart).
+            2. **`PCController-Portable.zip`** — Tiny extract-and-run bundle (`PCController.exe` + `Win11-Share\` + in-place updater).
+            3. **`PCRemote-v4.4.0.apk`** — Android app with instant background receiver service.
           files: |
             PCControllerSetup.exe
             PCController-Portable.zip
-            PCRemote-v4.3.0.apk
+            PCRemote-v4.4.0.apk
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

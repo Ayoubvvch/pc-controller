@@ -1,4 +1,4 @@
-# 🎮 PC Controller (v4.3.0 — Tiny Native Win11 Share + All-in-One Setup & Portable)
+# 🎮 PC Controller (v4.4.0 — Instant Background Delivery + Tiny Win11 Share)
 
 > Ultra-lightweight, zero-dependency command center to remotely control, monitor, and share files & links seamlessly between your Windows PC and Android phone over Wi-Fi.
 
@@ -17,24 +17,24 @@ Every release ships **only 3 clean packages**:
    * Installs `PCController.exe` (~221 KB, zero Python / zero `.NET 8` required).
    * Automatically registers **`PC Controller`** in **Windows 11's native `Share` menu** (powered by an ultra-tiny ~150–250 KB native C++/WinRT MSIX package instead of 38 MB `.NET 8` runtime bloat).
    * Adds Explorer **`Send to Phone`** right-click & `SendTo` shortcuts, configures Windows Firewall (`5050/TCP`, `5051/UDP`), enables silent System Tray autostart, and includes a clean uninstaller + 1-click auto-updater.
-2. **`PCController-Portable.zip`** — **Extract & Run Anywhere (~400 KB):**
+2. **`PCController-Portable.zip`** — **Extract & Run Anywhere (~235 KB):**
    * Unzip and run `PCController.exe` directly — zero installation required!
    * Includes optional `Win11-Share\Install-Win11-Share.cmd` (or 1-click **"Enable Win11 Share"** inside the app Control Center) plus automatic in-place portable updates.
-3. **`PCRemote-v4.3.0.apk`** — **Android App:**
-   * Material 3 UI, Live Screen Clicker (`2.6x` Magnifier Loupe + Auto-Refresh), Wireless Trackpad, Win+V Pin/Delete & Image Clipboard Sync, Phone ➔ PC Share, and automatic PC ➔ Phone Outbox receiver.
+3. **`PCRemote-v4.4.0.apk`** — **Android App:**
+   * Material 3 UI, Live Screen Clicker (`2.6x` Magnifier Loupe + Auto-Refresh), Wireless Trackpad, Win+V Pin/Delete & Image Clipboard Sync, Phone ➔ PC Share, and **true background PC ➔ Phone delivery** (via `/api/outbox/wait` long-poll inside `PcBackgroundService` even when the app is closed).
 
 ---
 
-## 🏗️ Architecture (v4.3.0)
+## 🏗️ Architecture (v4.4.0)
 
 ```
 ┌────────────────────────────────────────┐                     Wi-Fi / LAN                     ┌────────────────────────────────────────┐
 │           Android Mobile App           │ ──────────────────────────────────────────────────> │     Windows Native Desktop App         │
-│  • Material 3 Midnight Cyber UI        │                 HTTP/1.1 API (Port 5050)            │  • Tiny PCController.exe (~221 KB)     │
-│  • Live Screen Clicker (2.6x Loupe)    │ <────────────────────────────────────────────────── │  • Native C++/WinRT Win11 Share (~150KB│
+│  • Material 3 Midnight Cyber UI        │                 HTTP/1.1 API (Port 5050)            │  • Tiny PCController.exe (~225 KB)     │
+│  • Live Screen Clicker (2.6x Loupe)    │ <────────────────────────────────────────────────── │  • Native C++/WinRT Win11 Share (~115KB│
 │  • Wireless Trackpad & Unicode Input   │                UDP Discovery (Port 5051)            │  • Dark Obsidian Control Center GUI    │
 │  • Live CPU / RAM / Disk / Battery HUD │                                                     │  • Zero-CMD Glass Toast HUD + Chimes   │
-│  • Auto-Receive PC Outbox (/api/outbox)│ <══════════════════════════════════════════════════ │  • 1-Click Auto-Updater (Setup & Zip)  │
+│  • Background Outbox (/api/outbox/wait)│ <══════════════════════════════════════════════════ │  • 1-Click Auto-Updater (Setup & Zip)  │
 │  • Win+V Pin/Delete & Image Clipboard  │              ConPTY SSH + HTTP Streams              │  • Zero-Wakeup Idle Architecture (0% CPU│
 └────────────────────────────────────────┘                                                     └────────────────────────────────────────┘
 ```
@@ -48,4 +48,4 @@ Every release ships **only 3 clean packages**:
 * **Portable:** Download **`PCController-Portable.zip`**, extract anywhere, and double-click **`PCController.exe`**.
 
 ### 📱 Android Phone
-Download and install **`PCRemote-v4.3.0.apk`** from [**GitHub Releases**](https://github.com/Ayoubvvch/pc-controller/releases) (upgrades seamlessly in-place with preserved signing key).
+Download and install **`PCRemote-v4.4.0.apk`** from [**GitHub Releases**](https://github.com/Ayoubvvch/pc-controller/releases) (upgrades seamlessly in-place with preserved signing key).
