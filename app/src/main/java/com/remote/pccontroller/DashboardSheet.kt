@@ -9,6 +9,7 @@ import android.view.View
 import android.widget.ImageButton
 import android.widget.ProgressBar
 import android.widget.TextView
+import androidx.appcompat.widget.SwitchCompat
 import com.google.android.material.bottomsheet.BottomSheetDialog
 import okhttp3.Call
 import okhttp3.Callback
@@ -22,6 +23,7 @@ class DashboardSheet(
     private val context: Context,
     private val client: OkHttpClient,
     private val getBaseUrl: () -> String,
+    private val onRequestVaultSync: (Boolean) -> Unit,
     private val onSendCommand: (String) -> Unit
 ) {
     private val handler = Handler(Looper.getMainLooper())
@@ -44,6 +46,27 @@ class DashboardSheet(
         val layoutTimer = view.findViewById<View>(R.id.layoutDashActiveTimer)
         val tvTimer = view.findViewById<TextView>(R.id.tvDashTimerText)
         val btnCancelTimer = view.findViewById<View>(R.id.btnDashCancelTimer)
+        val tvVaultTitle = view.findViewById<TextView>(R.id.tvDashVaultTitle)
+        val tvVaultStatus = view.findViewById<TextView>(R.id.tvDashVaultStatus)
+        val swVaultSync = view.findViewById<SwitchCompat>(R.id.swDashVaultSync)
+        val btnVaultSyncNow = view.findViewById<View>(R.id.btnDashVaultSyncNow)
+
+        val cachedLetter = PhotoVaultSyncEngine.getCachedDriveLetter(context)
+        tvVaultTitle?.text = "📸 Photo Vault (Drive $cachedLetter:)"
+        tvVaultStatus?.text = PhotoVaultSyncEngine.getLastStatusText(context)
+        swVaultSync?.isChecked = PhotoVaultSyncEngine.isAutoSyncEnabled(context)
+        swVaultSync?.setOnCheckedChangeListener { _, isChecked ->
+            if (isChecked) {
+                onRequestVaultSync(false)
+            } else {
+                PhotoVaultSyncEngine.setAutoSyncEnabled(context, false)
+                tvVaultStatus?.text = "Auto-backup paused"
+            }
+        }
+        btnVaultSyncNow?.setOnClickListener {
+            onRequestVaultSync(true)
+            tvVaultStatus?.text = "Starting backup to Drive $cachedLetter:..."
+        }
 
         view.findViewById<ImageButton>(R.id.btnCloseDashboard)?.setOnClickListener { dialog.dismiss() }
 
@@ -133,6 +156,9 @@ class DashboardSheet(
                                     sb.append("\n🪟 Active: $win")
                                 }
                                 tvExtra.text = sb.toString()
+                                val letterNow = PhotoVaultSyncEngine.getCachedDriveLetter(context)
+                                tvVaultTitle?.text = "📸 Photo Vault (Drive $letterNow:)"
+                                tvVaultStatus?.text = PhotoVaultSyncEngine.getLastStatusText(context)
 
                                 if (timerObj != null) {
                                     val act = timerObj.optString("action", "Timer").replaceFirstChar { it.uppercase() }

@@ -878,6 +878,12 @@ namespace PCControllerApp
                 try { Process.Start("explorer.exe", Program.Settings.GetEffectiveUploadDir()); } catch { }
             };
 
+            ToolStripMenuItem miOpenVault = new ToolStripMenuItem("Open Phone Photos (" + PhotoVaultEngine.GetEffectiveDriveLetter() + ":)");
+            miOpenVault.Click += delegate { PhotoVaultEngine.OpenDriveInExplorer(); };
+
+            ToolStripMenuItem miOpenGallery = new ToolStripMenuItem("Open Smart Photo Gallery");
+            miOpenGallery.Click += delegate { PhotoVaultEngine.OpenSmartGallery(); };
+
             ToolStripMenuItem miTestToast = new ToolStripMenuItem("Test Glass Toast & Sound");
             miTestToast.Click += delegate
             {
@@ -930,6 +936,8 @@ namespace PCControllerApp
 
             _menu.Items.Add(miOpen);
             _menu.Items.Add(miSendFiles);
+            _menu.Items.Add(miOpenVault);
+            _menu.Items.Add(miOpenGallery);
             _menu.Items.Add(miStatus);
             _menu.Items.Add(miDownloads);
             _menu.Items.Add(miTestToast);
@@ -1046,6 +1054,29 @@ namespace PCControllerApp
         private TextBox _txtUploadDir;
         private Panel _transfersListPanel;
 
+        // Photo Vault (Drive P:) Controls
+        private Label _lblVaultBadge;
+        private Label _lblVaultTitle;
+        private Label _lblVaultSubtitle;
+        private ToggleSwitch _swVaultEnabled;
+        private ComboBox _cmbVaultLetter;
+        private AccentButton _btnVaultOpenDrive;
+        private AccentButton _btnVaultOpenGallery;
+        private AccentButton _btnVaultImport;
+        private AccentButton _btnVaultRebuild;
+        private TextBox _txtVaultPath;
+        private ToggleSwitch _swVaultPersist;
+        private ToggleSwitch _swVaultVideos;
+        private AccentButton _btnVaultSystemWide;
+        private Label _lblVaultPhotos;
+        private Label _lblVaultVideos;
+        private Label _lblVaultSize;
+        private Label _lblVaultDups;
+        private Label _lblVaultMeta;
+        private FlowLayoutPanel _vaultAlbumsPanel;
+        private Label _lblVaultActionStatus;
+        private bool _vaultUiUpdating = false;
+
         // Settings & Updater Controls
         private ToggleSwitch _swAutostart;
         private ToggleSwitch _swStartMinimized;
@@ -1072,6 +1103,7 @@ namespace PCControllerApp
             AppLogger.OnLogAdded += HandleLogAdded;
             TransferRegistry.OnChanged += HandleTransfersChanged;
             HttpServerEngine.OnServerStateChanged += HandleServerStateChanged;
+            PhotoVaultEngine.OnVaultChanged += HandleVaultChanged;
 
             _refreshTimer = new System.Windows.Forms.Timer();
             _refreshTimer.Interval = 1500;
@@ -1154,6 +1186,7 @@ namespace PCControllerApp
             AppLogger.OnLogAdded -= HandleLogAdded;
             TransferRegistry.OnChanged -= HandleTransfersChanged;
             HttpServerEngine.OnServerStateChanged -= HandleServerStateChanged;
+            PhotoVaultEngine.OnVaultChanged -= HandleVaultChanged;
             this.Close();
         }
 
@@ -1256,6 +1289,7 @@ namespace PCControllerApp
 
             string[] titles = new string[] {
                 "  Overview & Connect",
+                "  Photo Vault (" + PhotoVaultEngine.GetEffectiveDriveLetter() + ":)",
                 "  Paired Devices",
                 "  Transfers & Storage",
                 "  Settings & Updates"
@@ -1379,11 +1413,12 @@ namespace PCControllerApp
             _contentHost.BackColor = ThemeColors.WindowBg;
             _contentHost.Padding = new Padding(24, 18, 24, 20);
 
-            _pages = new Panel[4];
+            _pages = new Panel[5];
             _pages[0] = BuildOverviewPage();
-            _pages[1] = BuildDevicesPage();
-            _pages[2] = BuildTransfersPage();
-            _pages[3] = BuildSettingsPage();
+            _pages[1] = BuildVaultPage();
+            _pages[2] = BuildDevicesPage();
+            _pages[3] = BuildTransfersPage();
+            _pages[4] = BuildSettingsPage();
 
             foreach (Panel p in _pages)
             {
@@ -1686,6 +1721,634 @@ namespace PCControllerApp
             page.Controls.Add(topGrid);
             page.Controls.Add(_cardPowerBanner);
             return page;
+        }
+
+        private Panel BuildVaultPage()
+        {
+            Panel page = new Panel();
+            page.AutoScroll = true;
+            page.BackColor = ThemeColors.WindowBg;
+
+            // Hero Card: Drive Letter Badge + Enable Toggle + Primary Actions
+            ObsidianCard hero = new ObsidianCard();
+            hero.Size = new Size(760, 152);
+            hero.Dock = DockStyle.Top;
+            hero.Height = 152;
+            hero.BorderColor = Color.FromArgb(42, 74, 126);
+
+            _lblVaultBadge = new Label();
+            _lblVaultBadge.Text = PhotoVaultEngine.GetEffectiveDriveLetter() + ":";
+            _lblVaultBadge.Font = new Font("Segoe UI", 22f, FontStyle.Bold);
+            _lblVaultBadge.ForeColor = Color.White;
+            _lblVaultBadge.BackColor = Color.FromArgb(30, 41, 59);
+            _lblVaultBadge.TextAlign = ContentAlignment.MiddleCenter;
+            _lblVaultBadge.Size = new Size(66, 66);
+            _lblVaultBadge.Location = new Point(18, 18);
+
+            _lblVaultTitle = new Label();
+            _lblVaultTitle.Text = "Phone Photos Vault (" + PhotoVaultEngine.GetEffectiveDriveLetter() + ":)";
+            _lblVaultTitle.Font = new Font("Segoe UI", 13.5f, FontStyle.Bold);
+            _lblVaultTitle.ForeColor = ThemeColors.TextPrimary;
+            _lblVaultTitle.Location = new Point(98, 22);
+            _lblVaultTitle.AutoSize = true;
+
+            _lblVaultSubtitle = new Label();
+            _lblVaultSubtitle.Text = "Toggle ON to mount a persistent local drive for all synced phone photos (works offline).";
+            _lblVaultSubtitle.Font = new Font("Segoe UI", 8.9f);
+            _lblVaultSubtitle.ForeColor = ThemeColors.TextSecondary;
+            _lblVaultSubtitle.Location = new Point(100, 52);
+            _lblVaultSubtitle.Size = new Size(440, 32);
+            _lblVaultSubtitle.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
+
+            Label lblLetter = new Label();
+            lblLetter.Text = "Drive:";
+            lblLetter.Font = new Font("Segoe UI", 8.5f, FontStyle.Bold);
+            lblLetter.ForeColor = ThemeColors.TextMuted;
+            lblLetter.Location = new Point(hero.Width - 188, 30);
+            lblLetter.Anchor = AnchorStyles.Top | AnchorStyles.Right;
+            lblLetter.AutoSize = true;
+
+            _cmbVaultLetter = new ComboBox();
+            _cmbVaultLetter.DropDownStyle = ComboBoxStyle.DropDownList;
+            _cmbVaultLetter.BackColor = ThemeColors.InputBg;
+            _cmbVaultLetter.ForeColor = ThemeColors.TextPrimary;
+            _cmbVaultLetter.FlatStyle = FlatStyle.Flat;
+            _cmbVaultLetter.Font = new Font("Consolas", 10f, FontStyle.Bold);
+            _cmbVaultLetter.Size = new Size(56, 26);
+            _cmbVaultLetter.Location = new Point(hero.Width - 144, 26);
+            _cmbVaultLetter.Anchor = AnchorStyles.Top | AnchorStyles.Right;
+            _cmbVaultLetter.SelectedIndexChanged += delegate
+            {
+                if (_vaultUiUpdating || _cmbVaultLetter.SelectedItem == null) return;
+                string picked = _cmbVaultLetter.SelectedItem.ToString().TrimEnd(':');
+                if (Program.Settings.vault_enabled && PhotoVaultEngine.IsVaultMountedAt(PhotoVaultEngine.GetEffectiveDriveLetter(), PhotoVaultEngine.GetEffectiveVaultPath()))
+                {
+                    string err;
+                    if (!PhotoVaultEngine.EnableDrive(picked, PhotoVaultEngine.GetEffectiveVaultPath(), _swVaultPersist.Checked, out err))
+                    {
+                        MessageBox.Show(this, err, "Drive Letter Unavailable", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    }
+                    RefreshVaultUi();
+                }
+                else
+                {
+                    Program.Settings.vault_drive_letter = picked;
+                    Program.Settings.Save();
+                    RefreshVaultUi();
+                }
+            };
+
+            _swVaultEnabled = new ToggleSwitch();
+            _swVaultEnabled.Size = new Size(52, 26);
+            _swVaultEnabled.Location = new Point(hero.Width - 72, 26);
+            _swVaultEnabled.Anchor = AnchorStyles.Top | AnchorStyles.Right;
+            _swVaultEnabled.CheckedChanged += delegate
+            {
+                if (_vaultUiUpdating) return;
+                HandleToggleVaultDrive(_swVaultEnabled.Checked);
+            };
+
+            _btnVaultOpenDrive = new AccentButton();
+            _btnVaultOpenDrive.Text = "Open " + PhotoVaultEngine.GetEffectiveDriveLetter() + ":\\";
+            _btnVaultOpenDrive.Size = new Size(118, 36);
+            _btnVaultOpenDrive.Location = new Point(18, 100);
+            _btnVaultOpenDrive.Click += delegate { PhotoVaultEngine.OpenDriveInExplorer(); };
+
+            _btnVaultOpenGallery = new AccentButton();
+            _btnVaultOpenGallery.Text = "Open Smart Gallery";
+            _btnVaultOpenGallery.NormalColor = ThemeColors.Emerald;
+            _btnVaultOpenGallery.HoverColor = ThemeColors.EmeraldHover;
+            _btnVaultOpenGallery.Size = new Size(162, 36);
+            _btnVaultOpenGallery.Location = new Point(146, 100);
+            _btnVaultOpenGallery.Click += delegate { PhotoVaultEngine.OpenSmartGallery(); };
+
+            _btnVaultImport = new AccentButton();
+            _btnVaultImport.Text = "Import PC Folder...";
+            _btnVaultImport.NormalColor = ThemeColors.SurfaceButton;
+            _btnVaultImport.HoverColor = ThemeColors.SurfaceButtonHover;
+            _btnVaultImport.BorderColor = ThemeColors.Border;
+            _btnVaultImport.Size = new Size(154, 36);
+            _btnVaultImport.Location = new Point(318, 100);
+            _btnVaultImport.Click += delegate { RunVaultImportFolder(); };
+
+            _btnVaultRebuild = new AccentButton();
+            _btnVaultRebuild.Text = "Rebuild & Organize";
+            _btnVaultRebuild.NormalColor = ThemeColors.SurfaceButton;
+            _btnVaultRebuild.HoverColor = ThemeColors.SurfaceButtonHover;
+            _btnVaultRebuild.BorderColor = ThemeColors.Border;
+            _btnVaultRebuild.Size = new Size(154, 36);
+            _btnVaultRebuild.Location = new Point(482, 100);
+            _btnVaultRebuild.Click += delegate { RunVaultRebuild(); };
+
+            _lblVaultActionStatus = new Label();
+            _lblVaultActionStatus.Text = "";
+            _lblVaultActionStatus.Font = new Font("Segoe UI", 8.3f, FontStyle.Bold);
+            _lblVaultActionStatus.ForeColor = ThemeColors.Cyan;
+            _lblVaultActionStatus.Location = new Point(646, 110);
+            _lblVaultActionStatus.AutoSize = true;
+
+            hero.Controls.Add(_lblVaultBadge);
+            hero.Controls.Add(_lblVaultTitle);
+            hero.Controls.Add(_lblVaultSubtitle);
+            hero.Controls.Add(lblLetter);
+            hero.Controls.Add(_cmbVaultLetter);
+            hero.Controls.Add(_swVaultEnabled);
+            hero.Controls.Add(_btnVaultOpenDrive);
+            hero.Controls.Add(_btnVaultOpenGallery);
+            hero.Controls.Add(_btnVaultImport);
+            hero.Controls.Add(_btnVaultRebuild);
+            hero.Controls.Add(_lblVaultActionStatus);
+
+            Panel sp1 = new Panel { Dock = DockStyle.Top, Height = 12, BackColor = ThemeColors.WindowBg };
+
+            // 4 Smart Metric Tiles
+            TableLayoutPanel statsGrid = new TableLayoutPanel();
+            statsGrid.Dock = DockStyle.Top;
+            statsGrid.Height = 84;
+            statsGrid.ColumnCount = 4;
+            statsGrid.RowCount = 1;
+            for (int i = 0; i < 4; i++) statsGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 25f));
+
+            _lblVaultPhotos = AddVaultStatCard(statsGrid, 0, "PHOTOS", "0", ThemeColors.Blue);
+            _lblVaultVideos = AddVaultStatCard(statsGrid, 1, "VIDEOS", "0", ThemeColors.Cyan);
+            _lblVaultSize = AddVaultStatCard(statsGrid, 2, "VAULT SIZE", "0 B", ThemeColors.Emerald);
+            _lblVaultDups = AddVaultStatCard(statsGrid, 3, "DUPLICATES SKIPPED", "0", ThemeColors.Amber);
+
+            Panel sp2 = new Panel { Dock = DockStyle.Top, Height = 12, BackColor = ThemeColors.WindowBg };
+
+            // Storage Location & Uninstall-Safe Persistence Card
+            ObsidianCard cardStore = new ObsidianCard();
+            cardStore.Size = new Size(760, 198);
+            cardStore.Dock = DockStyle.Top;
+            cardStore.Height = 198;
+
+            Label lblStoreHdr = MakeCardTitle("LINKED STORAGE FOLDER & UNINSTALL-SAFE PERSISTENCE", 18, 14);
+
+            _txtVaultPath = new TextBox();
+            _txtVaultPath.ReadOnly = true;
+            _txtVaultPath.BackColor = ThemeColors.InputBg;
+            _txtVaultPath.ForeColor = ThemeColors.TextPrimary;
+            _txtVaultPath.BorderStyle = BorderStyle.FixedSingle;
+            _txtVaultPath.Font = new Font("Consolas", 9.5f);
+            _txtVaultPath.Location = new Point(18, 42);
+            _txtVaultPath.Width = cardStore.Width - 284;
+            _txtVaultPath.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
+
+            AccentButton btnChooseVault = new AccentButton();
+            btnChooseVault.Text = "Choose Folder...";
+            btnChooseVault.Size = new Size(134, 32);
+            btnChooseVault.Anchor = AnchorStyles.Top | AnchorStyles.Right;
+            btnChooseVault.Location = new Point(cardStore.Width - 258, 39);
+            btnChooseVault.Click += delegate { HandleChooseVaultFolder(); };
+
+            AccentButton btnOpenFolder = new AccentButton();
+            btnOpenFolder.Text = "Open Folder";
+            btnOpenFolder.NormalColor = ThemeColors.SurfaceButton;
+            btnOpenFolder.HoverColor = ThemeColors.SurfaceButtonHover;
+            btnOpenFolder.BorderColor = ThemeColors.Border;
+            btnOpenFolder.Size = new Size(102, 32);
+            btnOpenFolder.Anchor = AnchorStyles.Top | AnchorStyles.Right;
+            btnOpenFolder.Location = new Point(cardStore.Width - 118, 39);
+            btnOpenFolder.Click += delegate
+            {
+                try
+                {
+                    string vp = PhotoVaultEngine.GetEffectiveVaultPath();
+                    if (!Directory.Exists(vp)) PhotoVaultEngine.EnsureVaultStructure(vp);
+                    Process.Start("explorer.exe", "\"" + vp + "\"");
+                }
+                catch { }
+            };
+
+            Label lblSafeNote = new Label();
+            lblSafeNote.Text = "✓ Safe on Uninstall: Removing PC Controller will NEVER delete your photos or unlink this drive.";
+            lblSafeNote.Font = new Font("Segoe UI", 8.6f, FontStyle.Bold);
+            lblSafeNote.ForeColor = ThemeColors.Emerald;
+            lblSafeNote.Location = new Point(18, 80);
+            lblSafeNote.AutoSize = true;
+
+            _swVaultPersist = AddToggleRow(cardStore, "Persist drive across Windows restarts (independent, zero-Admin)", 106, delegate
+            {
+                if (_vaultUiUpdating) return;
+                PhotoVaultEngine.SetPersistOnBoot(_swVaultPersist.Checked);
+            });
+
+            _swVaultVideos = AddToggleRow(cardStore, "Also sync & organize phone videos in Videos\\", 146, delegate
+            {
+                if (_vaultUiUpdating) return;
+                Program.Settings.vault_sync_videos = _swVaultVideos.Checked;
+                Program.Settings.Save();
+            });
+
+            _btnVaultSystemWide = new AccentButton();
+            _btnVaultSystemWide.Text = "System-Wide (Admin)";
+            _btnVaultSystemWide.NormalColor = ThemeColors.SurfaceButton;
+            _btnVaultSystemWide.HoverColor = ThemeColors.SurfaceButtonHover;
+            _btnVaultSystemWide.BorderColor = ThemeColors.Border;
+            _btnVaultSystemWide.Font = new Font("Segoe UI", 8.3f, FontStyle.Bold);
+            _btnVaultSystemWide.Size = new Size(158, 28);
+            _btnVaultSystemWide.Anchor = AnchorStyles.Top | AnchorStyles.Right;
+            _btnVaultSystemWide.Location = new Point(cardStore.Width - 236, 145);
+            _btnVaultSystemWide.Click += delegate
+            {
+                string err;
+                if (PhotoVaultEngine.EnableSystemWideDosDevice(out err))
+                {
+                    ToastManager.ShowOrUpdate(new ToastPayload
+                    {
+                        id = "vault_syswide",
+                        kind = "success",
+                        title = "System-Wide Drive Enabled",
+                        subtitle = PhotoVaultEngine.GetEffectiveDriveLetter() + ": registered in Windows DOS Devices (permanent across reboots).",
+                        badge = "SYSTEM",
+                        duration_ms = 4600,
+                        sound = "done"
+                    });
+                }
+                else
+                {
+                    ToastManager.ShowOrUpdate(new ToastPayload
+                    {
+                        id = "vault_syswide",
+                        kind = "warning",
+                        title = "Admin Setup Cancelled",
+                        subtitle = err,
+                        badge = "SKIPPED",
+                        duration_ms = 4200
+                    });
+                }
+                RefreshVaultUi();
+            };
+
+            cardStore.Controls.Add(lblStoreHdr);
+            cardStore.Controls.Add(_txtVaultPath);
+            cardStore.Controls.Add(btnChooseVault);
+            cardStore.Controls.Add(btnOpenFolder);
+            cardStore.Controls.Add(lblSafeNote);
+            cardStore.Controls.Add(_btnVaultSystemWide);
+
+            Panel sp3 = new Panel { Dock = DockStyle.Top, Height = 12, BackColor = ThemeColors.WindowBg };
+
+            // Smart Albums Card
+            ObsidianCard cardAlbums = new ObsidianCard();
+            cardAlbums.Size = new Size(760, 178);
+            cardAlbums.Dock = DockStyle.Top;
+            cardAlbums.Height = 178;
+
+            Label lblAlbHdr = MakeCardTitle("SMART ALBUMS (ZERO-BYTE NTFS HARD LINKS)", 18, 14);
+            _lblVaultMeta = new Label();
+            _lblVaultMeta.Text = "Ready • Enable Auto Backup on Android to stream new photos automatically over Wi-Fi.";
+            _lblVaultMeta.Font = new Font("Segoe UI", 8.2f);
+            _lblVaultMeta.ForeColor = ThemeColors.TextSecondary;
+            _lblVaultMeta.Location = new Point(18, 36);
+            _lblVaultMeta.Size = new Size(cardAlbums.Width - 36, 18);
+            _lblVaultMeta.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
+
+            _vaultAlbumsPanel = new FlowLayoutPanel();
+            _vaultAlbumsPanel.Location = new Point(16, 62);
+            _vaultAlbumsPanel.Size = new Size(cardAlbums.Width - 32, 100);
+            _vaultAlbumsPanel.Anchor = AnchorStyles.Top | AnchorStyles.Bottom | AnchorStyles.Left | AnchorStyles.Right;
+            _vaultAlbumsPanel.AutoScroll = true;
+            _vaultAlbumsPanel.BackColor = ThemeColors.CardBg;
+
+            cardAlbums.Controls.Add(lblAlbHdr);
+            cardAlbums.Controls.Add(_lblVaultMeta);
+            cardAlbums.Controls.Add(_vaultAlbumsPanel);
+
+            // Dock top order (added bottom-up)
+            page.Controls.Add(cardAlbums);
+            page.Controls.Add(sp3);
+            page.Controls.Add(cardStore);
+            page.Controls.Add(sp2);
+            page.Controls.Add(statsGrid);
+            page.Controls.Add(sp1);
+            page.Controls.Add(hero);
+            return page;
+        }
+
+        private Label AddVaultStatCard(TableLayoutPanel grid, int col, string caption, string initialValue, Color accentColor)
+        {
+            ObsidianCard c = new ObsidianCard();
+            c.Dock = DockStyle.Fill;
+            c.Margin = new Padding(col == 0 ? 0 : 5, 0, col == 3 ? 0 : 5, 0);
+            c.Padding = new Padding(14, 12, 14, 10);
+
+            Label lblCap = new Label();
+            lblCap.Text = caption;
+            lblCap.Font = new Font("Segoe UI", 7.8f, FontStyle.Bold);
+            lblCap.ForeColor = ThemeColors.TextMuted;
+            lblCap.Location = new Point(14, 12);
+            lblCap.AutoSize = true;
+
+            Label lblVal = new Label();
+            lblVal.Text = initialValue;
+            lblVal.Font = new Font("Segoe UI", 16f, FontStyle.Bold);
+            lblVal.ForeColor = accentColor;
+            lblVal.Location = new Point(13, 34);
+            lblVal.AutoSize = true;
+
+            c.Controls.Add(lblCap);
+            c.Controls.Add(lblVal);
+            grid.Controls.Add(c, col, 0);
+            return lblVal;
+        }
+
+        private void HandleToggleVaultDrive(bool enable)
+        {
+            string letter = _cmbVaultLetter != null && _cmbVaultLetter.SelectedItem != null
+                ? _cmbVaultLetter.SelectedItem.ToString().TrimEnd(':')
+                : PhotoVaultEngine.GetEffectiveDriveLetter();
+            string path = PhotoVaultEngine.GetEffectiveVaultPath();
+            string err;
+            if (enable)
+            {
+                if (PhotoVaultEngine.EnableDrive(letter, path, _swVaultPersist.Checked, out err))
+                {
+                    ToastManager.ShowOrUpdate(new ToastPayload
+                    {
+                        id = "vault_mount",
+                        kind = "success",
+                        title = "Drive " + letter + ": Activated",
+                        subtitle = "Phone Photos Vault mounted at " + letter + ":\\ (independent of app uninstall)",
+                        meta = path,
+                        badge = letter + ": ONLINE",
+                        duration_ms = 5000,
+                        sound = "done"
+                    });
+                }
+                else
+                {
+                    MessageBox.Show(this, err, "Could Not Mount Drive", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                }
+            }
+            else
+            {
+                if (PhotoVaultEngine.DisableDrive(true, out err))
+                {
+                    ToastManager.ShowOrUpdate(new ToastPayload
+                    {
+                        id = "vault_mount",
+                        kind = "info",
+                        title = "Drive " + letter + ": Disconnected",
+                        subtitle = "All your photos remain safely stored in " + path,
+                        badge = "SAFE",
+                        duration_ms = 4200
+                    });
+                }
+                else
+                {
+                    MessageBox.Show(this, err, "Unmount Notice", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                }
+            }
+            RefreshVaultUi();
+        }
+
+        private void HandleChooseVaultFolder()
+        {
+            using (FolderBrowserDialog fbd = new FolderBrowserDialog())
+            {
+                fbd.SelectedPath = PhotoVaultEngine.GetEffectiveVaultPath();
+                fbd.Description = "Choose the permanent folder where phone photos will be stored (outside the app folder):";
+                if (fbd.ShowDialog(this) != DialogResult.OK || string.IsNullOrWhiteSpace(fbd.SelectedPath)) return;
+
+                string chosen = fbd.SelectedPath;
+                string normChosen = chosen.TrimEnd('\\');
+                if (normChosen.Length <= 2 && normChosen.EndsWith(":"))
+                {
+                    MessageBox.Show(this, "Please choose a dedicated folder (e.g. D:\\PhonePhotosVault) instead of a whole drive root.", "Invalid Vault Folder", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    return;
+                }
+                string appDir = "";
+                try { appDir = Path.GetFullPath(AppDomain.CurrentDomain.BaseDirectory).TrimEnd('\\'); } catch { }
+                if (!string.IsNullOrEmpty(appDir) && normChosen.StartsWith(appDir, StringComparison.OrdinalIgnoreCase))
+                {
+                    MessageBox.Show(this, "Choose a folder outside the PC Controller installation directory so uninstalling never removes your photos.", "Invalid Vault Folder", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    return;
+                }
+                if (Program.Settings.vault_enabled)
+                {
+                    string letter = PhotoVaultEngine.GetEffectiveDriveLetter();
+                    string oldPath = PhotoVaultEngine.GetEffectiveVaultPath();
+                    string ignored;
+                    PhotoVaultEngine.DisableDrive(false, out ignored);
+                    string err;
+                    if (!PhotoVaultEngine.EnableDrive(letter, chosen, _swVaultPersist.Checked, out err))
+                    {
+                        string restoreErr;
+                        PhotoVaultEngine.EnableDrive(letter, oldPath, _swVaultPersist.Checked, out restoreErr);
+                        MessageBox.Show(this, err, "Invalid Vault Folder", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    }
+                }
+                else
+                {
+                    Program.Settings.vault_path = chosen;
+                    Program.Settings.Save();
+                }
+                RefreshVaultUi();
+            }
+        }
+
+        private void RunVaultImportFolder()
+        {
+            using (FolderBrowserDialog fbd = new FolderBrowserDialog())
+            {
+                fbd.Description = "Select a PC folder of photos/videos to import & smartly organize into your Vault:";
+                if (fbd.ShowDialog(this) != DialogResult.OK || string.IsNullOrWhiteSpace(fbd.SelectedPath)) return;
+
+                string src = fbd.SelectedPath;
+                _btnVaultImport.Enabled = false;
+                _btnVaultRebuild.Enabled = false;
+                _lblVaultActionStatus.Text = "Importing...";
+                PhotoVaultEngine.ImportFolderAsync(
+                    src,
+                    delegate(int done, int total, string fn)
+                    {
+                        if (!this.IsDisposed && this.IsHandleCreated)
+                        {
+                            this.BeginInvoke((MethodInvoker)delegate
+                            {
+                                _lblVaultActionStatus.Text = string.Format("{0}/{1} {2}", done, total, fn);
+                            });
+                        }
+                    },
+                    delegate(int added, int skipped)
+                    {
+                        if (!this.IsDisposed && this.IsHandleCreated)
+                        {
+                            this.BeginInvoke((MethodInvoker)delegate
+                            {
+                                _btnVaultImport.Enabled = true;
+                                _btnVaultRebuild.Enabled = true;
+                                _lblVaultActionStatus.Text = "";
+                                ToastManager.ShowOrUpdate(new ToastPayload
+                                {
+                                    id = "vault_import_done",
+                                    kind = "success",
+                                    title = "Folder Import Complete",
+                                    subtitle = string.Format("Added {0} new item(s) • Skipped {1} duplicate(s)", added, skipped),
+                                    badge = "IMPORTED",
+                                    duration_ms = 4800,
+                                    sound = "done"
+                                });
+                                RefreshVaultUi();
+                            });
+                        }
+                    });
+            }
+        }
+
+        private void RunVaultRebuild()
+        {
+            _btnVaultRebuild.Enabled = false;
+            _btnVaultImport.Enabled = false;
+            _lblVaultActionStatus.Text = "Organizing...";
+            PhotoVaultEngine.RebuildAndOrganizeAsync(
+                delegate(string status)
+                {
+                    if (!this.IsDisposed && this.IsHandleCreated)
+                    {
+                        this.BeginInvoke((MethodInvoker)delegate { _lblVaultActionStatus.Text = status; });
+                    }
+                },
+                delegate(VaultStats st)
+                {
+                    if (!this.IsDisposed && this.IsHandleCreated)
+                    {
+                        this.BeginInvoke((MethodInvoker)delegate
+                        {
+                            _btnVaultRebuild.Enabled = true;
+                            _btnVaultImport.Enabled = true;
+                            _lblVaultActionStatus.Text = "";
+                            ToastManager.ShowOrUpdate(new ToastPayload
+                            {
+                                id = "vault_rebuild_done",
+                                kind = "success",
+                                title = "Photo Vault Rebuilt",
+                                subtitle = string.Format("{0} photo(s) • {1} video(s) • Gallery.html updated", st.PhotoCount, st.VideoCount),
+                                badge = "READY",
+                                duration_ms = 4200,
+                                sound = "done"
+                            });
+                            RefreshVaultUi();
+                        });
+                    }
+                });
+        }
+
+        private void HandleVaultChanged()
+        {
+            if (!this.IsDisposed && this.IsHandleCreated)
+            {
+                try
+                {
+                    this.BeginInvoke((MethodInvoker)delegate
+                    {
+                        if (_activeTabIndex == 1) RefreshVaultUi();
+                    });
+                }
+                catch { }
+            }
+        }
+
+        private void RefreshVaultUi()
+        {
+            if (_lblVaultBadge == null) return;
+            _vaultUiUpdating = true;
+            try
+            {
+                VaultStats st = PhotoVaultEngine.GetStats();
+                string letter = st.DriveLetter;
+
+                if (_navButtons != null && _navButtons.Length > 1)
+                {
+                    _navButtons[1].Text = "  Photo Vault (" + letter + ":)";
+                }
+
+                _lblVaultBadge.Text = letter + ":";
+                _lblVaultBadge.BackColor = st.IsMounted ? ThemeColors.Emerald : Color.FromArgb(30, 41, 59);
+                _lblVaultTitle.Text = "Phone Photos Vault (" + letter + ":)";
+                _lblVaultSubtitle.Text = st.IsMounted
+                    ? string.Format("Active & mounted at {0}:\\  •  Works completely offline even without phone or app", letter)
+                    : string.Format("Disabled  •  Toggle ON to create persistent Drive {0}: linked to your folder", letter);
+                _btnVaultOpenDrive.Text = "Open " + letter + ":\\";
+
+                _swVaultEnabled.SetCheckedSilent(st.Enabled && st.IsMounted);
+                _swVaultPersist.SetCheckedSilent(st.PersistEnabled);
+                _swVaultVideos.SetCheckedSilent(Program.Settings.vault_sync_videos);
+                _txtVaultPath.Text = st.VaultPath;
+
+                _btnVaultSystemWide.Text = st.IsSystemWidePersistent ? "✓ System-Wide Active" : "System-Wide (Admin)";
+                _btnVaultSystemWide.BorderColor = st.IsSystemWidePersistent ? ThemeColors.Emerald : ThemeColors.Border;
+
+                _cmbVaultLetter.Items.Clear();
+                List<string> avail = PhotoVaultEngine.GetAvailableDriveLetters(letter);
+                int sel = 0;
+                for (int i = 0; i < avail.Count; i++)
+                {
+                    string lbl = avail[i] + ":";
+                    _cmbVaultLetter.Items.Add(lbl);
+                    if (string.Equals(avail[i], letter, StringComparison.OrdinalIgnoreCase)) sel = i;
+                }
+                if (_cmbVaultLetter.Items.Count > 0) _cmbVaultLetter.SelectedIndex = sel;
+
+                _lblVaultPhotos.Text = st.PhotoCount.ToString();
+                _lblVaultVideos.Text = st.VideoCount.ToString();
+                _lblVaultSize.Text = FileBrowserEngine.FormatSize(st.TotalBytes);
+                _lblVaultDups.Text = st.DuplicatesSkipped.ToString();
+
+                string freeStr = st.FreeBytes > 0 ? FileBrowserEngine.FormatSize(st.FreeBytes) + " free" : "Ready";
+                string hlStr = st.HardLinksSupported ? "NTFS Zero-Copy Hard Links" : "Single-Copy Timeline";
+                string lastStr = string.IsNullOrEmpty(st.LastSync) ? "Never" : st.LastSync;
+                _lblVaultMeta.Text = string.Format("Disk: {0}  •  Mode: {1}  •  Last Sync: {2}", freeStr, hlStr, lastStr);
+
+                _vaultAlbumsPanel.SuspendLayout();
+                _vaultAlbumsPanel.Controls.Clear();
+                if (st.Albums.Count == 0)
+                {
+                    Label empty = new Label();
+                    empty.Text = "No albums yet. Turn ON 'Auto Backup to PC Drive P:' on your Android phone (or click Import PC Folder) to fill this vault automatically.";
+                    empty.Font = new Font("Segoe UI", 9f);
+                    empty.ForeColor = ThemeColors.TextMuted;
+                    empty.AutoSize = true;
+                    empty.Margin = new Padding(4, 14, 4, 4);
+                    _vaultAlbumsPanel.Controls.Add(empty);
+                }
+                else
+                {
+                    for (int i = 0; i < st.Albums.Count; i++)
+                    {
+                        KeyValuePair<string, int> kv = st.Albums[i];
+                        string albumName = kv.Key;
+                        AccentButton chip = new AccentButton();
+                        chip.Text = string.Format("{0}  ({1})", albumName, kv.Value);
+                        chip.NormalColor = ThemeColors.SurfaceButton;
+                        chip.HoverColor = ThemeColors.BlueHover;
+                        chip.BorderColor = ThemeColors.Border;
+                        chip.Font = new Font("Segoe UI", 8.8f, FontStyle.Bold);
+                        chip.CornerRadius = 15;
+                        chip.Height = 32;
+                        chip.Width = Math.Max(110, Math.Min(230, chip.Text.Length * 8 + 26));
+                        chip.Margin = new Padding(0, 0, 8, 8);
+                        chip.Click += delegate
+                        {
+                            try
+                            {
+                                string root = st.IsMounted ? (letter + ":\\") : st.VaultPath;
+                                string p = Path.Combine(root, "Albums", albumName);
+                                if (!Directory.Exists(p)) p = Path.Combine(root, "Timeline");
+                                Process.Start("explorer.exe", "\"" + p + "\"");
+                            }
+                            catch { }
+                        };
+                        _vaultAlbumsPanel.Controls.Add(chip);
+                    }
+                }
+                _vaultAlbumsPanel.ResumeLayout();
+            }
+            finally
+            {
+                _vaultUiUpdating = false;
+            }
         }
 
         private Panel BuildDevicesPage()
@@ -2058,16 +2721,21 @@ namespace PCControllerApp
                     _lblHeaderSubtitle.Text = "Zero-dependency Windows Control Center  •  Automatic LAN discovery on UDP " + Program.Settings.discovery_port;
                     break;
                 case 1:
+                    _lblHeaderTitle.Text = "Phone Photos Vault (" + PhotoVaultEngine.GetEffectiveDriveLetter() + ":)";
+                    _lblHeaderSubtitle.Text = "Persistent offline Drive " + PhotoVaultEngine.GetEffectiveDriveLetter() + ": — smartly organized like Google Photos & safe on app uninstall.";
+                    RefreshVaultUi();
+                    break;
+                case 2:
                     _lblHeaderTitle.Text = "Paired Android Devices";
                     _lblHeaderSubtitle.Text = "Manage paired mobile clients and revoke bearer tokens at any time.";
                     RefreshDevicesList();
                     break;
-                case 2:
+                case 3:
                     _lblHeaderTitle.Text = "Transfers & Storage";
                     _lblHeaderSubtitle.Text = "Live SSH/HTTP transfers and destination folder settings.";
                     RefreshTransfersList();
                     break;
-                case 3:
+                case 4:
                     _lblHeaderTitle.Text = "Settings & 1-Click Auto-Updater";
                     _lblHeaderSubtitle.Text = "Configure Windows startup, Glass HUD sounds, ports, and seamless updates.";
                     SyncSettingsControls();
@@ -2077,7 +2745,7 @@ namespace PCControllerApp
 
         public void NavigateToSettingsAndCheckUpdate()
         {
-            SelectTab(3);
+            SelectTab(4);
             RunUpdateCheckInteractive();
         }
 
@@ -2171,7 +2839,7 @@ namespace PCControllerApp
         {
             if (!this.IsDisposed && this.IsHandleCreated)
             {
-                try { this.BeginInvoke((MethodInvoker)delegate { if (_activeTabIndex == 2) RefreshTransfersList(); }); } catch { }
+                try { this.BeginInvoke((MethodInvoker)delegate { if (_activeTabIndex == 3) RefreshTransfersList(); }); } catch { }
             }
         }
 
@@ -2184,7 +2852,7 @@ namespace PCControllerApp
             if (_lastDevicesCount != devs.Count)
             {
                 _lastDevicesCount = devs.Count;
-                if (_activeTabIndex == 1) RefreshDevicesList();
+                if (_activeTabIndex == 2) RefreshDevicesList();
             }
 
             if (!this.Visible || this.WindowState == FormWindowState.Minimized || _activeTabIndex != 0) return;

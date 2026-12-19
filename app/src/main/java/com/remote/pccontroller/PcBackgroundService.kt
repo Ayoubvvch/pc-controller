@@ -150,6 +150,7 @@ class PcBackgroundService : Service() {
                     val body = resp.body?.string() ?: ""
                     consecutiveFailures = 0
                     updateSubtitleIfChanged("Connected on LAN • Instant background receive")
+                    PhotoVaultSyncEngine.maybeTriggerAutoSync(this, force = false)
 
                     if (body.isNotEmpty()) {
                         val json = JSONObject(body)

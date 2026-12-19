@@ -201,6 +201,23 @@ class MainActivity : AppCompatActivity() {
         if (uri != null) enqueueUpload(uri, playLoop = true)
     }
 
+    private var pendingVaultForceSync = false
+    private val requestMediaPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) { grants ->
+        val granted = grants.values.any { it }
+        if (granted) {
+            if (!pendingVaultForceSync) {
+                PhotoVaultSyncEngine.setAutoSyncEnabled(this, true)
+            }
+            PhotoVaultSyncEngine.maybeTriggerAutoSync(this, force = pendingVaultForceSync)
+            Toast.makeText(this, "📸 Photo Vault sync started!", Toast.LENGTH_SHORT).show()
+        } else {
+            PhotoVaultSyncEngine.setAutoSyncEnabled(this, false)
+            Toast.makeText(this, "Photos permission required for Drive P: backup", Toast.LENGTH_LONG).show()
+        }
+    }
+
     private val requestNotificationPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { isGranted: Boolean ->
@@ -547,8 +564,31 @@ class MainActivity : AppCompatActivity() {
         TrackpadDialog(this, client, { getBaseUrl() }) { cmd -> sendCommand(cmd) }.show()
     }
 
+    private fun handleVaultSyncRequest(forceNow: Boolean) {
+        pendingVaultForceSync = forceNow
+        if (!PhotoVaultSyncEngine.hasMediaPermission(this)) {
+            requestMediaPermissionLauncher.launch(PhotoVaultSyncEngine.requiredMediaPermissions())
+            return
+        }
+        if (!forceNow) {
+            PhotoVaultSyncEngine.setAutoSyncEnabled(this, true)
+        }
+        PhotoVaultSyncEngine.maybeTriggerAutoSync(this, force = forceNow)
+        Toast.makeText(
+            this,
+            if (forceNow) "🔄 Syncing new photos to PC Drive ${PhotoVaultSyncEngine.getCachedDriveLetter()}:..."
+            else "📸 Auto-backup to PC Drive ${PhotoVaultSyncEngine.getCachedDriveLetter()}: enabled!",
+            Toast.LENGTH_SHORT
+        ).show()
+    }
+
     private fun openDashboardSheet() {
-        DashboardSheet(this, client, { getBaseUrl() }) { cmd -> sendCommand(cmd) }.show()
+        DashboardSheet(
+            this,
+            client,
+            { getBaseUrl() },
+            { forceNow -> handleVaultSyncRequest(forceNow) }
+        ) { cmd -> sendCommand(cmd) }.show()
     }
 
     private fun showScreenshotHubDialog() {

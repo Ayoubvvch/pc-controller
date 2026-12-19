@@ -11,8 +11,8 @@ android {
         applicationId "com.remote.pccontroller"
         minSdk 24
         targetSdk 34
-        versionCode 48
-        versionName "4.4.0"
+        versionCode 49
+        versionName "4.5.0"
     }
 
     signingConfigs {

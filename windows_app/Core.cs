@@ -21,7 +21,7 @@ namespace PCControllerApp
 {
     internal static class AppPaths
     {
-        public const string Version = "4.4.0";
+        public const string Version = "4.5.0";
         public const string RepoOwner = "Ayoubvvch";
         public const string RepoName = "pc-controller";
 
@@ -70,6 +70,13 @@ namespace PCControllerApp
         public bool start_minimized = false;
         public bool auto_check_updates = true;
         public string upload_dir = "";
+        public bool vault_enabled = false;
+        public string vault_drive_letter = "P";
+        public string vault_path = "";
+        public bool vault_sync_videos = true;
+        public bool vault_persist_on_boot = true;
+        public int vault_duplicates_skipped = 0;
+        public string vault_last_sync = "";
 
         private static readonly object FileLock = new object();
 
@@ -102,6 +109,13 @@ namespace PCControllerApp
                             if (d.ContainsKey("start_minimized")) s.start_minimized = Convert.ToBoolean(d["start_minimized"]);
                             if (d.ContainsKey("auto_check_updates")) s.auto_check_updates = Convert.ToBoolean(d["auto_check_updates"]);
                             if (d.ContainsKey("upload_dir") && d["upload_dir"] != null) s.upload_dir = d["upload_dir"].ToString();
+                            if (d.ContainsKey("vault_enabled")) s.vault_enabled = Convert.ToBoolean(d["vault_enabled"]);
+                            if (d.ContainsKey("vault_drive_letter") && d["vault_drive_letter"] != null) s.vault_drive_letter = d["vault_drive_letter"].ToString();
+                            if (d.ContainsKey("vault_path") && d["vault_path"] != null) s.vault_path = d["vault_path"].ToString();
+                            if (d.ContainsKey("vault_sync_videos")) s.vault_sync_videos = Convert.ToBoolean(d["vault_sync_videos"]);
+                            if (d.ContainsKey("vault_persist_on_boot")) s.vault_persist_on_boot = Convert.ToBoolean(d["vault_persist_on_boot"]);
+                            if (d.ContainsKey("vault_duplicates_skipped")) s.vault_duplicates_skipped = Convert.ToInt32(d["vault_duplicates_skipped"]);
+                            if (d.ContainsKey("vault_last_sync") && d["vault_last_sync"] != null) s.vault_last_sync = d["vault_last_sync"].ToString();
                         }
                     }
                 }
@@ -127,6 +141,13 @@ namespace PCControllerApp
                     d["start_minimized"] = start_minimized;
                     d["auto_check_updates"] = auto_check_updates;
                     d["upload_dir"] = upload_dir ?? "";
+                    d["vault_enabled"] = vault_enabled;
+                    d["vault_drive_letter"] = string.IsNullOrEmpty(vault_drive_letter) ? "P" : vault_drive_letter.Substring(0, 1).ToUpperInvariant();
+                    d["vault_path"] = vault_path ?? "";
+                    d["vault_sync_videos"] = vault_sync_videos;
+                    d["vault_persist_on_boot"] = vault_persist_on_boot;
+                    d["vault_duplicates_skipped"] = vault_duplicates_skipped;
+                    d["vault_last_sync"] = vault_last_sync ?? "";
                     File.WriteAllText(AppPaths.SettingsFile, ser.Serialize(d), Encoding.UTF8);
                 }
                 catch { }

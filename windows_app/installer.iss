@@ -1,5 +1,5 @@
 #ifndef AppVersion
-  #define AppVersion "4.4.0"
+  #define AppVersion "4.5.0"
 #endif
 
 [Setup]
@@ -62,6 +62,8 @@ Root: HKCU; Subkey: "Software\Classes\Directory\shell\PCControllerSend\command";
 Filename: "{app}\PCController.exe"; Description: "{cm:LaunchProgram,PC Controller}"; Flags: nowait postinstall skipifsilent
 
 [UninstallRun]
+; IMPORTANT: Uninstall intentionally NEVER deletes the user's Phone Photos Vault folder,
+; the independent HKCU\...\Run\PhonePhotosVaultDrive entry, Explorer\DriveIcons, or HKLM DOS Devices.
 Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -Command ""Get-AppxPackage -Name 'Ayoubvvch.PCControllerShare' | Remove-AppxPackage -ErrorAction SilentlyContinue"""; Flags: runhidden; RunOnceId: "RemoveWin11SharePackage"
 
 [Code]

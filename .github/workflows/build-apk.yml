@@ -71,7 +71,7 @@ jobs:
         shell: cmd
         run: |
           set CSC=C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe
-          "%CSC%" /nologo /target:winexe /optimize+ /platform:anycpu /win32icon:windows_app\app.ico /out:windows_app\PCController.exe /r:System.Core.dll /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:System.Web.Extensions.dll windows_app\Core.cs windows_app\HardwareAndMedia.cs windows_app\GlassOverlay.cs windows_app\TransferAndServer.cs windows_app\DashboardAndUpdater.cs windows_app\Program.cs
+          "%CSC%" /nologo /target:winexe /optimize+ /platform:anycpu /win32icon:windows_app\app.ico /out:windows_app\PCController.exe /r:System.Core.dll /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:System.Web.Extensions.dll windows_app\Core.cs windows_app\HardwareAndMedia.cs windows_app\GlassOverlay.cs windows_app\PhotoVault.cs windows_app\TransferAndServer.cs windows_app\DashboardAndUpdater.cs windows_app\Program.cs
 
       - name: Build All-in-One Windows Setup Wizard (Inno Setup 6)
         shell: pwsh
@@ -83,7 +83,7 @@ jobs:
             $iscc = @("C:\Program Files (x86)\Inno Setup 6\ISCC.exe", "C:\Program Files\Inno Setup 6\ISCC.exe") | Where-Object { Test-Path $_ } | Select-Object -First 1
           }
           if (-not $iscc) { throw "ISCC.exe not found!" }
-          & $iscc "/DAppVersion=4.4.0" "windows_app\installer.iss"
+          & $iscc "/DAppVersion=4.5.0" "windows_app\installer.iss"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Get-Item "windows_app\dist\PCControllerSetup.exe" | Format-List Name, Length
 
@@ -98,7 +98,7 @@ jobs:
           Copy-Item "windows_app\PCController.exe" -Destination $portableStage -Force
           Copy-Item "windows_app\win11_share\*" -Destination $shareDst -Force
           $readmeLines = @(
-            "PC Controller Portable v4.4.0",
+            "PC Controller Portable v4.5.0",
             "==============================",
             "1. Double-click PCController.exe to start immediately (zero installation needed).",
             "2. Windows 11 native Share menu (optional):",
@@ -143,16 +143,16 @@ jobs:
         run: ./gradlew assembleDebug --stacktrace
 
       - name: Rename APK for Release
-        run: cp app/build/outputs/apk/debug/app-debug.apk PCRemote-v4.4.0.apk
+        run: cp app/build/outputs/apk/debug/app-debug.apk PCRemote-v4.5.0.apk
 
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
           name: PCRemote-APK
-          path: PCRemote-v4.4.0.apk
+          path: PCRemote-v4.5.0.apk
 
   release:
-    name: Publish GitHub Release v4.4.0
+    name: Publish GitHub Release v4.5.0
     needs: [ build-windows, build-android ]
     runs-on: ubuntu-latest
     if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master'
@@ -178,23 +178,31 @@ jobs:
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v4.4.0
-          name: "PC Controller v4.4.0 — Instant Background Delivery + Tiny Native Win11 Share"
+          tag_name: v4.5.0
+          name: "PC Controller v4.5.0 — Persistent Phone Photos Vault (Drive P:)"
           body: |
-            ### 🚀 PC Controller v4.4.0 — True Background Receiving (Zero-Wait!)
+            ### 📸 PC Controller v4.5.0 — Smart Persistent Phone Photos Vault (`P:\`)
 
-            #### ✨ What's New in v4.4.0
-            * **⚡ Instant Background PC ➔ Phone File Receiving (Even When App Is Closed / Screen Locked):**
-              * Moved the Outbox listener & MediaStore downloader into **`PcBackgroundService`** powered by an event-driven **`/api/outbox/wait`** HTTP long-poll (wakes in `<1ms` on `OutboxManager` enqueue, pauses at 0% CPU when away from Wi-Fi via `ConnectivityManager.NetworkCallback`, and auto-restarts on boot/update via `BootReceiver`).
-              * Files, folders, photos, and screenshots shared from Windows (`Share`, `Send to Phone`, Drag & Drop) now download directly to your phone's **`Downloads/`**, **`Pictures/`**, or **`Movies/`** in the background without ever waiting for you to open `PC Controller`!
+            #### ✨ What's New in v4.5.0
+            * **💾 1-Click Persistent Drive `P:` (Windows Desktop App):**
+              * Toggle **ON** inside the new **`Photo Vault (P:)`** tab to instantly mount a dedicated **`P:\`** drive (customizable drive letter) backed by any folder you choose on your PC.
+              * **100% Uninstall-Safe & Offline Forever:** Mounted via an independent startup script (`.vault\mount_vault.vbs` + separate `PhonePhotosVaultDrive` Run key, plus optional **System-Wide Admin** `DOS Devices` mode). Uninstalling PC Controller **never** deletes your photos or unlinks Drive `P:\`!
+            * **🧠 Google Photos-Style Smart Organization & Zero-Waste Storage:**
+              * Automatically sorts photos/videos by real **EXIF Date Taken** into **`Timeline\YYYY\YYYY-MM MMM\`**.
+              * Creates zero-byte **NTFS Hard Links** for **`Albums\<AlbumName>\`**, **`Videos\`**, and rolling **`Recent\`** (latest 120 items).
+              * Real-time **SHA-256 deduplication** prevents duplicate storage across re-syncs and imports.
+            * **🌌 Standalone Offline Web Gallery (`P:\Gallery.html`):**
+              * Double-click `P:\Gallery.html` anytime — even offline with your phone disconnected or the app uninstalled — for a darkroom timeline, album/year filters, instant search, lightbox viewer, slideshow, and EXIF details!
+            * **📱 Android Smart Wi-Fi Auto-Backup:**
+              * Enable **`Photo Vault (Drive P:)`** inside the Android Dashboard sheet to automatically stream new photos (and optional videos) with batch SHA-256 deduplication straight into Drive `P:\`!
 
             #### 📦 Downloads (3 Clean Assets Only)
             1. **`PCControllerSetup.exe`** — All-in-One Installer (Desktop App + Native C++/WinRT Win11 Share `MSIX` + Firewall + Context Menu + Autostart).
             2. **`PCController-Portable.zip`** — Tiny extract-and-run bundle (`PCController.exe` + `Win11-Share\` + in-place updater).
-            3. **`PCRemote-v4.4.0.apk`** — Android app with instant background receiver service.
+            3. **`PCRemote-v4.5.0.apk`** — Android app with background Photo Vault auto-backup & instant outbox receiver.
           files: |
             PCControllerSetup.exe
             PCController-Portable.zip
-            PCRemote-v4.4.0.apk
+            PCRemote-v4.5.0.apk
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

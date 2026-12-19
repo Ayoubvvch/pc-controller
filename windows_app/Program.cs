@@ -85,6 +85,7 @@ namespace PCControllerApp
             AppIcon = LoadExecutableIcon();
             AuthManager.Load();
             PowerManager.InitOnStartup();
+            PhotoVaultEngine.EnsureMountedOnStartup();
 
             bool startHidden = hasMinimizedArg || Settings.start_minimized || sendPaths.Count > 0;
             _mainWindow = new DashboardWindow(startHidden);

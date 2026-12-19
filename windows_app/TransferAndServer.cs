@@ -1402,6 +1402,12 @@ namespace PCControllerApp
                             HandleStreamingUpload(ns, headers, headerBuf, bodyStart, alreadyBytes, contentLen, remoteIp);
                             break;
                         }
+                        if (method == "POST" && pathOnly == "/api/vault/upload")
+                        {
+                            if (!CheckAuth(headers, queryStr)) { SendUnauthorized(ns); break; }
+                            HandleVaultStreamingUpload(ns, headers, headerBuf, bodyStart, alreadyBytes, contentLen, remoteIp);
+                            break;
+                        }
 
                         byte[] bodyBytes = new byte[Math.Min(contentLen, 16 * 1024 * 1024)];
                         int copied = Math.Min(alreadyBytes, bodyBytes.Length);
@@ -1520,6 +1526,12 @@ namespace PCControllerApp
             {
                 if (path == "/" || path == "/status") SendJson(ns, 200, CommandDispatcher.Execute("status"), ser);
                 else if (path == "/api/system/stats") SendJson(ns, 200, TelemetryEngine.GetStats(), ser);
+                else if (path == "/api/vault/status")
+                {
+                    Dictionary<string, object> vr = PhotoVaultEngine.GetStats().ToApiDict();
+                    vr["status"] = "success";
+                    SendJson(ns, 200, vr, ser);
+                }
                 else if (path == "/api/browse" || path == "/browse") SendJson(ns, 200, FileBrowserEngine.Browse(q.ContainsKey("path") ? q["path"] : ""), ser);
                 else if (path == "/api/files/folder_info" || path == "/api/folder_info") SendJson(ns, 200, FileBrowserEngine.CheckFolderSizeSafe(q.ContainsKey("path") ? q["path"] : ""), ser);
                 else if (path == "/api/files/manifest") SendJson(ns, 200, FileBrowserEngine.BuildManifest(q.ContainsKey("path") ? q["path"] : ""), ser);
@@ -1764,6 +1776,25 @@ namespace PCControllerApp
                     OutboxManager.Ack(oid, st);
                     SendJson(ns, 200, MakeStatus("success", "Acknowledged"), ser);
                 }
+                else if (path == "/api/vault/check_hashes")
+                {
+                    List<string> candidates = new List<string>();
+                    if (p.ContainsKey("hashes") && p["hashes"] is System.Collections.ArrayList)
+                    {
+                        System.Collections.ArrayList al = (System.Collections.ArrayList)p["hashes"];
+                        for (int i = 0; i < al.Count; i++)
+                        {
+                            if (al[i] != null) candidates.Add(al[i].ToString());
+                        }
+                    }
+                    List<string> existing = PhotoVaultEngine.FilterExistingHashes(candidates);
+                    Dictionary<string, object> r = MakeStatus("success", "OK");
+                    r["enabled"] = Program.Settings != null && Program.Settings.vault_enabled;
+                    r["sync_videos"] = Program.Settings != null && Program.Settings.vault_sync_videos;
+                    r["drive_letter"] = PhotoVaultEngine.GetEffectiveDriveLetter();
+                    r["existing"] = existing;
+                    SendJson(ns, 200, r, ser);
+                }
                 else if (path == "/api/files/send_ssh" || path == "/api/send_ssh" || path == "/send_ssh")
                 {
                     string src = GetStr(p, "path", "");
@@ -1888,6 +1919,119 @@ namespace PCControllerApp
             }
             if (notify)
                 ToastManager.ShowOrUpdate(new ToastPayload { id = tid, kind = "success", title = "Sent to Phone", subtitle = fi.Name + " (" + FileBrowserEngine.FormatSize(sendLen) + ")", progress = 100, badge = "100%", duration_ms = 4000, sound = "done" });
+        }
+
+        private static void HandleVaultStreamingUpload(NetworkStream ns, Dictionary<string, string> headers, byte[] initialBuf,
+            int bodyStart, int alreadyBytes, long contentLen, string remoteIp)
+        {
+            if (contentLen <= 0)
+            {
+                SendJson(ns, 400, MakeStatus("error", "Empty upload body"), new JavaScriptSerializer());
+                return;
+            }
+
+            string rawName = "";
+            if (headers.ContainsKey("X-Filename-B64"))
+            {
+                try { rawName = Encoding.UTF8.GetString(Convert.FromBase64String(headers["X-Filename-B64"])); } catch { }
+            }
+            if (string.IsNullOrEmpty(rawName) && headers.ContainsKey("X-Filename")) rawName = Uri.UnescapeDataString(headers["X-Filename"]);
+            if (string.IsNullOrWhiteSpace(rawName)) rawName = "photo_" + DateTimeOffset.UtcNow.ToUnixTimeSeconds() + ".jpg";
+            string safeName = Path.GetFileName(rawName.Trim()).Replace("/", "").Replace("\\", "");
+            if (string.IsNullOrEmpty(safeName)) safeName = "photo_" + DateTimeOffset.UtcNow.ToUnixTimeSeconds() + ".jpg";
+
+            string album = "Camera";
+            if (headers.ContainsKey("X-Vault-Album-B64"))
+            {
+                try { album = Encoding.UTF8.GetString(Convert.FromBase64String(headers["X-Vault-Album-B64"])); } catch { }
+            }
+
+            string deviceName = "Android Phone";
+            if (headers.ContainsKey("X-Vault-Device-B64"))
+            {
+                try { deviceName = Encoding.UTF8.GetString(Convert.FromBase64String(headers["X-Vault-Device-B64"])); } catch { }
+            }
+
+            string hintSha = headers.ContainsKey("X-Vault-Sha256") ? headers["X-Vault-Sha256"].Trim().ToLowerInvariant() : "";
+            string mediaType = headers.ContainsKey("X-Vault-Media-Type") ? headers["X-Vault-Media-Type"].Trim().ToLowerInvariant() : "";
+            bool isVideoHint = mediaType == "video" || PhotoVaultEngine.IsVideoExtension(Path.GetExtension(safeName));
+
+            int hintW = 0, hintH = 0;
+            if (headers.ContainsKey("X-Vault-Width")) int.TryParse(headers["X-Vault-Width"], out hintW);
+            if (headers.ContainsKey("X-Vault-Height")) int.TryParse(headers["X-Vault-Height"], out hintH);
+
+            DateTime? hintDate = null;
+            if (headers.ContainsKey("X-Vault-Date-Taken"))
+            {
+                string rawDt = headers["X-Vault-Date-Taken"].Trim();
+                long epochMs;
+                DateTime parsedDt;
+                if (long.TryParse(rawDt, out epochMs) && epochMs > 946684800000L)
+                {
+                    hintDate = new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc).AddMilliseconds(epochMs).ToLocalTime();
+                }
+                else if (DateTime.TryParse(rawDt, System.Globalization.CultureInfo.InvariantCulture, System.Globalization.DateTimeStyles.AssumeLocal, out parsedDt))
+                {
+                    hintDate = parsedDt;
+                }
+            }
+
+            string tempPath = "";
+            try
+            {
+                tempPath = PhotoVaultEngine.CreateTempPartFile(Path.GetExtension(safeName));
+                string computedSha = "";
+                long received = 0;
+                using (System.Security.Cryptography.SHA256 sha = System.Security.Cryptography.SHA256.Create())
+                using (FileStream fs = new FileStream(tempPath, FileMode.Create, FileAccess.Write, FileShare.None, 262144))
+                {
+                    int firstChunk = (int)Math.Min(alreadyBytes, contentLen);
+                    if (firstChunk > 0)
+                    {
+                        fs.Write(initialBuf, bodyStart, firstChunk);
+                        sha.TransformBlock(initialBuf, bodyStart, firstChunk, null, 0);
+                        received += firstChunk;
+                    }
+
+                    byte[] buf = new byte[262144];
+                    while (received < contentLen)
+                    {
+                        int toRead = (int)Math.Min(buf.Length, contentLen - received);
+                        int n = ns.Read(buf, 0, toRead);
+                        if (n <= 0) break;
+                        fs.Write(buf, 0, n);
+                        sha.TransformBlock(buf, 0, n, null, 0);
+                        received += n;
+                    }
+                    sha.TransformFinalBlock(new byte[0], 0, 0);
+                    computedSha = PhotoVaultEngine.BytesToHex(sha.Hash);
+                }
+
+                if (received < contentLen)
+                {
+                    try { if (File.Exists(tempPath)) File.Delete(tempPath); } catch { }
+                    SendJson(ns, 400, MakeStatus("error", "Incomplete upload stream"), new JavaScriptSerializer());
+                    return;
+                }
+
+                string finalSha = !string.IsNullOrEmpty(computedSha) ? computedSha : hintSha;
+                bool wasDup;
+                VaultMediaEntry entry = PhotoVaultEngine.IngestFile(
+                    tempPath, true, safeName, album, finalSha, hintDate, deviceName, isVideoHint, hintW, hintH, true, out wasDup);
+
+                Dictionary<string, object> resp = MakeStatus("success", wasDup ? "Duplicate skipped" : "Saved to Phone Photos Vault");
+                resp["duplicate"] = wasDup;
+                resp["sha256"] = entry != null ? entry.sha256 : finalSha;
+                resp["rel_path"] = entry != null ? entry.rel_path : "";
+                resp["drive_letter"] = PhotoVaultEngine.GetEffectiveDriveLetter();
+                SendJson(ns, 200, resp, new JavaScriptSerializer());
+            }
+            catch (Exception ex)
+            {
+                try { if (!string.IsNullOrEmpty(tempPath) && File.Exists(tempPath)) File.Delete(tempPath); } catch { }
+                AppLogger.Info("Vault", "Upload error from " + remoteIp + ": " + ex.Message);
+                SendJson(ns, 500, MakeStatus("error", ex.Message), new JavaScriptSerializer());
+            }
         }
 
         private static void HandleStreamingUpload(NetworkStream ns, Dictionary<string, string> headers, byte[] initialBuf,
@@ -2015,7 +2159,7 @@ namespace PCControllerApp
             sb.AppendFormat("HTTP/1.1 {0} {1}\r\n", code, reason);
             sb.Append("Access-Control-Allow-Origin: *\r\n");
             sb.Append("Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n");
-            sb.Append("Access-Control-Allow-Headers: Content-Type, X-Filename, X-Filename-B64, X-Auth-Token, X-Play-Loop, Range\r\n");
+            sb.Append("Access-Control-Allow-Headers: Content-Type, X-Filename, X-Filename-B64, X-Auth-Token, X-Play-Loop, Range, X-Vault-Sha256, X-Vault-Album-B64, X-Vault-Date-Taken, X-Vault-Device-B64, X-Vault-Media-Type, X-Vault-Width, X-Vault-Height\r\n");
             sb.Append("Access-Control-Expose-Headers: X-Screen-Bounds, X-Cursor-Pos, X-Screen-Target\r\n");
             if (extraHeaders != null)
             {

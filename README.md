@@ -1,4 +1,4 @@
-# 🎮 PC Controller (v4.4.0 — Instant Background Delivery + Tiny Win11 Share)
+# 🎮 PC Controller (v4.5.0 — Persistent Phone Photos Vault `P:` + Win11 Share)
 
 > Ultra-lightweight, zero-dependency command center to remotely control, monitor, and share files & links seamlessly between your Windows PC and Android phone over Wi-Fi.
 
@@ -20,8 +20,8 @@ Every release ships **only 3 clean packages**:
 2. **`PCController-Portable.zip`** — **Extract & Run Anywhere (~235 KB):**
    * Unzip and run `PCController.exe` directly — zero installation required!
    * Includes optional `Win11-Share\Install-Win11-Share.cmd` (or 1-click **"Enable Win11 Share"** inside the app Control Center) plus automatic in-place portable updates.
-3. **`PCRemote-v4.4.0.apk`** — **Android App:**
-   * Material 3 UI, Live Screen Clicker (`2.6x` Magnifier Loupe + Auto-Refresh), Wireless Trackpad, Win+V Pin/Delete & Image Clipboard Sync, Phone ➔ PC Share, and **true background PC ➔ Phone delivery** (via `/api/outbox/wait` long-poll inside `PcBackgroundService` even when the app is closed).
+3. **`PCRemote-v4.5.0.apk`** — **Android App:**
+   * Material 3 UI, Live Screen Clicker (`2.6x` Magnifier Loupe + Auto-Refresh), Wireless Trackpad, Win+V Pin/Delete & Image Clipboard Sync, **Smart Wi-Fi Photo Vault Auto-Backup to Drive `P:`**, and **true background PC ➔ Phone delivery** (via `/api/outbox/wait` long-poll inside `PcBackgroundService`).
 
 ---
 
@@ -38,6 +38,13 @@ Every release ships **only 3 clean packages**:
 │  • Win+V Pin/Delete & Image Clipboard  │              ConPTY SSH + HTTP Streams              │  • Zero-Wakeup Idle Architecture (0% CPU│
 └────────────────────────────────────────┘                                                     └────────────────────────────────────────┘
 ```
+
+---
+
+### 📸 Persistent Phone Photos Vault (`P:\`)
+* **1-Click Drive `P:`** inside the Windows app linked to **any folder you choose** (outside the app directory).
+* **Survives Uninstall & Reboots:** Mounted independently via `.vault\mount_vault.vbs` + separate `PhonePhotosVaultDrive` startup entry (plus optional **System-Wide Admin** `DOS Devices` mode). Removing PC Controller **never** deletes your photos or unlinks `P:\`!
+* **Smart Google-Photos Organization:** Master files sorted by real EXIF date into `Timeline\YYYY\YYYY-MM MMM\`, zero-byte NTFS hard links in `Albums\`, `Videos\`, and `Recent\`, SHA-256 deduplication, and an offline darkroom **`P:\Gallery.html`** web gallery.
 
 ---
 
