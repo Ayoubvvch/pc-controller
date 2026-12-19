@@ -576,8 +576,8 @@ class MainActivity : AppCompatActivity() {
         PhotoVaultSyncEngine.maybeTriggerAutoSync(this, force = forceNow)
         Toast.makeText(
             this,
-            if (forceNow) "🔄 Syncing new photos to PC Drive ${PhotoVaultSyncEngine.getCachedDriveLetter()}:..."
-            else "📸 Auto-backup to PC Drive ${PhotoVaultSyncEngine.getCachedDriveLetter()}: enabled!",
+            if (forceNow) "🔄 Syncing new photos to PC Drive ${PhotoVaultSyncEngine.getCachedDriveLetter(this)}:..."
+            else "📸 Auto-backup to PC Drive ${PhotoVaultSyncEngine.getCachedDriveLetter(this)}: enabled!",
             Toast.LENGTH_SHORT
         ).show()
     }
