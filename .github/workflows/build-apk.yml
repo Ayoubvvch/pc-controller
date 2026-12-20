@@ -83,7 +83,7 @@ jobs:
             $iscc = @("C:\Program Files (x86)\Inno Setup 6\ISCC.exe", "C:\Program Files\Inno Setup 6\ISCC.exe") | Where-Object { Test-Path $_ } | Select-Object -First 1
           }
           if (-not $iscc) { throw "ISCC.exe not found!" }
-          & $iscc "/DAppVersion=4.7.0" "windows_app\installer.iss"
+          & $iscc "/DAppVersion=4.8.0" "windows_app\installer.iss"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Get-Item "windows_app\dist\PCControllerSetup.exe" | Format-List Name, Length
 
@@ -98,7 +98,7 @@ jobs:
           Copy-Item "windows_app\PCController.exe" -Destination $portableStage -Force
           Copy-Item "windows_app\win11_share\*" -Destination $shareDst -Force
           $readmeLines = @(
-            "PC Controller Portable v4.7.0",
+            "PC Controller Portable v4.8.0",
             "==============================",
             "1. Double-click PCController.exe to start immediately (zero installation needed).",
             "2. Windows 11 native Share menu (optional):",
@@ -143,16 +143,16 @@ jobs:
         run: ./gradlew assembleDebug --stacktrace
 
       - name: Rename APK for Release
-        run: cp app/build/outputs/apk/debug/app-debug.apk PCRemote-v4.7.0.apk
+        run: cp app/build/outputs/apk/debug/app-debug.apk PCRemote-v4.8.0.apk
 
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
           name: PCRemote-APK
-          path: PCRemote-v4.7.0.apk
+          path: PCRemote-v4.8.0.apk
 
   release:
-    name: Publish GitHub Release v4.7.0
+    name: Publish GitHub Release v4.8.0
     needs: [ build-windows, build-android ]
     runs-on: ubuntu-latest
     if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master'
@@ -178,32 +178,26 @@ jobs:
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v4.7.0
-          name: "PC Controller v4.7.0 — Ultra-Low-Power Phone Battery Engine (lim x -> 0)"
+          tag_name: v4.8.0
+          name: "PC Controller v4.8.0 — Live 2-Way P:\\Gallery.html Sync"
           body: |
-            ### 🔋 PC Controller v4.7.0 — Near-Zero Idle Battery Architecture (`lim x → 0`)
+            ### 🔄 PC Controller v4.8.0 — Live 2-Way `P:\Gallery.html` ↔ Phone Sync
 
-            #### ⚡ Phone Battery & Radio Overhaul
-            * **5× Fewer Connected Wakeups:** Raised `/api/outbox/wait` long-poll window from `18s` → **`90s`** (`200/hr` → **`40/hr`**) with zero extra delivery latency (`Monitor.PulseAll` still wakes in `<1ms`).
-            * **True 0-Wakeup Idle Parking (`wait()`):** Parks with **0 wakeups/hour** when away from Wi-Fi (previously `60/hr`), unpaired without token (previously `720/hr`), or after `401` revoked token (previously `240/hr`).
-            * **30× Fewer Offline Retries & UDP Broadcasts:** Exponential backoff when PC is asleep/off (`15s → 30s → 60s → 120s → 300s` screen ON, up to **`600s` / 10 min** screen OFF), and rate-limited UDP discovery to once every **10 minutes** (previously every ~80s!).
-            * **Eliminated RSSI Signal Wakeups & Cellular VPN Leak:** Removed `onCapabilitiesChanged()` RSSI wakeups that broke backoff, and removed `TRANSPORT_VPN` from `isLocalNetworkAvailable()` so cellular VPN never drains 4G/5G battery.
-            * **Instant Clean Socket Cancel:** `PcBackgroundService.onDestroy()` and Wi-Fi `onLost()` immediately cancel active HTTP calls and evict pool connections; `DatagramSocket.use {}` eliminates UDP socket descriptor leaks.
-            * **Event-Driven SQLite `PhotoVaultSyncEngine`:**
-              * Replaced 2-minute polling loop with debounced **`ContentObserver`** (`15s` burst debounce) + `30 min` fallback cooldown + charger-connected auto trigger.
-              * **Reuses shared `OkHttpClient` pools** (stopped leaking 2 brand-new clients/thread pools every 2 minutes!).
-              * **Built-in SQLite Tracker (`vault_sync_tracker.db`)** replaces the 4,000-item `SharedPreferences` eviction cap (zero re-hashing of old libraries & zero 120 KB XML rewrites!) with SHA-256 caching so each file is hashed **at most once**.
-              * **Battery & Power-Save Aware:** Automatically pauses background backup under Android Battery Saver or `< 20%` battery when unplugged, defers `> 100 MB` videos until charging, and applies exponential per-item failure backoff (`10m → 30m → 2h → 6h`).
-            * **Safe WakeLocks & Timeouts:** Replaced infinite `readTimeout = 0` / `writeSec = 0` with `90s` safety timeouts, shortened `PARTIAL_WAKE_LOCK` to `5 min`, and dropped deprecated high-power `WIFI_MODE_FULL_HIGH_PERF` on Android 10+ (API 29+).
-            * **UI Polling Hygiene:** `DashboardSheet` pauses its poller (`3s`) immediately when the host activity pauses / screen locks.
+            #### ✨ True 2-Way Gallery (PC ↔ Android)
+            * **Delete on PC → Deletes on Phone:** Hover delete button, Lightbox `Delete` key/button, or multi-select (`Shift+Click`) bulk delete moves PC masters to `.vault/trash/` (or permanent delete checkbox) and queues deletion to your phone.
+              * Items added from PC delete **silently** on Android; Camera/other-app photos on Android 11+ trigger a single **1-tap native system confirmation sheet** (`MediaStore.createDeleteRequest`) batching all pending deletes cleanly.
+            * **Add / Drop / Paste on PC → Adds to Phone:** Click **`+ Add to PC & Phone`**, drag & drop files anywhere onto `P:\Gallery.html`, or press **`Ctrl+V`** to paste clipboard images directly into a chosen album (`From PC` by default). Streams straight to the Vault & pushes to `Pictures/<Album>/` or `Movies/<Album>/` on your phone.
+            * **Zero Echo Loops & Offline Safe:** Newly pushed items are indexed into SQLite `synced_media` with exact MediaStore `_ID` / `SIZE` / `DATE_MODIFIED` + `inFlightIncomingShas` guard before clearing `IS_PENDING = 0`, so `ContentObserver` never re-uploads them back to PC. When `PCController.exe` is closed, `Gallery.html` gracefully falls back to a full offline archive.
+            * **Zero Extra Idle Battery (`lim x → 0`):** Reuses the existing `90s` `/api/outbox/wait` long-poll with monotonic **`vault_ops_version`** tracking — **0 extra idle wakeups**, **0 spin loops** even while deletes await user confirmation on Android 11+.
+            * **Hardened Local Loopback Security:** `/api/vault/local/*` requires both loopback IP (`127.0.0.1` / `::1`) and a random per-PC `X-Vault-Local-Key` stored inside `.vault/catalog.js` (with `Access-Control-Allow-Private-Network: true` for Chrome `file://`).
 
             #### 📦 Downloads (3 Clean Assets Only)
-            1. **`PCControllerSetup.exe`** — All-in-One Windows Installer (`wait=120s` long-poll support + v4.6.1 port 5050 fix).
+            1. **`PCControllerSetup.exe`** — All-in-One Windows Installer.
             2. **`PCController-Portable.zip`** — Portable ZIP bundle.
-            3. **`PCRemote-v4.7.0.apk`** — Ultra-low-power Android app.
+            3. **`PCRemote-v4.8.0.apk`** — Android app (`versionCode 53`).
           files: |
             PCControllerSetup.exe
             PCController-Portable.zip
-            PCRemote-v4.7.0.apk
+            PCRemote-v4.8.0.apk
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

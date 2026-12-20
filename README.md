@@ -1,4 +1,4 @@
-# 🎮 PC Controller (v4.7.0 — Ultra-Low-Power Battery Engine + Obsidian Glass UI + Photo Vault `P:`)
+# 🎮 PC Controller (v4.8.0 — Live 2-Way `P:\Gallery.html` Sync + Ultra-Low-Power Battery Engine)
 
 > Ultra-lightweight, zero-dependency command center to remotely control, monitor, and share files & links seamlessly between your Windows PC and Android phone over Wi-Fi.
 
@@ -20,12 +20,12 @@ Every release ships **only 3 clean packages**:
 2. **`PCController-Portable.zip`** — **Extract & Run Anywhere (~235 KB):**
    * Unzip and run `PCController.exe` directly — zero installation required!
    * Includes optional `Win11-Share\Install-Win11-Share.cmd` (or 1-click **"Enable Win11 Share"** inside the app Control Center) plus automatic in-place portable updates.
-3. **`PCRemote-v4.7.0.apk`** — **Android App:**
+3. **`PCRemote-v4.8.0.apk`** — **Android App:**
    * Material 3 UI, Live Screen Clicker (`2.6x` Magnifier Loupe + Auto-Refresh), Wireless Trackpad, Win+V Pin/Delete & Image Clipboard Sync, **Smart Wi-Fi Photo Vault Auto-Backup to Drive `P:`**, **PC Focus Mode (DND) toggle**, and **true background PC ➔ Phone delivery** (via `/api/outbox/wait` long-poll inside `PcBackgroundService`).
 
 ---
 
-## 🏗️ Architecture (v4.7.0)
+## 🏗️ Architecture (v4.8.0)
 
 ```
 ┌────────────────────────────────────────┐                     Wi-Fi / LAN                     ┌────────────────────────────────────────┐
@@ -44,7 +44,7 @@ Every release ships **only 3 clean packages**:
 ### 📸 Persistent Phone Photos Vault (`P:\`)
 * **1-Click Drive `P:`** inside the Windows app linked to **any folder you choose** (outside the app directory).
 * **Survives Uninstall & Reboots:** Mounted independently via `.vault\mount_vault.vbs` + separate `PhonePhotosVaultDrive` startup entry (plus optional **System-Wide Admin** `DOS Devices` mode). Removing PC Controller **never** deletes your photos or unlinks `P:\`!
-* **Smart Google-Photos Organization:** Master files sorted by real EXIF date into `Timeline\YYYY\YYYY-MM MMM\`, zero-byte NTFS hard links in `Albums\`, `Videos\`, and `Recent\`, SHA-256 deduplication, and an offline darkroom **`P:\Gallery.html`** web gallery.
+* **Smart Google-Photos Organization & Live 2-Way Sync:** Master files sorted by real EXIF date into `Timeline\YYYY\YYYY-MM MMM\`, zero-byte NTFS hard links in `Albums\`, `Videos\`, and `Recent\`, SHA-256 deduplication, and **`P:\Gallery.html`** — offline archive when PC Controller is closed, and live **2-way PC ↔ Phone sync** (add/drop/paste & delete) when running, with zero extra idle phone battery drain.
 
 ---
 
@@ -55,4 +55,4 @@ Every release ships **only 3 clean packages**:
 * **Portable:** Download **`PCController-Portable.zip`**, extract anywhere, and double-click **`PCController.exe`**.
 
 ### 📱 Android Phone
-Download and install **`PCRemote-v4.7.0.apk`** from [**GitHub Releases**](https://github.com/Ayoubvvch/pc-controller/releases) (upgrades seamlessly in-place with preserved signing key).
+Download and install **`PCRemote-v4.8.0.apk`** from [**GitHub Releases**](https://github.com/Ayoubvvch/pc-controller/releases) (upgrades seamlessly in-place with preserved signing key).

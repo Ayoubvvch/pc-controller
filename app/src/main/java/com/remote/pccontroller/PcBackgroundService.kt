@@ -163,6 +163,7 @@ class PcBackgroundService : Service() {
 
     private fun runOutboxLongPollLoop() {
         var lastVersion = 0L
+        var lastVaultOpsVer = 0L
         var consecutiveFailures = 0
         var didVaultSyncOnThisConnect = false
 
@@ -176,6 +177,7 @@ class PcBackgroundService : Service() {
                 val token = PcOutboxSyncEngine.getAuthToken(this)
                 if (token.isNullOrEmpty()) {
                     didVaultSyncOnThisConnect = false
+                    lastVaultOpsVer = 0L
                     updateSubtitleIfChanged("Open app to pair with your PC")
                     sleepIndefinitely()
                     continue
@@ -184,13 +186,14 @@ class PcBackgroundService : Service() {
                 // TRUE ZERO-WAKEUP PARK: wait indefinitely until Wi-Fi / Ethernet returns (NetworkCallback wakes)
                 if (!PcOutboxSyncEngine.isLocalNetworkAvailable(this)) {
                     didVaultSyncOnThisConnect = false
+                    lastVaultOpsVer = 0L
                     updateSubtitleIfChanged("Waiting for Wi-Fi connection...")
                     sleepIndefinitely()
                     continue
                 }
 
                 lastAttemptMs.set(System.currentTimeMillis())
-                val url = "${PcOutboxSyncEngine.getBaseUrl(this)}/api/outbox/wait?version=$lastVersion&wait=$LONG_POLL_WAIT_SEC"
+                val url = "${PcOutboxSyncEngine.getBaseUrl(this)}/api/outbox/wait?version=$lastVersion&vault_ops_ver=$lastVaultOpsVer&wait=$LONG_POLL_WAIT_SEC"
                 val req = Request.Builder().url(url).get().build()
                 val call = longPollClient.newCall(req)
                 activeCall = call
@@ -222,9 +225,16 @@ class PcBackgroundService : Service() {
                         val json = JSONObject(body)
                         val ver = json.optLong("version", lastVersion)
                         lastVersion = ver
+                        val opsVer = json.optLong("vault_ops_version", lastVaultOpsVer)
+                        val vaultOpsPending = json.optInt("vault_ops_pending", 0)
+                        val opsChanged = opsVer != lastVaultOpsVer
+                        lastVaultOpsVer = opsVer
                         val items = json.optJSONArray("items")
                         if (items != null && items.length() > 0) {
                             PcOutboxSyncEngine.processOutboxJsonArray(this, items)
+                        }
+                        if (vaultOpsPending > 0 && opsChanged) {
+                            PhotoVaultSyncEngine.processPendingPcOpsAsync(this)
                         }
                     }
                 }
@@ -234,6 +244,7 @@ class PcBackgroundService : Service() {
                 if (!running.get()) break
                 if (!PcOutboxSyncEngine.isLocalNetworkAvailable(this)) {
                     didVaultSyncOnThisConnect = false
+                    lastVaultOpsVer = 0L
                     updateSubtitleIfChanged("Waiting for Wi-Fi connection...")
                     sleepIndefinitely()
                     continue
@@ -241,6 +252,7 @@ class PcBackgroundService : Service() {
 
                 consecutiveFailures++
                 didVaultSyncOnThisConnect = false
+                lastVaultOpsVer = 0L
 
                 // Rate-limit UDP broadcast discovery: failure #1 or at most once every 10 minutes
                 val now = System.currentTimeMillis()

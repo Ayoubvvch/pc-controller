@@ -244,20 +244,29 @@ namespace PCControllerApp
             }
         }
 
-        public static Dictionary<string, object> WaitAndGetPending(long clientVersion, int waitSeconds)
+        public static Dictionary<string, object> WaitAndGetPending(long clientVersion, long clientOpsVersion, int waitSeconds)
         {
-            // Allow up to 120s long-poll so Android wakes 5x less often with zero extra latency
+            // Allow up to 120s long-poll so Android wakes 5x less often with zero extra latency.
+            // Track vault_ops_version so deletes awaiting Android 11+ user consent never spin-loop.
             int clamped = Math.Max(0, Math.Min(waitSeconds, 120));
             lock (LockObj)
             {
-                if (clamped > 0 && !HasPendingUnsafe() && (clientVersion <= 0 || clientVersion == _version))
+                int pendingOpsNow = PhotoVaultEngine.GetPendingOpsCount();
+                long opsVerNow = PhotoVaultEngine.GetOpsVersion();
+                bool vaultNeedsWake = clientOpsVersion >= 0 && pendingOpsNow > 0 && opsVerNow != clientOpsVersion;
+                if (clamped > 0 && !HasPendingUnsafe() && !vaultNeedsWake &&
+                    (clientVersion <= 0 || clientVersion == _version))
                 {
                     Monitor.Wait(LockObj, clamped * 1000);
+                    pendingOpsNow = PhotoVaultEngine.GetPendingOpsCount();
+                    opsVerNow = PhotoVaultEngine.GetOpsVersion();
                 }
                 Dictionary<string, object> r = new Dictionary<string, object>();
                 r["status"] = "success";
                 r["version"] = _version;
                 r["items"] = GetPendingListUnsafe();
+                r["vault_ops_pending"] = pendingOpsNow;
+                r["vault_ops_version"] = opsVerNow;
                 return r;
             }
         }
@@ -1518,6 +1527,12 @@ namespace PCControllerApp
                             HandleVaultStreamingUpload(ns, headers, headerBuf, bodyStart, alreadyBytes, contentLen, remoteIp);
                             break;
                         }
+                        if (method == "POST" && pathOnly == "/api/vault/local/upload")
+                        {
+                            if (!CheckLocalGalleryAuth(headers, queryStr, remoteIp)) { SendUnauthorized(ns); break; }
+                            HandleVaultLocalStreamingUpload(ns, headers, headerBuf, bodyStart, alreadyBytes, contentLen, remoteIp);
+                            break;
+                        }
 
                         if (contentLen > 16 * 1024 * 1024)
                         {
@@ -1582,6 +1597,22 @@ namespace PCControllerApp
             return AuthManager.IsTokenAuthorized(tok);
         }
 
+        private static bool CheckLocalGalleryAuth(Dictionary<string, string> headers, string queryStr, string remoteIp)
+        {
+            bool isLoopback = remoteIp == "127.0.0.1" || remoteIp == "::1" || remoteIp == "::ffff:127.0.0.1";
+            if (!isLoopback) return false;
+            string expected = Program.Settings != null ? Program.Settings.GetOrCreateVaultLocalKey() : "";
+            if (string.IsNullOrEmpty(expected)) return false;
+            string provided = "";
+            if (headers.ContainsKey("X-Vault-Local-Key")) provided = headers["X-Vault-Local-Key"].Trim();
+            if (string.IsNullOrEmpty(provided))
+            {
+                Dictionary<string, string> q = ParseQuery(queryStr);
+                if (q.ContainsKey("local_key")) provided = q["local_key"].Trim();
+            }
+            return string.Equals(provided, expected, StringComparison.Ordinal);
+        }
+
         private static void ProcessStandardRequest(NetworkStream ns, string method, string path, string queryStr,
             Dictionary<string, string> headers, string bodyText, string remoteIp)
         {
@@ -1635,6 +1666,71 @@ namespace PCControllerApp
                 return;
             }
 
+            // Local loopback Gallery.html 2-way sync endpoints (requires 127.0.0.1 + X-Vault-Local-Key)
+            if (path.StartsWith("/api/vault/local/"))
+            {
+                if (!CheckLocalGalleryAuth(headers, queryStr, remoteIp)) { SendUnauthorized(ns); return; }
+                if (method == "GET" && path == "/api/vault/local/status")
+                {
+                    VaultStats st = PhotoVaultEngine.GetStats();
+                    Dictionary<string, object> r = st.ToApiDict();
+                    r["status"] = "success";
+                    r["online"] = true;
+                    r["pending_ops"] = PhotoVaultEngine.GetPendingOpsCount();
+                    r["trash_count"] = PhotoVaultEngine.GetTrashCount();
+                    r["updated"] = DateTime.Now.ToString("yyyy-MM-dd HH:mm", System.Globalization.CultureInfo.InvariantCulture);
+                    SendJson(ns, 200, r, ser);
+                }
+                else if (method == "GET" && path == "/api/vault/local/catalog")
+                {
+                    SendJson(ns, 200, PhotoVaultEngine.BuildCatalogPayloadDict(PhotoVaultEngine.GetEffectiveVaultPath()), ser);
+                }
+                else if (method == "POST" && path == "/api/vault/local/delete")
+                {
+                    Dictionary<string, object> p = SafeJson(ser, bodyText);
+                    bool permanent = p.ContainsKey("permanent") && Convert.ToBoolean(p["permanent"]);
+                    List<string> ids = new List<string>();
+                    if (p.ContainsKey("ids") && p["ids"] is System.Collections.ArrayList)
+                    {
+                        System.Collections.ArrayList al = (System.Collections.ArrayList)p["ids"];
+                        for (int i = 0; i < al.Count; i++) if (al[i] != null) ids.Add(al[i].ToString());
+                    }
+                    else if (p.ContainsKey("sha256") && p["sha256"] != null)
+                    {
+                        ids.Add(p["sha256"].ToString());
+                    }
+
+                    List<string> deleted = new List<string>();
+                    List<string> failed = new List<string>();
+                    for (int i = 0; i < ids.Count; i++)
+                    {
+                        string err;
+                        VaultMediaEntry rem;
+                        if (PhotoVaultEngine.DeleteBySha256(ids[i], permanent, out err, out rem) && rem != null)
+                            deleted.Add(rem.sha256);
+                        else
+                            failed.Add(ids[i]);
+                    }
+                    Dictionary<string, object> r = MakeStatus("success", string.Format("Deleted {0} item(s)", deleted.Count));
+                    r["deleted"] = deleted;
+                    r["failed"] = failed;
+                    r["pending_ops"] = PhotoVaultEngine.GetPendingOpsCount();
+                    r["trash_count"] = PhotoVaultEngine.GetTrashCount();
+                    SendJson(ns, 200, r, ser);
+                }
+                else if (method == "POST" && path == "/api/vault/local/trash/empty")
+                {
+                    int removed = PhotoVaultEngine.EmptyTrash();
+                    PhotoVaultEngine.FlushCatalogNow();
+                    Dictionary<string, object> r = MakeStatus("success", "Trash emptied");
+                    r["removed"] = removed;
+                    r["trash_count"] = PhotoVaultEngine.GetTrashCount();
+                    SendJson(ns, 200, r, ser);
+                }
+                else SendJson(ns, 404, MakeStatus("error", "Not found"), ser);
+                return;
+            }
+
             if (!CheckAuth(headers, queryStr)) { SendUnauthorized(ns); return; }
 
             if (method == "GET")
@@ -1645,7 +1741,56 @@ namespace PCControllerApp
                 {
                     Dictionary<string, object> vr = PhotoVaultEngine.GetStats().ToApiDict();
                     vr["status"] = "success";
+                    vr["pending_ops"] = PhotoVaultEngine.GetPendingOpsCount();
                     SendJson(ns, 200, vr, ser);
+                }
+                else if (path == "/api/vault/ops")
+                {
+                    List<Dictionary<string, object>> ops = PhotoVaultEngine.GetPendingOpsDicts();
+                    Dictionary<string, object> r = MakeStatus("success", "OK");
+                    r["pending_count"] = ops.Count;
+                    r["ops"] = ops;
+                    SendJson(ns, 200, r, ser);
+                }
+                else if (path == "/api/vault/file")
+                {
+                    string sha = q.ContainsKey("sha256") ? q["sha256"].Trim() : "";
+                    VaultMediaEntry entry = PhotoVaultEngine.GetEntryBySha256(sha);
+                    string full = entry != null ? PhotoVaultEngine.ResolveEntryFullPath(entry) : null;
+                    if (full == null || !File.Exists(full))
+                    {
+                        SendJson(ns, 404, MakeStatus("error", "Vault file not found"), ser);
+                        return;
+                    }
+                    FileInfo fi = new FileInfo(full);
+                    string ext = fi.Extension.ToLowerInvariant();
+                    string mime = "application/octet-stream";
+                    if (ext == ".jpg" || ext == ".jpeg") mime = "image/jpeg";
+                    else if (ext == ".png") mime = "image/png";
+                    else if (ext == ".webp") mime = "image/webp";
+                    else if (ext == ".gif") mime = "image/gif";
+                    else if (ext == ".mp4" || ext == ".m4v") mime = "video/mp4";
+                    else if (ext == ".mov") mime = "video/quicktime";
+                    else if (ext == ".mkv") mime = "video/x-matroska";
+                    else if (ext == ".webm") mime = "video/webm";
+
+                    StringBuilder hdr = new StringBuilder();
+                    hdr.Append("HTTP/1.1 200 OK\r\n");
+                    hdr.Append("Access-Control-Allow-Origin: *\r\n");
+                    hdr.Append("Cache-Control: no-cache\r\n");
+                    hdr.AppendFormat("Content-Type: {0}\r\nContent-Length: {1}\r\n\r\n", mime, fi.Length);
+                    byte[] hb = Encoding.ASCII.GetBytes(hdr.ToString());
+                    ns.Write(hb, 0, hb.Length);
+                    using (FileStream fs = new FileStream(full, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, 262144))
+                    {
+                        byte[] buf = new byte[262144];
+                        int n;
+                        while ((n = fs.Read(buf, 0, buf.Length)) > 0)
+                        {
+                            ns.Write(buf, 0, n);
+                        }
+                    }
+                    ns.Flush();
                 }
                 else if (path == "/api/browse" || path == "/browse") SendJson(ns, 200, FileBrowserEngine.Browse(q.ContainsKey("path") ? q["path"] : ""), ser);
                 else if (path == "/api/files/folder_info" || path == "/api/folder_info") SendJson(ns, 200, FileBrowserEngine.CheckFolderSizeSafe(q.ContainsKey("path") ? q["path"] : ""), ser);
@@ -1659,10 +1804,11 @@ namespace PCControllerApp
                 }
                 else if (path == "/api/outbox/wait")
                 {
-                    long ver = 0; int wait = 20;
+                    long ver = 0; long opsVer = -1; int wait = 20;
                     if (q.ContainsKey("version")) long.TryParse(q["version"], out ver);
+                    if (q.ContainsKey("vault_ops_ver")) long.TryParse(q["vault_ops_ver"], out opsVer);
                     if (q.ContainsKey("wait")) int.TryParse(q["wait"], out wait);
-                    SendJson(ns, 200, OutboxManager.WaitAndGetPending(ver, wait), ser);
+                    SendJson(ns, 200, OutboxManager.WaitAndGetPending(ver, opsVer, wait), ser);
                 }
                 else if (path == "/api/transfers")
                 {
@@ -1948,6 +2094,15 @@ namespace PCControllerApp
                     OutboxManager.Ack(oid, st);
                     SendJson(ns, 200, MakeStatus("success", "Acknowledged"), ser);
                 }
+                else if (path == "/api/vault/ops/ack")
+                {
+                    string opId = GetStr(p, "op_id", "");
+                    string st = GetStr(p, "status", "done");
+                    bool ok = PhotoVaultEngine.AckSyncOp(opId, st);
+                    Dictionary<string, object> r = MakeStatus(ok ? "success" : "not_found", ok ? "Acknowledged" : "Op not found");
+                    r["pending_ops"] = PhotoVaultEngine.GetPendingOpsCount();
+                    SendJson(ns, ok ? 200 : 404, r, ser);
+                }
                 else if (path == "/api/vault/check_hashes")
                 {
                     List<string> candidates = new List<string>();
@@ -2102,6 +2257,88 @@ namespace PCControllerApp
             {
                 if (notify)
                     ToastManager.ShowOrUpdate(new ToastPayload { id = tid, kind = "warning", title = "Transfer Interrupted", subtitle = fi.Name + " (connection closed)", progress = -1, badge = "STOPPED", duration_ms = 3200 });
+            }
+        }
+
+        private static void HandleVaultLocalStreamingUpload(NetworkStream ns, Dictionary<string, string> headers, byte[] initialBuf,
+            int bodyStart, int alreadyBytes, long contentLen, string remoteIp)
+        {
+            if (contentLen <= 0)
+            {
+                SendJson(ns, 400, MakeStatus("error", "Empty upload body"), new JavaScriptSerializer());
+                return;
+            }
+            string rawName = "";
+            if (headers.ContainsKey("X-Filename-B64"))
+            {
+                try { rawName = Encoding.UTF8.GetString(Convert.FromBase64String(headers["X-Filename-B64"])); } catch { }
+            }
+            if (string.IsNullOrWhiteSpace(rawName)) rawName = "pc_upload_" + DateTimeOffset.UtcNow.ToUnixTimeSeconds() + ".jpg";
+            string safeName = Path.GetFileName(rawName.Trim()).Replace("/", "").Replace("\\", "");
+            if (string.IsNullOrEmpty(safeName)) safeName = "pc_upload_" + DateTimeOffset.UtcNow.ToUnixTimeSeconds() + ".jpg";
+
+            string album = "From PC";
+            if (headers.ContainsKey("X-Vault-Album-B64"))
+            {
+                try { string a = Encoding.UTF8.GetString(Convert.FromBase64String(headers["X-Vault-Album-B64"])); if (!string.IsNullOrWhiteSpace(a)) album = a.Trim(); } catch { }
+            }
+            bool isVideoHint = headers.ContainsKey("X-Vault-Media-Type") && headers["X-Vault-Media-Type"].Trim().Equals("video", StringComparison.OrdinalIgnoreCase);
+
+            string tempPath = "";
+            try
+            {
+                tempPath = PhotoVaultEngine.CreateTempPartFile(Path.GetExtension(safeName));
+                string computedSha = "";
+                long received = 0;
+                using (System.Security.Cryptography.SHA256 sha = System.Security.Cryptography.SHA256.Create())
+                using (FileStream fs = new FileStream(tempPath, FileMode.Create, FileAccess.Write, FileShare.None, 262144))
+                {
+                    int firstChunk = (int)Math.Min(alreadyBytes, contentLen);
+                    if (firstChunk > 0)
+                    {
+                        fs.Write(initialBuf, bodyStart, firstChunk);
+                        sha.TransformBlock(initialBuf, bodyStart, firstChunk, null, 0);
+                        received += firstChunk;
+                    }
+                    byte[] buf = new byte[262144];
+                    while (received < contentLen)
+                    {
+                        int toRead = (int)Math.Min(buf.Length, contentLen - received);
+                        int n = ns.Read(buf, 0, toRead);
+                        if (n <= 0) break;
+                        fs.Write(buf, 0, n);
+                        sha.TransformBlock(buf, 0, n, null, 0);
+                        received += n;
+                    }
+                    sha.TransformFinalBlock(new byte[0], 0, 0);
+                    computedSha = PhotoVaultEngine.BytesToHex(sha.Hash);
+                }
+                if (received < contentLen)
+                {
+                    try { if (File.Exists(tempPath)) File.Delete(tempPath); } catch { }
+                    SendJson(ns, 400, MakeStatus("error", "Incomplete upload stream"), new JavaScriptSerializer());
+                    return;
+                }
+                bool wasDup;
+                VaultMediaEntry entry = PhotoVaultEngine.IngestFile(
+                    tempPath, true, safeName, album, computedSha, DateTime.Now, "PC Gallery", isVideoHint, 0, 0, true, out wasDup);
+                if (!wasDup && entry != null)
+                {
+                    PhotoVaultEngine.EnqueueSyncOp("add", entry);
+                }
+                PhotoVaultEngine.FlushCatalogNow();
+
+                Dictionary<string, object> resp = MakeStatus("success", wasDup ? "Already exists in Vault" : "Added to PC Vault & queued to Phone");
+                resp["duplicate"] = wasDup;
+                if (entry != null) resp["item"] = PhotoVaultEngine.BuildCatalogItemDict(entry);
+                resp["pending_ops"] = PhotoVaultEngine.GetPendingOpsCount();
+                SendJson(ns, 200, resp, new JavaScriptSerializer());
+            }
+            catch (Exception ex)
+            {
+                try { if (!string.IsNullOrEmpty(tempPath) && File.Exists(tempPath)) File.Delete(tempPath); } catch { }
+                AppLogger.Info("Vault", "Local upload error: " + ex.Message);
+                SendJson(ns, 500, MakeStatus("error", ex.Message), new JavaScriptSerializer());
             }
         }
 
@@ -2352,8 +2589,9 @@ namespace PCControllerApp
             StringBuilder sb = new StringBuilder();
             sb.AppendFormat("HTTP/1.1 {0} {1}\r\n", code, reason);
             sb.Append("Access-Control-Allow-Origin: *\r\n");
+            sb.Append("Access-Control-Allow-Private-Network: true\r\n");
             sb.Append("Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n");
-            sb.Append("Access-Control-Allow-Headers: Content-Type, X-Filename, X-Filename-B64, X-Auth-Token, X-Play-Loop, Range, X-Vault-Sha256, X-Vault-Album-B64, X-Vault-Date-Taken, X-Vault-Device-B64, X-Vault-Media-Type, X-Vault-Width, X-Vault-Height\r\n");
+            sb.Append("Access-Control-Allow-Headers: Content-Type, X-Filename, X-Filename-B64, X-Auth-Token, X-Play-Loop, Range, X-Vault-Sha256, X-Vault-Album-B64, X-Vault-Date-Taken, X-Vault-Device-B64, X-Vault-Media-Type, X-Vault-Width, X-Vault-Height, X-Vault-Local-Key\r\n");
             sb.Append("Access-Control-Expose-Headers: X-Screen-Bounds, X-Cursor-Pos, X-Screen-Target\r\n");
             if (extraHeaders != null)
             {

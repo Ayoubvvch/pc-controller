@@ -79,6 +79,63 @@ namespace PCControllerApp
         }
     }
 
+    internal sealed class VaultSyncOp
+    {
+        public long seq = 0;
+        public string op_id = "";
+        public string type = ""; // "delete" or "add"
+        public string sha256 = "";
+        public string orig_name = "";
+        public string album = "Camera";
+        public string rel_path = "";
+        public bool is_video = false;
+        public long size_bytes = 0;
+        public string status = "pending"; // "pending", "done", "skipped", "failed"
+        public string created_at = "";
+
+        public Dictionary<string, object> ToDict()
+        {
+            Dictionary<string, object> d = new Dictionary<string, object>();
+            d["seq"] = seq;
+            d["op_id"] = op_id ?? "";
+            d["type"] = type ?? "";
+            d["sha256"] = sha256 ?? "";
+            d["orig_name"] = orig_name ?? "";
+            d["album"] = string.IsNullOrEmpty(album) ? "Camera" : album;
+            d["rel_path"] = rel_path ?? "";
+            d["is_video"] = is_video;
+            d["size_bytes"] = size_bytes;
+            d["status"] = status ?? "pending";
+            d["created_at"] = created_at ?? "";
+            return d;
+        }
+
+        public static VaultSyncOp FromDict(Dictionary<string, object> d)
+        {
+            VaultSyncOp o = new VaultSyncOp();
+            if (d == null) return o;
+            if (d.ContainsKey("seq") && d["seq"] != null) { try { o.seq = Convert.ToInt64(d["seq"]); } catch { } }
+            o.op_id = ReadS(d, "op_id", "");
+            o.type = ReadS(d, "type", "");
+            o.sha256 = ReadS(d, "sha256", "");
+            o.orig_name = ReadS(d, "orig_name", "");
+            o.album = ReadS(d, "album", "Camera");
+            o.rel_path = ReadS(d, "rel_path", "");
+            if (d.ContainsKey("is_video") && d["is_video"] != null) { try { o.is_video = Convert.ToBoolean(d["is_video"]); } catch { } }
+            if (d.ContainsKey("size_bytes") && d["size_bytes"] != null) { try { o.size_bytes = Convert.ToInt64(d["size_bytes"]); } catch { } }
+            o.status = ReadS(d, "status", "pending");
+            o.created_at = ReadS(d, "created_at", "");
+            return o;
+        }
+
+        private static string ReadS(Dictionary<string, object> d, string key, string fallback)
+        {
+            object v;
+            if (d.TryGetValue(key, out v) && v != null) return v.ToString();
+            return fallback;
+        }
+    }
+
     internal sealed class VaultStats
     {
         public bool Enabled = false;
@@ -155,6 +212,10 @@ namespace PCControllerApp
 
         private static readonly object VaultLock = new object();
         private static Dictionary<string, VaultMediaEntry> _indexByHash = new Dictionary<string, VaultMediaEntry>(StringComparer.OrdinalIgnoreCase);
+        private static List<VaultSyncOp> _syncOps = new List<VaultSyncOp>();
+        private static string _loadedOpsVaultPath = "";
+        private static long _nextOpSeq = 1;
+        private static long _opsVersion = 0;
         private static string _loadedVaultPath = "";
         private static bool _galleryDirty = false;
         private static bool _galleryRebuildScheduled = false;
@@ -366,6 +427,8 @@ namespace PCControllerApp
         private static string GetMetaDir(string vaultPath) { return Path.Combine(vaultPath, ".vault"); }
         private static string GetThumbsDir(string vaultPath) { return Path.Combine(vaultPath, ".vault", "thumbs"); }
         private static string GetTempDir(string vaultPath) { return Path.Combine(vaultPath, ".vault", "tmp"); }
+        private static string GetTrashDir(string vaultPath) { return Path.Combine(vaultPath, ".vault", "trash"); }
+        private static string GetOpsFile(string vaultPath) { return Path.Combine(vaultPath, ".vault", "sync_ops.json"); }
         private static string GetIndexFile(string vaultPath) { return Path.Combine(vaultPath, ".vault", "index.json"); }
         private static string GetCatalogJsFile(string vaultPath) { return Path.Combine(vaultPath, ".vault", "catalog.js"); }
         private static string GetConfigFile(string vaultPath) { return Path.Combine(vaultPath, ".vault", "config.json"); }
@@ -566,6 +629,12 @@ namespace PCControllerApp
                     try { Directory.CreateDirectory(vaultPath); } catch { return; }
                 }
                 EnsureIndexLoaded(vaultPath);
+                try
+                {
+                    WriteCatalogJs(vaultPath);
+                    WriteGalleryHtmlShell(vaultPath);
+                }
+                catch { }
                 if (!IsVaultMountedAt(letter, vaultPath))
                 {
                     string err;
@@ -1447,6 +1516,393 @@ namespace PCControllerApp
             }
         }
 
+        private static void EnsureOpsLoadedLocked(string vaultPath)
+        {
+            if (string.Equals(_loadedOpsVaultPath, vaultPath, StringComparison.OrdinalIgnoreCase)) return;
+            _syncOps = new List<VaultSyncOp>();
+            _nextOpSeq = 1;
+            _loadedOpsVaultPath = vaultPath;
+            try
+            {
+                string file = GetOpsFile(vaultPath);
+                if (File.Exists(file))
+                {
+                    string raw = File.ReadAllText(file, Encoding.UTF8);
+                    JavaScriptSerializer ser = new JavaScriptSerializer();
+                    ser.MaxJsonLength = 32 * 1024 * 1024;
+                    List<Dictionary<string, object>> arr = ser.Deserialize<List<Dictionary<string, object>>>(raw);
+                    if (arr != null)
+                    {
+                        for (int i = 0; i < arr.Count; i++)
+                        {
+                            VaultSyncOp op = VaultSyncOp.FromDict(arr[i]);
+                            if (!string.IsNullOrEmpty(op.op_id) && !string.IsNullOrEmpty(op.type))
+                            {
+                                _syncOps.Add(op);
+                                if (op.seq >= _nextOpSeq) _nextOpSeq = op.seq + 1;
+                                if (op.status == "pending" && op.seq > _opsVersion) _opsVersion = op.seq;
+                            }
+                        }
+                    }
+                }
+            }
+            catch { }
+        }
+
+        private static void SaveOpsLocked(string vaultPath)
+        {
+            try
+            {
+                Directory.CreateDirectory(GetMetaDir(vaultPath));
+                // Keep all pending ops plus latest 200 completed ops
+                if (_syncOps.Count > 400)
+                {
+                    List<VaultSyncOp> pending = new List<VaultSyncOp>();
+                    List<VaultSyncOp> finished = new List<VaultSyncOp>();
+                    for (int i = 0; i < _syncOps.Count; i++)
+                    {
+                        if (_syncOps[i].status == "pending") pending.Add(_syncOps[i]);
+                        else finished.Add(_syncOps[i]);
+                    }
+                    int keepDone = Math.Max(0, 200);
+                    if (finished.Count > keepDone) finished.RemoveRange(0, finished.Count - keepDone);
+                    _syncOps.Clear();
+                    _syncOps.AddRange(finished);
+                    _syncOps.AddRange(pending);
+                }
+                List<Dictionary<string, object>> list = new List<Dictionary<string, object>>(_syncOps.Count);
+                for (int i = 0; i < _syncOps.Count; i++) list.Add(_syncOps[i].ToDict());
+                JavaScriptSerializer ser = new JavaScriptSerializer();
+                ser.MaxJsonLength = 32 * 1024 * 1024;
+                string tmp = GetOpsFile(vaultPath) + ".tmp";
+                File.WriteAllText(tmp, ser.Serialize(list), Encoding.UTF8);
+                string dest = GetOpsFile(vaultPath);
+                if (File.Exists(dest)) File.Delete(dest);
+                File.Move(tmp, dest);
+            }
+            catch (Exception ex)
+            {
+                AppLogger.Info("Vault", "Save sync_ops failed: " + ex.Message);
+            }
+        }
+
+        public static VaultSyncOp EnqueueSyncOp(string type, VaultMediaEntry entry)
+        {
+            if (entry == null || string.IsNullOrEmpty(entry.sha256)) return null;
+            string vaultPath = GetEffectiveVaultPath();
+            VaultSyncOp op = new VaultSyncOp();
+            lock (VaultLock)
+            {
+                EnsureOpsLoadedLocked(vaultPath);
+                // Cancel redundant pending opposite ops for the same SHA-256
+                for (int i = _syncOps.Count - 1; i >= 0; i--)
+                {
+                    VaultSyncOp ex = _syncOps[i];
+                    if (ex.status == "pending" && string.Equals(ex.sha256, entry.sha256, StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (type == "delete" && ex.type == "add") _syncOps.RemoveAt(i);
+                        else if (type == "delete" && ex.type == "delete") return ex;
+                        else if (type == "add" && ex.type == "add") return ex;
+                    }
+                }
+                op.seq = _nextOpSeq++;
+                _opsVersion = Math.Max(_opsVersion + 1, op.seq);
+                op.op_id = Guid.NewGuid().ToString("N").Substring(0, 12);
+                op.type = type;
+                op.sha256 = entry.sha256;
+                op.orig_name = entry.orig_name;
+                op.album = string.IsNullOrEmpty(entry.album) ? "From PC" : entry.album;
+                op.rel_path = entry.rel_path;
+                op.is_video = entry.is_video;
+                op.size_bytes = entry.size_bytes;
+                op.status = "pending";
+                op.created_at = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture);
+                _syncOps.Add(op);
+                _opsVersion++;
+                SaveOpsLocked(vaultPath);
+            }
+            OutboxManager.WakeWaiters();
+            RaiseChanged();
+            return op;
+        }
+
+        public static long GetOpsVersion()
+        {
+            string vaultPath = GetEffectiveVaultPath();
+            lock (VaultLock)
+            {
+                EnsureOpsLoadedLocked(vaultPath);
+                return _opsVersion;
+            }
+        }
+
+        public static int GetPendingOpsCount()
+        {
+            string vaultPath = GetEffectiveVaultPath();
+            lock (VaultLock)
+            {
+                EnsureOpsLoadedLocked(vaultPath);
+                int c = 0;
+                for (int i = 0; i < _syncOps.Count; i++) if (_syncOps[i].status == "pending") c++;
+                return c;
+            }
+        }
+
+        public static List<Dictionary<string, object>> GetPendingOpsDicts()
+        {
+            string vaultPath = GetEffectiveVaultPath();
+            List<Dictionary<string, object>> list = new List<Dictionary<string, object>>();
+            lock (VaultLock)
+            {
+                EnsureOpsLoadedLocked(vaultPath);
+                for (int i = 0; i < _syncOps.Count; i++)
+                {
+                    if (_syncOps[i].status == "pending") list.Add(_syncOps[i].ToDict());
+                }
+            }
+            return list;
+        }
+
+        public static bool AckSyncOp(string opId, string status)
+        {
+            if (string.IsNullOrEmpty(opId)) return false;
+            string vaultPath = GetEffectiveVaultPath();
+            bool found = false;
+            lock (VaultLock)
+            {
+                EnsureOpsLoadedLocked(vaultPath);
+                for (int i = 0; i < _syncOps.Count; i++)
+                {
+                    if (_syncOps[i].op_id == opId)
+                    {
+                        _syncOps[i].status = string.IsNullOrEmpty(status) ? "done" : status;
+                        found = true;
+                        break;
+                    }
+                }
+                if (found)
+                {
+                    _opsVersion++;
+                    SaveOpsLocked(vaultPath);
+                }
+            }
+            if (found)
+            {
+                OutboxManager.WakeWaiters();
+                RaiseChanged();
+            }
+            return found;
+        }
+
+        public static VaultMediaEntry GetEntryBySha256(string sha256)
+        {
+            if (string.IsNullOrEmpty(sha256)) return null;
+            string vaultPath = GetEffectiveVaultPath();
+            lock (VaultLock)
+            {
+                EnsureIndexLoadedLocked(vaultPath);
+                VaultMediaEntry exact;
+                if (_indexByHash.TryGetValue(sha256, out exact)) return exact;
+                foreach (KeyValuePair<string, VaultMediaEntry> kv in _indexByHash)
+                {
+                    if (kv.Key.StartsWith(sha256, StringComparison.OrdinalIgnoreCase)) return kv.Value;
+                }
+            }
+            return null;
+        }
+
+        public static string ResolveEntryFullPath(VaultMediaEntry entry)
+        {
+            if (entry == null || string.IsNullOrEmpty(entry.rel_path)) return null;
+            string vaultPath = Path.GetFullPath(GetEffectiveVaultPath()).TrimEnd('\\') + "\\";
+            string full = Path.GetFullPath(Path.Combine(vaultPath, entry.rel_path.Replace('/', '\\')));
+            if (!full.StartsWith(vaultPath, StringComparison.OrdinalIgnoreCase)) return null;
+            return full;
+        }
+
+        public static int GetTrashCount()
+        {
+            try
+            {
+                string trash = GetTrashDir(GetEffectiveVaultPath());
+                if (!Directory.Exists(trash)) return 0;
+                return Directory.GetFiles(trash).Length;
+            }
+            catch { return 0; }
+        }
+
+        public static int EmptyTrash()
+        {
+            int removed = 0;
+            try
+            {
+                string trash = GetTrashDir(GetEffectiveVaultPath());
+                if (!Directory.Exists(trash)) return 0;
+                string[] files = Directory.GetFiles(trash);
+                for (int i = 0; i < files.Length; i++)
+                {
+                    try { File.Delete(files[i]); removed++; } catch { }
+                }
+            }
+            catch { }
+            return removed;
+        }
+
+        public static bool DeleteBySha256(string idOrHash, bool permanent, out string error, out VaultMediaEntry removed)
+        {
+            error = "";
+            removed = null;
+            if (string.IsNullOrWhiteSpace(idOrHash)) { error = "Empty ID"; return false; }
+
+            string vaultPath = GetEffectiveVaultPath();
+            string vaultRoot = Path.GetFullPath(vaultPath).TrimEnd('\\') + "\\";
+            string matchedKey = null;
+
+            lock (VaultLock)
+            {
+                EnsureIndexLoadedLocked(vaultPath);
+                if (_indexByHash.ContainsKey(idOrHash))
+                {
+                    matchedKey = idOrHash;
+                }
+                else
+                {
+                    foreach (KeyValuePair<string, VaultMediaEntry> kv in _indexByHash)
+                    {
+                        if (kv.Key.StartsWith(idOrHash, StringComparison.OrdinalIgnoreCase))
+                        {
+                            matchedKey = kv.Key;
+                            break;
+                        }
+                    }
+                }
+                if (matchedKey == null)
+                {
+                    error = "Item not found in vault index";
+                    return false;
+                }
+                removed = _indexByHash[matchedKey];
+                _indexByHash.Remove(matchedKey);
+                SaveIndexLocked(vaultPath);
+            }
+
+            try
+            {
+                if (!string.IsNullOrEmpty(removed.rel_path))
+                {
+                    string masterFull = Path.GetFullPath(Path.Combine(vaultRoot, removed.rel_path.Replace('/', '\\')));
+                    if (masterFull.StartsWith(vaultRoot, StringComparison.OrdinalIgnoreCase) && File.Exists(masterFull))
+                    {
+                        string fileName = Path.GetFileName(masterFull);
+                        if (permanent)
+                        {
+                            try { File.Delete(masterFull); } catch { }
+                        }
+                        else
+                        {
+                            string trashDir = GetTrashDir(vaultPath);
+                            Directory.CreateDirectory(trashDir);
+                            string destTrash = MakeUniquePath(trashDir, fileName, DateTime.Now.ToString("HHmmss"));
+                            try { File.Move(masterFull, destTrash); }
+                            catch { try { File.Delete(masterFull); } catch { } }
+                        }
+
+                        // Clean up hard links in Albums\, Videos\, and Recent\
+                        string cleanAlbum = SanitizeAlbumName(removed.album);
+                        try
+                        {
+                            string albumLink = Path.Combine(GetAlbumsDir(vaultPath), cleanAlbum, fileName);
+                            if (File.Exists(albumLink)) File.Delete(albumLink);
+                        }
+                        catch { }
+
+                        try
+                        {
+                            string recentLink = Path.Combine(GetRecentDir(vaultPath), fileName);
+                            if (File.Exists(recentLink)) File.Delete(recentLink);
+                        }
+                        catch { }
+
+                        if (removed.is_video)
+                        {
+                            string[] parts = removed.rel_path.Split('/');
+                            if (parts.Length >= 4)
+                            {
+                                try
+                                {
+                                    string videoLink = Path.Combine(GetVideosDir(vaultPath), parts[1], parts[2], fileName);
+                                    if (File.Exists(videoLink)) File.Delete(videoLink);
+                                }
+                                catch { }
+                            }
+                        }
+                    }
+                }
+
+                if (!string.IsNullOrEmpty(removed.thumb_rel))
+                {
+                    try
+                    {
+                        string thumbFull = Path.GetFullPath(Path.Combine(vaultRoot, removed.thumb_rel.Replace('/', '\\')));
+                        if (thumbFull.StartsWith(vaultRoot, StringComparison.OrdinalIgnoreCase) && File.Exists(thumbFull))
+                            File.Delete(thumbFull);
+                    }
+                    catch { }
+                }
+            }
+            catch (Exception ex)
+            {
+                AppLogger.Info("Vault", "File cleanup warning during delete: " + ex.Message);
+            }
+
+            EnqueueSyncOp("delete", removed);
+            WriteCatalogJs(vaultPath);
+            AppLogger.Info("Vault", string.Format("Deleted '{0}' from PC Vault & queued phone deletion", removed.orig_name));
+            return true;
+        }
+
+        public static Dictionary<string, object> BuildCatalogItemDict(VaultMediaEntry e)
+        {
+            Dictionary<string, object> d = new Dictionary<string, object>();
+            d["p"] = e.rel_path;
+            d["t"] = string.IsNullOrEmpty(e.thumb_rel) ? e.rel_path : e.thumb_rel;
+            d["n"] = e.orig_name;
+            d["a"] = string.IsNullOrEmpty(e.album) ? "General" : e.album;
+            d["d"] = e.date_taken;
+            d["s"] = e.size_bytes;
+            d["w"] = e.width;
+            d["h"] = e.height;
+            d["c"] = e.camera;
+            d["dv"] = e.device_name;
+            d["v"] = e.is_video ? 1 : 0;
+            d["id"] = e.sha256.Length >= 10 ? e.sha256.Substring(0, 10) : e.sha256;
+            d["sha"] = e.sha256;
+            return d;
+        }
+
+        public static Dictionary<string, object> BuildCatalogPayloadDict(string vaultPath)
+        {
+            List<VaultMediaEntry> sorted = GetSortedEntriesCopy(vaultPath);
+            List<Dictionary<string, object>> items = new List<Dictionary<string, object>>(sorted.Count);
+            for (int i = 0; i < sorted.Count; i++) items.Add(BuildCatalogItemDict(sorted[i]));
+
+            Dictionary<string, object> payload = new Dictionary<string, object>();
+            payload["letter"] = GetEffectiveDriveLetter();
+            payload["vaultPath"] = vaultPath;
+            payload["updated"] = DateTime.Now.ToString("yyyy-MM-dd HH:mm", CultureInfo.InvariantCulture);
+            payload["apiPort"] = Program.Settings != null ? Program.Settings.port : 5050;
+            payload["localKey"] = Program.Settings != null ? Program.Settings.GetOrCreateVaultLocalKey() : "";
+            payload["pendingOps"] = GetPendingOpsCount();
+            payload["trashCount"] = GetTrashCount();
+            payload["items"] = items;
+            return payload;
+        }
+
+        public static void FlushCatalogNow()
+        {
+            WriteCatalogJs(GetEffectiveVaultPath());
+        }
+
         public static string ComputeSha256(string filePath)
         {
             using (SHA256 sha = SHA256.Create())
@@ -1653,32 +2109,7 @@ namespace PCControllerApp
             try
             {
                 Directory.CreateDirectory(GetMetaDir(vaultPath));
-                List<VaultMediaEntry> sorted = GetSortedEntriesCopy(vaultPath);
-                List<Dictionary<string, object>> items = new List<Dictionary<string, object>>(sorted.Count);
-                for (int i = 0; i < sorted.Count; i++)
-                {
-                    VaultMediaEntry e = sorted[i];
-                    Dictionary<string, object> d = new Dictionary<string, object>();
-                    d["p"] = e.rel_path;
-                    d["t"] = string.IsNullOrEmpty(e.thumb_rel) ? e.rel_path : e.thumb_rel;
-                    d["n"] = e.orig_name;
-                    d["a"] = string.IsNullOrEmpty(e.album) ? "General" : e.album;
-                    d["d"] = e.date_taken;
-                    d["s"] = e.size_bytes;
-                    d["w"] = e.width;
-                    d["h"] = e.height;
-                    d["c"] = e.camera;
-                    d["dv"] = e.device_name;
-                    d["v"] = e.is_video ? 1 : 0;
-                    d["id"] = e.sha256.Length >= 10 ? e.sha256.Substring(0, 10) : e.sha256;
-                    items.Add(d);
-                }
-
-                Dictionary<string, object> payload = new Dictionary<string, object>();
-                payload["letter"] = GetEffectiveDriveLetter();
-                payload["vaultPath"] = vaultPath;
-                payload["updated"] = DateTime.Now.ToString("yyyy-MM-dd HH:mm", CultureInfo.InvariantCulture);
-                payload["items"] = items;
+                Dictionary<string, object> payload = BuildCatalogPayloadDict(vaultPath);
 
                 JavaScriptSerializer ser = new JavaScriptSerializer();
                 ser.MaxJsonLength = 64 * 1024 * 1024;
@@ -1713,91 +2144,151 @@ namespace PCControllerApp
 <head>
 <meta charset=""utf-8"">
 <meta name=""viewport"" content=""width=device-width,initial-scale=1"">
-<title>Phone Photos Vault</title>
+<title>Phone Photos Vault — Live 2-Way Gallery</title>
 <style>
-:root{--bg:#080c14;--surf:#101827;--surf2:#172236;--line:#24334d;--txt:#f1f5f9;--sub:#94a3b8;--mut:#64748b;--acc:#3b82f6;--em:#10b981;--cy:#06b6d4;}
+:root{--bg:#070b13;--surf:#0f1726;--surf2:#162034;--line:#21304b;--txt:#f1f5f9;--sub:#94a3b8;--mut:#64748b;--acc:#3b82f6;--acc2:#2563eb;--em:#10b981;--cy:#22d3ee;--rd:#f43f5e;--am:#f59e0b;--vi:#8b5cf6;}
 *{box-sizing:border-box;margin:0;padding:0;}
 body{background:var(--bg);color:var(--txt);font-family:'Segoe UI',system-ui,-apple-system,sans-serif;min-height:100vh;}
-header{position:sticky;top:0;z-index:20;background:rgba(8,12,20,.88);backdrop-filter:blur(16px);border-bottom:1px solid var(--line);padding:14px 24px;display:flex;flex-wrap:wrap;gap:12px;align-items:center;justify-content:space-between;}
+header{position:sticky;top:0;z-index:30;background:rgba(7,11,19,.9);backdrop-filter:blur(18px);border-bottom:1px solid var(--line);padding:12px 22px;display:flex;flex-wrap:wrap;gap:12px;align-items:center;justify-content:space-between;}
 .brand{display:flex;align-items:center;gap:12px;}
-.badge{background:linear-gradient(135deg,var(--acc),var(--cy));color:#fff;font-weight:800;font-size:15px;width:38px;height:38px;border-radius:11px;display:flex;align-items:center;justify-content:center;box-shadow:0 6px 20px rgba(59,130,246,.35);}
-.brand h1{font-size:18px;font-weight:700;letter-spacing:-.2px;}
-.brand p{font-size:12px;color:var(--sub);}
-.controls{display:flex;flex-wrap:wrap;gap:8px;align-items:center;flex:1;justify-content:flex-end;min-width:260px;}
-input[type=search],select{background:var(--surf);border:1px solid var(--line);color:var(--txt);padding:8px 13px;border-radius:10px;font-size:13px;outline:none;}
-input[type=search]{min-width:210px;flex:0 1 280px;}
-input[type=search]:focus,select:focus{border-color:var(--acc);}
-.chip{background:var(--surf);border:1px solid var(--line);color:var(--sub);padding:7px 14px;border-radius:999px;font-size:12.5px;font-weight:600;cursor:pointer;transition:.15s;}
+.badge{background:linear-gradient(135deg,var(--acc),var(--cy));color:#fff;font-weight:800;font-size:15px;width:40px;height:40px;border-radius:12px;display:flex;align-items:center;justify-content:center;box-shadow:0 6px 22px rgba(59,130,246,.32);}
+.brand h1{font-size:17px;font-weight:700;letter-spacing:-.2px;display:flex;align-items:center;gap:8px;flex-wrap:wrap;}
+.brand p{font-size:12px;color:var(--sub);margin-top:2px;}
+.sync-pill{display:inline-flex;align-items:center;gap:5px;font-size:11px;font-weight:700;padding:3px 9px;border-radius:999px;border:1px solid var(--line);background:var(--surf);color:var(--sub);vertical-align:middle;}
+.sync-pill.live{color:var(--em);border-color:rgba(16,185,129,.45);background:rgba(16,185,129,.12);}
+.sync-pill.pending{color:var(--am);border-color:rgba(245,158,11,.45);background:rgba(245,158,11,.12);cursor:pointer;}
+.controls{display:flex;flex-wrap:wrap;gap:8px;align-items:center;flex:1;justify-content:flex-end;min-width:280px;}
+input[type=search],select,input[type=text]{background:var(--surf);border:1px solid var(--line);color:var(--txt);padding:8px 12px;border-radius:10px;font-size:13px;outline:none;}
+input[type=search]{min-width:190px;flex:0 1 250px;}
+input[type=search]:focus,select:focus,input[type=text]:focus{border-color:var(--acc);}
+.chip{background:var(--surf);border:1px solid var(--line);color:var(--sub);padding:7px 13px;border-radius:999px;font-size:12.5px;font-weight:600;cursor:pointer;transition:.15s;}
 .chip:hover{background:var(--surf2);color:var(--txt);}
 .chip.active{background:var(--acc);border-color:var(--acc);color:#fff;}
-main{max-width:1520px;margin:0 auto;padding:22px 24px 64px;}
-.stats{display:flex;flex-wrap:wrap;gap:10px;margin-bottom:20px;}
-.stat{background:var(--surf);border:1px solid var(--line);padding:9px 14px;border-radius:11px;font-size:12.5px;color:var(--sub);}
+.add-btn{background:linear-gradient(135deg,var(--acc),var(--acc2));border:none;color:#fff;padding:8px 14px;border-radius:10px;font-size:12.5px;font-weight:700;cursor:pointer;display:inline-flex;align-items:center;gap:6px;box-shadow:0 4px 16px rgba(59,130,246,.3);transition:.15s;}
+.add-btn:hover{filter:brightness(1.1);transform:translateY(-1px);}
+.add-btn:disabled{opacity:.42;cursor:not-allowed;transform:none;box-shadow:none;}
+.sel-toggle{background:var(--surf);border:1px solid var(--line);color:var(--txt);padding:8px 12px;border-radius:10px;font-size:12.5px;font-weight:600;cursor:pointer;}
+.sel-toggle.active{border-color:var(--cy);color:var(--cy);background:rgba(34,211,238,.12);}
+main{max-width:1540px;margin:0 auto;padding:20px 22px 100px;}
+.stats{display:flex;flex-wrap:wrap;gap:9px;margin-bottom:20px;align-items:center;}
+.stat{background:var(--surf);border:1px solid var(--line);padding:8px 13px;border-radius:11px;font-size:12.2px;color:var(--sub);}
 .stat b{color:var(--txt);margin-right:4px;}
-.group{margin-bottom:30px;}
-.group-hdr{display:flex;align-items:baseline;gap:10px;margin-bottom:12px;position:sticky;top:67px;z-index:10;background:rgba(8,12,20,.82);backdrop-filter:blur(8px);padding:6px 0;}
-.group-hdr h2{font-size:17px;font-weight:700;}
+.stat.trash-btn{cursor:pointer;border-color:rgba(244,63,94,.3);color:#fda4af;}
+.stat.trash-btn:hover{background:rgba(244,63,94,.12);}
+.group{margin-bottom:28px;}
+.group-hdr{display:flex;align-items:baseline;gap:10px;margin-bottom:11px;position:sticky;top:65px;z-index:10;background:rgba(7,11,19,.86);backdrop-filter:blur(8px);padding:6px 0;}
+.group-hdr h2{font-size:16.5px;font-weight:700;}
 .group-hdr span{font-size:12px;color:var(--mut);}
-.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(178px,1fr));gap:8px;}
-.tile{position:relative;aspect-ratio:1/1;background:var(--surf);border-radius:10px;overflow:hidden;cursor:pointer;border:1px solid rgba(255,255,255,.04);transition:transform .16s ease,border-color .16s ease;}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(182px,1fr));gap:9px;}
+.tile{position:relative;aspect-ratio:1/1;background:var(--surf);border-radius:11px;overflow:hidden;cursor:pointer;border:2px solid rgba(255,255,255,.04);transition:transform .15s ease,border-color .15s ease,box-shadow .15s ease;}
 .tile:hover{transform:translateY(-2px);border-color:rgba(59,130,246,.55);}
+.tile.selected{border-color:var(--cy);box-shadow:0 0 0 3px rgba(34,211,238,.22);transform:scale(.97);}
 .tile img,.tile video{width:100%;height:100%;object-fit:cover;display:block;}
-.vbadge{position:absolute;top:8px;right:8px;background:rgba(0,0,0,.72);color:#fff;font-size:11px;font-weight:700;padding:3px 7px;border-radius:6px;}
-.overlay{position:absolute;left:0;right:0;bottom:0;padding:20px 8px 7px;background:linear-gradient(transparent,rgba(0,0,0,.78));opacity:0;transition:.15s;font-size:11px;color:#e2e8f0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
+.chk{position:absolute;top:8px;left:8px;width:24px;height:24px;border-radius:50%;border:2px solid rgba(255,255,255,.8);background:rgba(8,12,20,.55);display:flex;align-items:center;justify-content:center;color:transparent;font-size:13px;font-weight:800;opacity:0;transition:.14s;z-index:3;}
+.tile:hover .chk,body.select-mode .chk,.tile.selected .chk{opacity:1;}
+.tile.selected .chk{background:var(--cy);border-color:var(--cy);color:#04111c;}
+.del-mini{position:absolute;top:8px;right:8px;width:26px;height:26px;border-radius:8px;border:1px solid rgba(244,63,94,.45);background:rgba(15,23,38,.82);color:#fda4af;font-size:13px;display:flex;align-items:center;justify-content:center;opacity:0;transition:.14s;z-index:3;cursor:pointer;}
+.tile:hover .del-mini{opacity:1;}
+.del-mini:hover{background:var(--rd);color:#fff;border-color:var(--rd);}
+body.offline .chk,body.offline .del-mini{display:none!important;}
+.vbadge{position:absolute;bottom:32px;right:8px;background:rgba(0,0,0,.74);color:#fff;font-size:10.5px;font-weight:700;padding:3px 7px;border-radius:6px;pointer-events:none;}
+.overlay{position:absolute;left:0;right:0;bottom:0;padding:20px 9px 7px;background:linear-gradient(transparent,rgba(0,0,0,.82));opacity:0;transition:.14s;font-size:11px;color:#e2e8f0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;pointer-events:none;}
 .tile:hover .overlay{opacity:1;}
-.empty{text-align:center;padding:80px 20px;color:var(--sub);}
+.empty{text-align:center;padding:84px 20px;color:var(--sub);}
 .empty h2{color:var(--txt);margin-bottom:8px;}
+.sel-bar{position:fixed;left:50%;bottom:22px;transform:translateX(-50%) translateY(120px);z-index:60;background:rgba(15,23,38,.96);backdrop-filter:blur(16px);border:1px solid var(--cy);border-radius:16px;padding:10px 16px;display:flex;align-items:center;gap:12px;box-shadow:0 16px 48px rgba(0,0,0,.6);transition:transform .2s ease;}
+.sel-bar.show{transform:translateX(-50%) translateY(0);}
+.sel-bar .count{font-size:13px;font-weight:700;color:var(--txt);}
+.btn{background:var(--surf2);border:1px solid var(--line);color:var(--txt);padding:7px 12px;border-radius:9px;font-size:12.5px;font-weight:600;cursor:pointer;text-decoration:none;transition:.14s;}
+.btn:hover{border-color:var(--acc);}
+.btn.danger{background:rgba(244,63,94,.18);border-color:rgba(244,63,94,.55);color:#fda4af;}
+.btn.danger:hover{background:var(--rd);color:#fff;border-color:var(--rd);}
 .lb{position:fixed;inset:0;z-index:100;background:rgba(3,6,12,.96);display:none;flex-direction:column;}
 .lb.open{display:flex;}
 .lb-top{display:flex;align-items:center;justify-content:space-between;padding:12px 20px;border-bottom:1px solid var(--line);gap:10px;}
 .lb-top .meta-t{font-size:14px;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
-.lb-btns{display:flex;gap:8px;flex-shrink:0;}
-.btn{background:var(--surf2);border:1px solid var(--line);color:var(--txt);padding:7px 12px;border-radius:8px;font-size:12.5px;font-weight:600;cursor:pointer;text-decoration:none;}
-.btn:hover{border-color:var(--acc);}
+.lb-btns{display:flex;gap:8px;flex-shrink:0;flex-wrap:wrap;}
 .lb-body{flex:1;display:flex;min-height:0;position:relative;}
 .lb-stage{flex:1;display:flex;align-items:center;justify-content:center;padding:16px;position:relative;overflow:hidden;}
 .lb-stage img,.lb-stage video{max-width:100%;max-height:100%;object-fit:contain;border-radius:6px;box-shadow:0 20px 60px rgba(0,0,0,.6);}
-.nav{position:absolute;top:50%;transform:translateY(-50%);width:44px;height:44px;border-radius:50%;border:1px solid var(--line);background:rgba(16,24,39,.75);color:#fff;font-size:20px;cursor:pointer;display:flex;align-items:center;justify-content:center;}
+.nav{position:absolute;top:50%;transform:translateY(-50%);width:44px;height:44px;border-radius:50%;border:1px solid var(--line);background:rgba(16,24,39,.78);color:#fff;font-size:20px;cursor:pointer;display:flex;align-items:center;justify-content:center;}
 .nav:hover{background:var(--acc);border-color:var(--acc);}
 .nav.prev{left:14px;}.nav.next{right:14px;}
-.info{width:290px;background:var(--surf);border-left:1px solid var(--line);padding:18px;overflow-y:auto;display:none;}
+.info{width:292px;background:var(--surf);border-left:1px solid var(--line);padding:18px;overflow-y:auto;display:none;}
 .info.open{display:block;}
 .info h3{font-size:14px;margin-bottom:14px;color:var(--cy);}
 .kv{margin-bottom:12px;}
 .kv label{display:block;font-size:11px;color:var(--mut);text-transform:uppercase;letter-spacing:.4px;margin-bottom:2px;}
 .kv div{font-size:13px;word-break:break-all;}
-@media(max-width:780px){.info{position:fixed;bottom:0;left:0;right:0;width:auto;max-height:46vh;border-left:none;border-top:1px solid var(--line);}.grid{grid-template-columns:repeat(auto-fill,minmax(120px,1fr));}}
+.drop-overlay{position:fixed;inset:0;z-index:120;background:rgba(6,16,32,.88);backdrop-filter:blur(10px);border:3px dashed var(--cy);display:none;align-items:center;justify-content:center;flex-direction:column;gap:12px;text-align:center;pointer-events:none;}
+.drop-overlay.show{display:flex;}
+.drop-overlay h2{font-size:24px;color:#fff;}
+.drop-overlay p{font-size:14px;color:var(--cy);}
+.modal-bg{position:fixed;inset:0;z-index:140;background:rgba(3,6,12,.76);backdrop-filter:blur(6px);display:none;align-items:center;justify-content:center;padding:20px;}
+.modal-bg.open{display:flex;}
+.modal{background:var(--surf);border:1px solid var(--line);border-radius:16px;padding:22px;max-width:440px;width:100%;box-shadow:0 24px 64px rgba(0,0,0,.6);}
+.modal h3{font-size:16.5px;margin-bottom:8px;}
+.modal p{font-size:13px;color:var(--sub);line-height:1.5;margin-bottom:16px;}
+.modal .row{display:flex;gap:8px;justify-content:flex-end;margin-top:16px;}
+.modal input[type=text]{width:100%;margin-top:6px;}
+.toast-wrap{position:fixed;right:20px;bottom:22px;z-index:160;display:flex;flex-direction:column;gap:8px;max-width:360px;}
+.toast{background:rgba(15,23,38,.96);border:1px solid var(--line);border-left:3px solid var(--cy);padding:11px 14px;border-radius:12px;font-size:12.5px;color:var(--txt);box-shadow:0 12px 32px rgba(0,0,0,.45);}
+.toast.ok{border-left-color:var(--em);}
+.toast.err{border-left-color:var(--rd);}
+.upload-hud{position:fixed;left:20px;bottom:22px;z-index:150;width:320px;background:rgba(15,23,38,.96);border:1px solid var(--cy);border-radius:14px;padding:12px 14px;display:none;box-shadow:0 14px 40px rgba(0,0,0,.55);}
+.upload-hud.show{display:block;}
+.upload-hud .uh-t{font-size:12.5px;font-weight:700;margin-bottom:4px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
+.upload-hud .uh-s{font-size:11.5px;color:var(--sub);margin-bottom:8px;}
+.bar{height:6px;background:var(--surf2);border-radius:99px;overflow:hidden;}
+.bar>i{display:block;height:100%;background:linear-gradient(90deg,var(--acc),var(--em));width:0%;transition:width .12s;}
+@media(max-width:780px){.info{position:fixed;bottom:0;left:0;right:0;width:auto;max-height:46vh;border-left:none;border-top:1px solid var(--line);}.grid{grid-template-columns:repeat(auto-fill,minmax(122px,1fr));}}
 </style>
 </head>
-<body>
+<body class=""offline"">
 <header>
   <div class=""brand"">
     <div class=""badge"" id=""driveBadge"">P:</div>
     <div>
-      <h1>Phone Photos Vault</h1>
-      <p id=""subtitle"">Offline local library &bull; Always available without phone</p>
+      <h1>
+        <span>Phone Photos Vault</span>
+        <span class=""sync-pill"" id=""syncPill"">&#9679; Checking...</span>
+        <span class=""sync-pill pending"" id=""pendingPill"" style=""display:none""></span>
+      </h1>
+      <p id=""subtitle"">2-Way Sync with Phone &bull; Drop files or press Ctrl+V to add</p>
     </div>
   </div>
   <div class=""controls"">
-    <input type=""search"" id=""search"" placeholder=""Search filename, album, camera, date..."">
+    <input type=""search"" id=""search"" placeholder=""Search name, album, camera, date..."">
     <select id=""albumSel""><option value="""">All Albums</option></select>
     <select id=""yearSel""><option value="""">All Years</option></select>
     <button class=""chip active"" data-mode=""all"">All</button>
     <button class=""chip"" data-mode=""photos"">Photos</button>
     <button class=""chip"" data-mode=""videos"">Videos</button>
     <button class=""chip"" data-mode=""recent"">Recent 100</button>
+    <button class=""sel-toggle"" id=""btnSelectMode"" title=""Select multiple to delete"">Select</button>
+    <button class=""add-btn"" id=""btnAdd"" disabled>+ Add to PC &amp; Phone</button>
+    <input type=""file"" id=""fileInput"" multiple accept=""image/*,video/*"" style=""display:none"">
   </div>
 </header>
 <main>
   <div class=""stats"" id=""stats""></div>
   <div id=""timeline""></div>
 </main>
+
+<div class=""sel-bar"" id=""selBar"">
+  <span class=""count"" id=""selCount"">0 selected</span>
+  <button class=""btn"" id=""btnSelAll"">Select All</button>
+  <button class=""btn danger"" id=""btnDelSel"">Delete on PC &amp; Phone</button>
+  <button class=""btn"" id=""btnSelClear"">Clear</button>
+</div>
+
 <div class=""lb"" id=""lb"">
   <div class=""lb-top"">
     <div class=""meta-t"" id=""lbTitle""></div>
     <div class=""lb-btns"">
       <button class=""btn"" id=""btnSlide"">Slideshow</button>
       <button class=""btn"" id=""btnInfo"">Info</button>
+      <button class=""btn danger"" id=""btnLbDelete"" style=""display:none"">Delete (PC &amp; Phone)</button>
       <a class=""btn"" id=""btnOpen"" target=""_blank"" rel=""noopener"">Open File</a>
       <button class=""btn"" id=""btnClose"">Close</button>
     </div>
@@ -1811,25 +2302,204 @@ main{max-width:1520px;margin:0 auto;padding:22px 24px 64px;}
     <aside class=""info"" id=""lbInfo""></aside>
   </div>
 </div>
+
+<div class=""drop-overlay"" id=""dropOverlay"">
+  <h2>Drop photos or videos here</h2>
+  <p>Saves into Vault (P:\) and automatically sends them straight to your Android phone!</p>
+</div>
+
+<div class=""modal-bg"" id=""uploadModal"">
+  <div class=""modal"">
+    <h3>Add to PC Vault &amp; Phone</h3>
+    <p id=""uploadModalDesc"">Choose an album folder. Files will be organized in P:\ and pushed straight to your phone.</p>
+    <label style=""font-size:11.5px;color:var(--sub);text-transform:uppercase;font-weight:700;"">Target Album</label>
+    <input type=""text"" id=""uploadAlbumInput"" value=""From PC"" list=""albumDatalist"" placeholder=""e.g. From PC, Camera, Study..."">
+    <datalist id=""albumDatalist""></datalist>
+    <div class=""row"">
+      <button class=""btn"" id=""btnUploadCancel"">Cancel</button>
+      <button class=""add-btn"" id=""btnUploadGo"">Upload &amp; Sync</button>
+    </div>
+  </div>
+</div>
+
+<div class=""modal-bg"" id=""deleteModal"">
+  <div class=""modal"">
+    <h3 id=""delTitle"">Delete from PC &amp; Phone?</h3>
+    <p id=""delDesc"">This moves the file to <b>.vault/trash</b> on PC and queues deletion on your Android phone automatically.</p>
+    <label style=""display:flex;align-items:center;gap:8px;font-size:12.5px;color:var(--sub);cursor:pointer;"">
+      <input type=""checkbox"" id=""delPermCheck""> Permanently delete on PC (skip .vault/trash)
+    </label>
+    <div class=""row"">
+      <button class=""btn"" id=""btnDelCancel"">Cancel</button>
+      <button class=""btn danger"" id=""btnDelConfirm"">Delete on PC &amp; Phone</button>
+    </div>
+  </div>
+</div>
+
+<div class=""upload-hud"" id=""uploadHud"">
+  <div class=""uh-t"" id=""uhTitle"">Uploading...</div>
+  <div class=""uh-s"" id=""uhSub"">0%</div>
+  <div class=""bar""><i id=""uhBar""></i></div>
+</div>
+
+<div class=""toast-wrap"" id=""toastWrap""></div>
+
 <script src="".vault/catalog.js""></script>
 <script>
 (function(){
-  var cat = window.VAULT_CATALOG || {letter:'P',updated:'',items:[]};
+  var cat = window.VAULT_CATALOG || {letter:'P',updated:'',apiPort:5050,localKey:'',pendingOps:0,trashCount:0,items:[]};
   var items = cat.items || [];
-  document.getElementById('driveBadge').textContent = (cat.letter||'P') + ':';
+  var apiPort = cat.apiPort || 5050;
+  var localKey = cat.localKey || '';
+  var apiBase = 'http://127.0.0.1:' + apiPort;
+  var isLive = false, pendingOps = cat.pendingOps || 0, trashCount = cat.trashCount || 0;
   var mode='all', q='', album='', year='', filtered=[], curIdx=0, slideTimer=null;
+  var selectMode = false, selected = {}, lastClickedIdx = -1;
+  var pendingUploadFiles = [], pendingDeleteIds = [];
+  var lastKnownCount = items.length, lastKnownUpdated = cat.updated || '';
   var months=['January','February','March','April','May','June','July','August','September','October','November','December'];
+
+  document.getElementById('driveBadge').textContent = (cat.letter||'P') + ':';
+
   function fmtSize(b){if(!b)return'0 B';if(b>1073741824)return(b/1073741824).toFixed(2)+' GB';if(b>1048576)return(b/1048576).toFixed(1)+' MB';if(b>1024)return(b/1024).toFixed(1)+' KB';return b+' B';}
   function esc(s){return String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/""/g,'&quot;');}
   function enc(p){return p.split('/').map(encodeURIComponent).join('/');}
+  function keyOf(it){return it.sha || it.id || '';}
+  function b64Utf8(str){
+    var bytes = new TextEncoder().encode(str), bin = '';
+    for(var i=0;i<bytes.length;i++) bin += String.fromCharCode(bytes[i]);
+    return btoa(bin);
+  }
+  function toast(msg, kind){
+    var w = document.getElementById('toastWrap');
+    var el = document.createElement('div');
+    el.className = 'toast ' + (kind||'');
+    el.textContent = msg;
+    w.appendChild(el);
+    setTimeout(function(){el.style.opacity='0';el.style.transition='.25s';setTimeout(function(){if(el.parentNode)el.parentNode.removeChild(el);},260);},3800);
+  }
+  function authHeaders(extra){
+    var h = {'X-Vault-Local-Key': localKey};
+    if(extra){Object.keys(extra).forEach(function(k){h[k]=extra[k];});}
+    return h;
+  }
+  function setLiveState(live){
+    isLive = live;
+    document.body.classList.toggle('offline', !live);
+    var pill = document.getElementById('syncPill');
+    var btnAdd = document.getElementById('btnAdd');
+    var btnSel = document.getElementById('btnSelectMode');
+    var lbDel = document.getElementById('btnLbDelete');
+    if(live){
+      pill.className = 'sync-pill live';
+      pill.innerHTML = '&#9679; Live 2-Way Sync';
+      btnAdd.disabled = false;
+      btnSel.style.display = '';
+      lbDel.style.display = '';
+      document.getElementById('subtitle').textContent = 'Connected to PC Controller • Deletes & uploads mirror to your phone automatically';
+    }else{
+      pill.className = 'sync-pill';
+      pill.innerHTML = '&#9679; Offline Archive';
+      btnAdd.disabled = true;
+      btnSel.style.display = 'none';
+      lbDel.style.display = 'none';
+      document.getElementById('subtitle').textContent = 'Read-only offline gallery • Open PC Controller to enable 2-way phone sync';
+    }
+    updatePendingBadge();
+  }
+  function updatePendingBadge(){
+    var pp = document.getElementById('pendingPill');
+    if(isLive && pendingOps > 0){
+      pp.style.display = 'inline-flex';
+      pp.textContent = pendingOps + ' pending → Phone';
+    }else{
+      pp.style.display = 'none';
+    }
+  }
+  function checkLiveServer(allowReload){
+    if(!localKey){setLiveState(false);return;}
+    fetch(apiBase + '/api/vault/local/status', {headers: authHeaders()})
+      .then(function(r){if(!r.ok)throw new Error('HTTP '+r.status);return r.json();})
+      .then(function(d){
+        pendingOps = d.pending_ops || 0;
+        trashCount = d.trash_count || 0;
+        setLiveState(true);
+        if(allowReload && (d.total_count !== lastKnownCount || (d.updated && d.updated !== lastKnownUpdated))){
+          refreshLiveCatalog();
+        }else{
+          renderStatsOnly();
+        }
+      })
+      .catch(function(){setLiveState(false);});
+  }
+  function refreshLiveCatalog(){
+    fetch(apiBase + '/api/vault/local/catalog', {headers: authHeaders()})
+      .then(function(r){if(!r.ok)throw new Error();return r.json();})
+      .then(function(d){
+        cat = d;
+        items = d.items || [];
+        pendingOps = d.pendingOps || 0;
+        trashCount = d.trashCount || 0;
+        lastKnownCount = items.length;
+        lastKnownUpdated = d.updated || '';
+        updatePendingBadge();
+        populateFilters();
+        render();
+      })
+      .catch(function(){});
+  }
+
   function populateFilters(){
     var am={}, ym={};
     items.forEach(function(it){am[it.a]=(am[it.a]||0)+1;var y=(it.d||'').slice(0,4);if(y)ym[y]=(ym[y]||0)+1;});
-    var as=document.getElementById('albumSel');
-    Object.keys(am).sort().forEach(function(k){var o=document.createElement('option');o.value=k;o.textContent=k+' ('+am[k]+')';as.appendChild(o);});
-    var ys=document.getElementById('yearSel');
+    var as=document.getElementById('albumSel'), prevA=as.value;
+    as.innerHTML='<option value="""">All Albums</option>';
+    var dl=document.getElementById('albumDatalist');
+    dl.innerHTML='<option value=""From PC"">';
+    Object.keys(am).sort().forEach(function(k){
+      var o=document.createElement('option');o.value=k;o.textContent=k+' ('+am[k]+')';as.appendChild(o);
+      if(k!=='From PC'){var dlo=document.createElement('option');dlo.value=k;dl.appendChild(dlo);}
+    });
+    if(prevA && am[prevA]) as.value = prevA; else album = '';
+    var ys=document.getElementById('yearSel'), prevY=ys.value;
+    ys.innerHTML='<option value="""">All Years</option>';
     Object.keys(ym).sort().reverse().forEach(function(k){var o=document.createElement('option');o.value=k;o.textContent=k+' ('+ym[k]+')';ys.appendChild(o);});
+    if(prevY && ym[prevY]) ys.value = prevY; else year = '';
   }
+
+  function renderStatsOnly(){
+    var pCnt=0,vCnt=0,totB=0;
+    filtered.forEach(function(it){if(it.v)vCnt++;else pCnt++;totB+=it.s||0;});
+    var html =
+      '<div class=""stat""><b>'+pCnt+'</b>Photos</div>'+
+      '<div class=""stat""><b>'+vCnt+'</b>Videos</div>'+
+      '<div class=""stat""><b>'+fmtSize(totB)+'</b>Stored Offline</div>'+
+      '<div class=""stat""><b>'+esc(cat.updated||'Just now')+'</b>Last Sync</div>';
+    if(isLive && trashCount > 0){
+      html += '<div class=""stat trash-btn"" id=""btnEmptyTrash"" title=""Click to permanently empty .vault/trash""><b>'+trashCount+'</b>in Trash &bull; Empty</div>';
+    }
+    document.getElementById('stats').innerHTML = html;
+    var et = document.getElementById('btnEmptyTrash');
+    if(et){
+      et.onclick = function(){
+        if(!confirm('Permanently delete '+trashCount+' file(s) from .vault/trash on PC?')) return;
+        fetch(apiBase + '/api/vault/local/trash/empty', {method:'POST', headers: authHeaders()})
+          .then(function(r){return r.json();})
+          .then(function(d){trashCount=0;renderStatsOnly();toast('Emptied '+((d&&d.removed)||0)+' file(s) from Trash','ok');})
+          .catch(function(){toast('Failed to empty trash','err');});
+      };
+    }
+  }
+
+  function updateSelBar(){
+    var keys = Object.keys(selected);
+    var bar = document.getElementById('selBar');
+    document.getElementById('selCount').textContent = keys.length + ' selected';
+    bar.classList.toggle('show', isLive && keys.length > 0);
+    document.body.classList.toggle('select-mode', selectMode || keys.length > 0);
+    document.getElementById('btnSelectMode').classList.toggle('active', selectMode);
+  }
+
   function render(){
     var ql=q.toLowerCase();
     filtered=items.filter(function(it){
@@ -1841,16 +2511,13 @@ main{max-width:1520px;margin:0 auto;padding:22px 24px 64px;}
       return true;
     });
     if(mode==='recent')filtered=filtered.slice(0,100);
-    var pCnt=0,vCnt=0,totB=0;filtered.forEach(function(it){if(it.v)vCnt++;else pCnt++;totB+=it.s||0;});
-    document.getElementById('stats').innerHTML=
-      '<div class=""stat""><b>'+pCnt+'</b>Photos</div>'+
-      '<div class=""stat""><b>'+vCnt+'</b>Videos</div>'+
-      '<div class=""stat""><b>'+fmtSize(totB)+'</b>Stored Offline</div>'+
-      '<div class=""stat""><b>'+(cat.updated||'Just now')+'</b>Last Sync</div>';
+    renderStatsOnly();
+    updateSelBar();
+
     var root=document.getElementById('timeline');
     root.innerHTML='';
     if(!filtered.length){
-      root.innerHTML='<div class=""empty""><h2>No matching items yet</h2><p>Connect your phone on Wi-Fi and enable Auto Backup, or drop photos into Inbox\\ and click Rebuild &amp; Organize.</p></div>';
+      root.innerHTML='<div class=""empty""><h2>No matching items yet</h2><p>'+(isLive?'Drag &amp; drop photos/videos anywhere here, or click <b>+ Add to PC &amp; Phone</b>.':'Connect your phone on Wi-Fi or start PC Controller to add/sync items.')+'</p></div>';
       return;
     }
     var groups={},order=[];
@@ -1867,21 +2534,58 @@ main{max-width:1520px;margin:0 auto;padding:22px 24px 64px;}
       sec.innerHTML='<div class=""group-hdr""><h2>'+label+'</h2><span>'+groups[ym].length+' item(s)</span></div>';
       var grid=document.createElement('div');grid.className='grid';
       groups[ym].forEach(function(pair){
-        var it=pair.it, tile=document.createElement('div');tile.className='tile';
+        var it=pair.it, k=keyOf(it);
+        var tile=document.createElement('div');
+        tile.className='tile'+(selected[k]?' selected':'');
         if(it.v){
-          tile.innerHTML='<video muted preload=""metadata"" src=""'+enc(it.p)+'#t=0.5""></video><div class=""vbadge"">&#9654; VIDEO</div><div class=""overlay"">'+esc(it.n)+'</div>';
+          tile.innerHTML='<video muted preload=""metadata"" src=""'+enc(it.p)+'#t=0.5""></video><div class=""vbadge"">&#9654; VIDEO</div>';
         }else{
           var img=document.createElement('img');img.loading='lazy';img.src=enc(it.t||it.p);img.alt=it.n;
           img.onerror=function(){if(img.dataset.fb)return;img.dataset.fb='1';img.src=enc(it.p);};
           tile.appendChild(img);
-          var ov=document.createElement('div');ov.className='overlay';ov.textContent=it.a+' • '+it.n;tile.appendChild(ov);
         }
-        tile.onclick=function(){openLb(pair.idx);};
+        var ov=document.createElement('div');ov.className='overlay';ov.textContent=it.a+' • '+it.n;tile.appendChild(ov);
+
+        var chk=document.createElement('div');chk.className='chk';chk.innerHTML='&#10003;';
+        chk.onclick=function(ev){
+          ev.stopPropagation();
+          toggleSelect(pair.idx, ev.shiftKey);
+        };
+        tile.appendChild(chk);
+
+        var dm=document.createElement('button');dm.className='del-mini';dm.title='Delete on PC & Phone';dm.innerHTML='&#128465;';
+        dm.onclick=function(ev){
+          ev.stopPropagation();
+          openDeleteModal([k], it.n);
+        };
+        tile.appendChild(dm);
+
+        tile.onclick=function(ev){
+          if(selectMode || Object.keys(selected).length > 0){
+            toggleSelect(pair.idx, ev.shiftKey);
+          }else{
+            openLb(pair.idx);
+          }
+        };
         grid.appendChild(tile);
       });
       sec.appendChild(grid);root.appendChild(sec);
     });
   }
+
+  function toggleSelect(idx, isShift){
+    if(!isLive)return;
+    if(isShift && lastClickedIdx >= 0){
+      var lo = Math.min(lastClickedIdx, idx), hi = Math.max(lastClickedIdx, idx);
+      for(var i=lo;i<=hi;i++) selected[keyOf(filtered[i])] = true;
+    }else{
+      var k = keyOf(filtered[idx]);
+      if(selected[k]) delete selected[k]; else selected[k] = true;
+    }
+    lastClickedIdx = idx;
+    render();
+  }
+
   function openLb(idx){
     if(!filtered.length)return;
     curIdx=(idx+filtered.length)%filtered.length;
@@ -1907,6 +2611,161 @@ main{max-width:1520px;margin:0 auto;padding:22px 24px 64px;}
   }
   function closeLb(){stopSlide();document.getElementById('lb').classList.remove('open');document.getElementById('lbMedia').innerHTML='';}
   function stopSlide(){if(slideTimer){clearInterval(slideTimer);slideTimer=null;}document.getElementById('btnSlide').textContent='Slideshow';}
+
+  // Delete workflow
+  function openDeleteModal(ids, singleName){
+    if(!isLive || !ids.length)return;
+    pendingDeleteIds = ids.slice();
+    document.getElementById('delPermCheck').checked = false;
+    document.getElementById('delTitle').textContent = ids.length===1
+      ? ('Delete ""' + (singleName||'this item') + '""?')
+      : ('Delete ' + ids.length + ' items on PC & Phone?');
+    document.getElementById('deleteModal').classList.add('open');
+  }
+  document.getElementById('btnDelCancel').onclick = function(){document.getElementById('deleteModal').classList.remove('open');};
+  document.getElementById('btnDelConfirm').onclick = function(){
+    var ids = pendingDeleteIds.slice();
+    var perm = document.getElementById('delPermCheck').checked;
+    document.getElementById('deleteModal').classList.remove('open');
+    if(!ids.length)return;
+    fetch(apiBase + '/api/vault/local/delete', {
+      method: 'POST',
+      headers: authHeaders({'Content-Type':'application/json'}),
+      body: JSON.stringify({ids: ids, permanent: perm})
+    })
+    .then(function(r){return r.json().then(function(j){return {ok:r.ok,j:j};});})
+    .then(function(res){
+      if(!res.ok){toast((res.j&&res.j.message)||'Delete failed','err');return;}
+      var removedSet = {};
+      (res.j.deleted||[]).forEach(function(h){removedSet[h]=true;removedSet[h.slice(0,10)]=true;});
+      items = items.filter(function(it){return !removedSet[it.sha] && !removedSet[it.id];});
+      selected = {};
+      selectMode = false;
+      pendingOps = res.j.pending_ops || 0;
+      trashCount = res.j.trash_count || 0;
+      lastKnownCount = items.length;
+      updatePendingBadge();
+      if(document.getElementById('lb').classList.contains('open')){
+        if(items.length===0) closeLb();
+        else { render(); if(filtered.length) openLb(Math.min(curIdx, filtered.length-1)); else closeLb(); return; }
+      }
+      populateFilters();
+      render();
+      toast('Deleted '+(res.j.deleted||[]).length+' item(s) on PC & queued phone deletion','ok');
+    })
+    .catch(function(){toast('PC Controller unreachable','err');});
+  };
+
+  // Upload workflow (button + drag&drop + Ctrl+V paste)
+  function promptUploadFiles(fileList){
+    if(!isLive){toast('Start PC Controller to upload & sync to phone','err');return;}
+    var arr = [];
+    for(var i=0;i<fileList.length;i++){
+      var f = fileList[i];
+      if(!f) continue;
+      if((f.type && (f.type.indexOf('image/')===0 || f.type.indexOf('video/')===0)) || /\.(jpg|jpeg|png|webp|gif|bmp|heic|heif|dng|tif|tiff|avif|mp4|mov|mkv|avi|webm|3gp|m4v|wmv|mts|ts)$/i.test(f.name||'')){
+        arr.push(f);
+      }
+    }
+    if(!arr.length){toast('Only image and video files are supported','err');return;}
+    pendingUploadFiles = arr;
+    document.getElementById('uploadModalDesc').textContent = 'Adding ' + arr.length + ' file(s) to PC Vault (P:\\) and syncing straight to your phone.';
+    document.getElementById('uploadModal').classList.add('open');
+  }
+  document.getElementById('btnUploadCancel').onclick = function(){document.getElementById('uploadModal').classList.remove('open');pendingUploadFiles=[];};
+  document.getElementById('btnUploadGo').onclick = function(){
+    var targetAlbum = (document.getElementById('uploadAlbumInput').value || 'From PC').trim();
+    var files = pendingUploadFiles.slice();
+    pendingUploadFiles = [];
+    document.getElementById('uploadModal').classList.remove('open');
+    if(!files.length)return;
+    runSequentialUpload(files, targetAlbum);
+  };
+
+  function runSequentialUpload(files, targetAlbum){
+    var hud = document.getElementById('uploadHud');
+    var uhT = document.getElementById('uhTitle');
+    var uhS = document.getElementById('uhSub');
+    var uhB = document.getElementById('uhBar');
+    hud.classList.add('show');
+    var idx = 0, added = 0, dups = 0;
+
+    function next(){
+      if(idx >= files.length){
+        hud.classList.remove('show');
+        populateFilters();
+        render();
+        updatePendingBadge();
+        toast(added > 0
+          ? ('Added '+added+' item(s) to P:\\ & queued to phone'+(dups?' ('+dups+' duplicate skipped)':''))
+          : ('All '+dups+' file(s) already exist in Vault'), added > 0 ? 'ok' : '');
+        return;
+      }
+      var f = files[idx];
+      var fname = f.name || ('pasted_' + Date.now() + '.png');
+      uhT.textContent = 'Uploading ('+(idx+1)+'/'+files.length+'): ' + fname;
+      uhS.textContent = fmtSize(f.size) + ' • 0%';
+      uhB.style.width = '0%';
+
+      var xhr = new XMLHttpRequest();
+      xhr.open('POST', apiBase + '/api/vault/local/upload', true);
+      xhr.setRequestHeader('X-Vault-Local-Key', localKey);
+      xhr.setRequestHeader('X-Filename-B64', b64Utf8(fname));
+      xhr.setRequestHeader('X-Vault-Album-B64', b64Utf8(targetAlbum));
+      xhr.setRequestHeader('X-Vault-Media-Type', (f.type && f.type.indexOf('video/')===0) ? 'video' : 'image');
+
+      xhr.upload.onprogress = function(ev){
+        if(ev.lengthComputable){
+          var pct = Math.round((ev.loaded * 100) / ev.total);
+          uhB.style.width = pct + '%';
+          uhS.textContent = fmtSize(ev.loaded) + ' / ' + fmtSize(ev.total) + ' • ' + pct + '%';
+        }
+      };
+      xhr.onload = function(){
+        try{
+          var j = JSON.parse(xhr.responseText || '{}');
+          if(xhr.status >= 200 && xhr.status < 300){
+            if(j.duplicate){ dups++; }
+            else if(j.item){
+              items.unshift(j.item);
+              lastKnownCount = items.length;
+              added++;
+            }
+            if(typeof j.pending_ops === 'number') pendingOps = j.pending_ops;
+          }else{
+            toast((j && j.message) || ('Failed: ' + fname), 'err');
+          }
+        }catch(e){ toast('Upload parse error: ' + fname, 'err'); }
+        idx++;
+        next();
+      };
+      xhr.onerror = function(){ toast('Network error uploading ' + fname, 'err'); idx++; next(); };
+      xhr.send(f);
+    }
+    next();
+  }
+
+  // Event wiring
+  document.getElementById('btnAdd').onclick = function(){document.getElementById('fileInput').click();};
+  document.getElementById('fileInput').onchange = function(e){
+    if(e.target.files && e.target.files.length) promptUploadFiles(e.target.files);
+    e.target.value = '';
+  };
+  document.getElementById('btnSelectMode').onclick = function(){
+    if(!isLive)return;
+    selectMode = !selectMode;
+    if(!selectMode) selected = {};
+    updateSelBar();
+    render();
+  };
+  document.getElementById('btnSelAll').onclick = function(){filtered.forEach(function(it){selected[keyOf(it)]=true;});render();};
+  document.getElementById('btnSelClear').onclick = function(){selected={};selectMode=false;render();};
+  document.getElementById('btnDelSel').onclick = function(){openDeleteModal(Object.keys(selected));};
+  document.getElementById('btnLbDelete').onclick = function(){
+    if(!filtered.length)return;
+    var it = filtered[curIdx];
+    openDeleteModal([keyOf(it)], it.n);
+  };
   document.getElementById('btnClose').onclick=closeLb;
   document.getElementById('btnPrev').onclick=function(){openLb(curIdx-1);};
   document.getElementById('btnNext').onclick=function(){openLb(curIdx+1);};
@@ -1917,10 +2776,21 @@ main{max-width:1520px;margin:0 auto;padding:22px 24px 64px;}
     slideTimer=setInterval(function(){openLb(curIdx+1);},3000);
   };
   document.addEventListener('keydown',function(e){
+    if(document.getElementById('uploadModal').classList.contains('open') || document.getElementById('deleteModal').classList.contains('open')){
+      if(e.key==='Escape'){
+        document.getElementById('uploadModal').classList.remove('open');
+        document.getElementById('deleteModal').classList.remove('open');
+      }
+      return;
+    }
     if(!document.getElementById('lb').classList.contains('open'))return;
     if(e.key==='Escape')closeLb();
     if(e.key==='ArrowLeft')openLb(curIdx-1);
     if(e.key==='ArrowRight')openLb(curIdx+1);
+    if(e.key==='Delete' && isLive && filtered.length){
+      var it = filtered[curIdx];
+      openDeleteModal([keyOf(it)], it.n);
+    }
   });
   document.getElementById('search').oninput=function(e){q=e.target.value;render();};
   document.getElementById('albumSel').onchange=function(e){album=e.target.value;render();};
@@ -1931,7 +2801,52 @@ main{max-width:1520px;margin:0 auto;padding:22px 24px 64px;}
       ch.classList.add('active');mode=ch.dataset.mode;render();
     };
   });
-  populateFilters();render();
+
+  // Full-window Drag & Drop
+  var dragDepth = 0;
+  window.addEventListener('dragenter', function(e){
+    if(!isLive)return;
+    if(e.dataTransfer && e.dataTransfer.types && Array.prototype.indexOf.call(e.dataTransfer.types,'Files')>=0){
+      dragDepth++;
+      document.getElementById('dropOverlay').classList.add('show');
+    }
+  });
+  window.addEventListener('dragover', function(e){if(isLive){e.preventDefault();}});
+  window.addEventListener('dragleave', function(){
+    dragDepth = Math.max(0, dragDepth-1);
+    if(dragDepth===0) document.getElementById('dropOverlay').classList.remove('show');
+  });
+  window.addEventListener('drop', function(e){
+    if(!isLive)return;
+    e.preventDefault();
+    dragDepth = 0;
+    document.getElementById('dropOverlay').classList.remove('show');
+    if(e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files.length){
+      promptUploadFiles(e.dataTransfer.files);
+    }
+  });
+
+  // Ctrl+V paste images directly from clipboard
+  window.addEventListener('paste', function(e){
+    if(!isLive || !e.clipboardData || !e.clipboardData.items)return;
+    var tag = (e.target && e.target.tagName) ? e.target.tagName.toLowerCase() : '';
+    if(tag==='input' || tag==='textarea')return;
+    var pasted = [];
+    for(var i=0;i<e.clipboardData.items.length;i++){
+      var it = e.clipboardData.items[i];
+      if(it.kind==='file' && it.type && it.type.indexOf('image/')===0){
+        var blob = it.getAsFile();
+        if(blob) pasted.push(new File([blob], 'pasted_'+Date.now()+'_'+(i+1)+'.png', {type:blob.type}));
+      }
+    }
+    if(pasted.length) promptUploadFiles(pasted);
+  });
+
+  populateFilters();
+  render();
+  checkLiveServer(false);
+  // Light local loopback check only while tab is visible (0 impact when minimized/closed)
+  setInterval(function(){if(!document.hidden) checkLiveServer(true);}, 8000);
 })();
 </script>
 </body>

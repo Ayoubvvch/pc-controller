@@ -137,6 +137,8 @@ object PcOutboxSyncEngine {
         }
     }
 
+    fun getSharedTransferClient(context: Context): OkHttpClient = getTransferClient(context)
+
     fun getSharedControlClient(context: Context): OkHttpClient = getControlClient(context)
 
     fun getSharedUploadClient(context: Context): OkHttpClient {

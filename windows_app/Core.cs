@@ -21,7 +21,7 @@ namespace PCControllerApp
 {
     internal static class AppPaths
     {
-        public const string Version = "4.7.0";
+        public const string Version = "4.8.0";
         public const string RepoOwner = "Ayoubvvch";
         public const string RepoName = "pc-controller";
 
@@ -78,6 +78,7 @@ namespace PCControllerApp
         public bool vault_persist_on_boot = true;
         public int vault_duplicates_skipped = 0;
         public string vault_last_sync = "";
+        public string vault_local_key = "";
 
         private static readonly object FileLock = new object();
 
@@ -118,6 +119,7 @@ namespace PCControllerApp
                             if (d.ContainsKey("vault_persist_on_boot")) s.vault_persist_on_boot = Convert.ToBoolean(d["vault_persist_on_boot"]);
                             if (d.ContainsKey("vault_duplicates_skipped")) s.vault_duplicates_skipped = Convert.ToInt32(d["vault_duplicates_skipped"]);
                             if (d.ContainsKey("vault_last_sync") && d["vault_last_sync"] != null) s.vault_last_sync = d["vault_last_sync"].ToString();
+                            if (d.ContainsKey("vault_local_key") && d["vault_local_key"] != null) s.vault_local_key = d["vault_local_key"].ToString();
                         }
                     }
                 }
@@ -125,7 +127,31 @@ namespace PCControllerApp
             }
             if (s.port <= 0 || s.port > 65535) s.port = 5050;
             if (s.discovery_port <= 0 || s.discovery_port > 65535) s.discovery_port = 5051;
+            if (string.IsNullOrEmpty(s.vault_local_key))
+            {
+                s.vault_local_key = GenerateLocalKey();
+                s.Save();
+            }
             return s;
+        }
+
+        private static string GenerateLocalKey()
+        {
+            byte[] buf = new byte[16];
+            using (RNGCryptoServiceProvider rng = new RNGCryptoServiceProvider()) { rng.GetBytes(buf); }
+            StringBuilder sb = new StringBuilder(32);
+            for (int i = 0; i < buf.Length; i++) sb.Append(buf[i].ToString("x2"));
+            return sb.ToString();
+        }
+
+        public string GetOrCreateVaultLocalKey()
+        {
+            if (string.IsNullOrEmpty(vault_local_key))
+            {
+                vault_local_key = GenerateLocalKey();
+                Save();
+            }
+            return vault_local_key;
         }
 
         public void Save()
@@ -151,6 +177,7 @@ namespace PCControllerApp
                     d["vault_persist_on_boot"] = vault_persist_on_boot;
                     d["vault_duplicates_skipped"] = vault_duplicates_skipped;
                     d["vault_last_sync"] = vault_last_sync ?? "";
+                    d["vault_local_key"] = vault_local_key ?? "";
                     File.WriteAllText(AppPaths.SettingsFile, ser.Serialize(d), Encoding.UTF8);
                 }
                 catch { }

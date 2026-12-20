@@ -38,6 +38,7 @@ import android.widget.ProgressBar
 import android.widget.SeekBar
 import android.widget.TextView
 import android.widget.Toast
+import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.appcompat.widget.SwitchCompat
@@ -230,6 +231,29 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private var activeDeleteConsentBatch: List<PhotoVaultSyncEngine.PendingDeleteItem> = emptyList()
+    private var isDeleteConsentShowing = false
+    private val deleteConsentLauncher = registerForActivityResult(
+        ActivityResultContracts.StartIntentSenderForResult()
+    ) { result ->
+        isDeleteConsentShowing = false
+        val batch = activeDeleteConsentBatch
+        activeDeleteConsentBatch = emptyList()
+        if (batch.isNotEmpty()) {
+            if (result.resultCode == RESULT_OK) {
+                PhotoVaultSyncEngine.onPendingDeletesConfirmed(this, batch)
+                Toast.makeText(this, "🗑️ Removed ${batch.size} item(s) synced from PC Gallery", Toast.LENGTH_SHORT).show()
+            } else {
+                PhotoVaultSyncEngine.onPendingDeletesDeclined(this, batch)
+                Toast.makeText(this, "Skipped phone deletion for ${batch.size} item(s)", Toast.LENGTH_SHORT).show()
+            }
+        }
+        // Prompt next queued item if API 29 processed one at a time
+        if (isForeground) {
+            Handler(Looper.getMainLooper()).postDelayed({ maybePromptPendingVaultDeletes() }, 250)
+        }
+    }
+
     private var pendingApkToInstall: File? = null
     private val installPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
@@ -363,12 +387,17 @@ class MainActivity : AppCompatActivity() {
         super.onNewIntent(intent)
         setIntent(intent)
         handleIncomingShareIntent(intent)
+        if (intent.getBooleanExtra(PhotoVaultSyncEngine.EXTRA_PROMPT_VAULT_DELETES, false)) {
+            intent.removeExtra(PhotoVaultSyncEngine.EXTRA_PROMPT_VAULT_DELETES)
+            maybePromptPendingVaultDeletes()
+        }
     }
 
     override fun onResume() {
         super.onResume()
         isForeground = true
         PcOutboxSyncEngine.setUiHooks(outboxUiHooks)
+        PhotoVaultSyncEngine.setPendingDeletesHook { maybePromptPendingVaultDeletes() }
         if (PcOutboxSyncEngine.consumeHistoryDirty() && messages.none { it.isTransferCard && it.transferState == "running" }) {
             messages.clear()
             loadChatHistory()
@@ -382,11 +411,13 @@ class MainActivity : AppCompatActivity() {
         telemetryHandler.removeCallbacks(telemetryRunnable)
         telemetryHandler.postDelayed(telemetryRunnable, 1200)
         activeDashboardSheet?.setHostPaused(false)
+        maybePromptPendingVaultDeletes()
     }
 
     override fun onPause() {
         super.onPause()
         isForeground = false
+        PhotoVaultSyncEngine.setPendingDeletesHook(null)
         telemetryHandler.removeCallbacks(telemetryRunnable)
         activeDashboardSheet?.setHostPaused(true)
         saveChatHistory()
@@ -395,8 +426,45 @@ class MainActivity : AppCompatActivity() {
     override fun onDestroy() {
         super.onDestroy()
         PcOutboxSyncEngine.setUiHooks(null)
+        PhotoVaultSyncEngine.setPendingDeletesHook(null)
         connectionHandler.removeCallbacks(connectionTimeoutRunnable)
         telemetryHandler.removeCallbacks(telemetryRunnable)
+    }
+
+    private fun maybePromptPendingVaultDeletes() {
+        if (!isForeground || isFinishing || isDestroyed || isDeleteConsentShowing) return
+        val pending = PhotoVaultSyncEngine.filterExistingPendingDeletes(this)
+        if (pending.isEmpty()) return
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                val uris = pending.map { Uri.parse(it.uriStr) }
+                val pi = MediaStore.createDeleteRequest(contentResolver, uris)
+                activeDeleteConsentBatch = pending
+                isDeleteConsentShowing = true
+                deleteConsentLauncher.launch(IntentSenderRequest.Builder(pi.intentSender).build())
+            } else if (Build.VERSION.SDK_INT == Build.VERSION_CODES.Q) {
+                val first = pending.first()
+                var sender: android.content.IntentSender? = null
+                try {
+                    contentResolver.delete(Uri.parse(first.uriStr), null, null)
+                    PhotoVaultSyncEngine.onPendingDeletesConfirmed(this, listOf(first))
+                    Handler(Looper.getMainLooper()).postDelayed({ maybePromptPendingVaultDeletes() }, 150)
+                    return
+                } catch (e: SecurityException) {
+                    if (e is android.app.RecoverableSecurityException) {
+                        sender = e.userAction.actionIntent.intentSender
+                    }
+                }
+                if (sender != null) {
+                    activeDeleteConsentBatch = listOf(first)
+                    isDeleteConsentShowing = true
+                    deleteConsentLauncher.launch(IntentSenderRequest.Builder(sender).build())
+                }
+            }
+        } catch (e: Exception) {
+            isDeleteConsentShowing = false
+            activeDeleteConsentBatch = emptyList()
+        }
     }
 
     override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
