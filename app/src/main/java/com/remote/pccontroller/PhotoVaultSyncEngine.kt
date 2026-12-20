@@ -1,10 +1,20 @@
 package com.remote.pccontroller
 
 import android.Manifest
+import android.content.ContentValues
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
+import android.database.ContentObserver
+import android.database.sqlite.SQLiteDatabase
+import android.database.sqlite.SQLiteOpenHelper
 import android.net.Uri
+import android.os.BatteryManager
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import android.os.PowerManager
 import android.provider.MediaStore
 import android.util.Base64
 import okhttp3.MediaType
@@ -19,21 +29,125 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.IOException
 import java.security.MessageDigest
-import java.util.Collections
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 
 object PhotoVaultSyncEngine {
 
     private const val KEY_VAULT_AUTO_SYNC = "vault_auto_sync_enabled"
     private const val KEY_VAULT_SYNCED_KEYS = "vault_synced_keys_v1"
+    private const val KEY_VAULT_MIGRATED_DB = "vault_migrated_sqlite_v1"
     private const val KEY_VAULT_LAST_COUNT = "vault_last_synced_count"
     private const val KEY_VAULT_LAST_TIME = "vault_last_sync_ts"
     private const val KEY_VAULT_DRIVE_LETTER = "vault_pc_drive_letter"
     private const val KEY_VAULT_LAST_STATUS = "vault_last_status_text"
-    private const val MAX_ITEMS_PER_PASS = 80
-    private const val MAX_TRACKED_KEYS = 4000
-    private const val MIN_AUTO_SYNC_INTERVAL_MS = 120_000L
+
+    private const val MAX_ITEMS_PER_PASS = 60
+    private const val MIN_AUTO_SYNC_INTERVAL_MS = 30 * 60 * 1000L // 30 min fallback (new photos wake via ContentObserver!)
+    private const val MEDIA_OBSERVER_DEBOUNCE_MS = 15_000L
+    private const val LARGE_VIDEO_UNPLUGGED_LIMIT_BYTES = 100L * 1024L * 1024L // 100 MB
+    private const val MIN_UNPLUGGED_BATTERY_PCT = 20
+
+    private class VaultSyncDbHelper(context: Context) :
+        SQLiteOpenHelper(context.applicationContext, "vault_sync_tracker.db", null, 1) {
+
+        override fun onCreate(db: SQLiteDatabase) {
+            db.execSQL(
+                "CREATE TABLE IF NOT EXISTS synced_media (" +
+                    "local_key TEXT PRIMARY KEY, " +
+                    "sha256 TEXT, " +
+                    "synced_at INTEGER)"
+            )
+            db.execSQL(
+                "CREATE TABLE IF NOT EXISTS hash_cache (" +
+                    "local_key TEXT PRIMARY KEY, " +
+                    "sha256 TEXT)"
+            )
+        }
+
+        override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
+            onCreate(db)
+        }
+
+        fun ensureMigratedFromPrefs(context: Context) {
+            val prefs = PcOutboxSyncEngine.prefs(context)
+            if (prefs.getBoolean(KEY_VAULT_MIGRATED_DB, false)) return
+            val raw = prefs.getString(KEY_VAULT_SYNCED_KEYS, "") ?: ""
+            if (raw.isNotEmpty()) {
+                val db = writableDatabase
+                db.beginTransaction()
+                try {
+                    val now = System.currentTimeMillis()
+                    for (line in raw.split('\n')) {
+                        val key = line.trim()
+                        if (key.isNotEmpty()) {
+                            val cv = ContentValues().apply {
+                                put("local_key", key)
+                                put("sha256", "")
+                                put("synced_at", now)
+                            }
+                            db.insertWithOnConflict("synced_media", null, cv, SQLiteDatabase.CONFLICT_IGNORE)
+                        }
+                    }
+                    db.setTransactionSuccessful()
+                } catch (_: Exception) {
+                } finally {
+                    try { db.endTransaction() } catch (_: Exception) {}
+                }
+            }
+            prefs.edit()
+                .putBoolean(KEY_VAULT_MIGRATED_DB, true)
+                .remove(KEY_VAULT_SYNCED_KEYS)
+                .apply()
+        }
+
+        fun isSynced(localKey: String): Boolean {
+            return try {
+                readableDatabase.rawQuery(
+                    "SELECT 1 FROM synced_media WHERE local_key = ? LIMIT 1",
+                    arrayOf(localKey)
+                ).use { it.moveToFirst() }
+            } catch (_: Exception) {
+                false
+            }
+        }
+
+        fun markSynced(localKey: String, sha256: String) {
+            try {
+                val cv = ContentValues().apply {
+                    put("local_key", localKey)
+                    put("sha256", sha256)
+                    put("synced_at", System.currentTimeMillis())
+                }
+                writableDatabase.insertWithOnConflict("synced_media", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+                writableDatabase.delete("hash_cache", "local_key = ?", arrayOf(localKey))
+            } catch (_: Exception) {}
+        }
+
+        fun getCachedHash(localKey: String): String? {
+            return try {
+                readableDatabase.rawQuery(
+                    "SELECT sha256 FROM hash_cache WHERE local_key = ? LIMIT 1",
+                    arrayOf(localKey)
+                ).use { c -> if (c.moveToFirst()) c.getString(0) else null }
+            } catch (_: Exception) {
+                null
+            }
+        }
+
+        fun putCachedHash(localKey: String, sha256: String) {
+            try {
+                val cv = ContentValues().apply {
+                    put("local_key", localKey)
+                    put("sha256", sha256)
+                }
+                writableDatabase.insertWithOnConflict("hash_cache", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+            } catch (_: Exception) {}
+        }
+    }
 
     data class LocalMediaItem(
         val id: Long,
@@ -50,15 +164,42 @@ object PhotoVaultSyncEngine {
     )
 
     private val syncExecutor = Executors.newSingleThreadExecutor()
+    private val mainHandler = Handler(Looper.getMainLooper())
     private val isSyncing = AtomicBoolean(false)
+    private val lastAttemptMs = AtomicLong(0L)
+    private val nextAllowedAutoMs = AtomicLong(0L)
+    private val pcDisabledBackoffStep = AtomicInteger(0)
+    private val failedCounts = ConcurrentHashMap<String, Int>()
+    private val failedRetryAfter = ConcurrentHashMap<String, Long>()
+
     @Volatile
-    private var lastAttemptMs: Long = 0L
+    private var dbHelper: VaultSyncDbHelper? = null
+    @Volatile
+    private var mediaObserver: ContentObserver? = null
+    @Volatile
+    private var observerAppCtx: Context? = null
+    private var pendingObserverRunnable: Runnable? = null
+
+    private fun getDb(context: Context): VaultSyncDbHelper {
+        dbHelper?.let { return it }
+        return synchronized(this) {
+            dbHelper ?: VaultSyncDbHelper(context).also {
+                it.ensureMigratedFromPrefs(context)
+                dbHelper = it
+            }
+        }
+    }
 
     fun isAutoSyncEnabled(context: Context): Boolean =
         PcOutboxSyncEngine.prefs(context).getBoolean(KEY_VAULT_AUTO_SYNC, false)
 
     fun setAutoSyncEnabled(context: Context, enabled: Boolean) {
         PcOutboxSyncEngine.prefs(context).edit().putBoolean(KEY_VAULT_AUTO_SYNC, enabled).apply()
+        if (enabled) {
+            nextAllowedAutoMs.set(0L)
+            pcDisabledBackoffStep.set(0)
+            registerMediaObserver(context)
+        }
     }
 
     fun getLastStatusText(context: Context): String =
@@ -83,7 +224,77 @@ object PhotoVaultSyncEngine {
         }
     }
 
-    fun maybeTriggerAutoSync(context: Context, force: Boolean = false) {
+    fun registerMediaObserver(context: Context) {
+        val appCtx = context.applicationContext
+        if (mediaObserver != null) return
+        try {
+            val obs = object : ContentObserver(mainHandler) {
+                override fun onChange(selfChange: Boolean, uri: Uri?) {
+                    if (!isAutoSyncEnabled(appCtx)) return
+                    if (!PcOutboxSyncEngine.isLocalNetworkAvailable(appCtx)) return
+                    // Debounce burst camera shots into ONE single background check
+                    pendingObserverRunnable?.let { mainHandler.removeCallbacks(it) }
+                    val r = Runnable {
+                        maybeTriggerAutoSync(appCtx, force = false, fromMediaObserver = true)
+                    }
+                    pendingObserverRunnable = r
+                    mainHandler.postDelayed(r, MEDIA_OBSERVER_DEBOUNCE_MS)
+                }
+            }
+            val resolver = appCtx.contentResolver
+            resolver.registerContentObserver(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, true, obs)
+            resolver.registerContentObserver(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, true, obs)
+            mediaObserver = obs
+            observerAppCtx = appCtx
+        } catch (_: Exception) {}
+    }
+
+    fun unregisterMediaObserver(context: Context) {
+        try {
+            pendingObserverRunnable?.let { mainHandler.removeCallbacks(it) }
+            pendingObserverRunnable = null
+            val obs = mediaObserver ?: return
+            (observerAppCtx ?: context.applicationContext).contentResolver.unregisterContentObserver(obs)
+        } catch (_: Exception) {
+        } finally {
+            mediaObserver = null
+            observerAppCtx = null
+        }
+    }
+
+    private fun isCharging(context: Context): Boolean {
+        return try {
+            val sticky = context.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+                ?: return false
+            val status = sticky.getIntExtra(BatteryManager.EXTRA_STATUS, -1)
+            status == BatteryManager.BATTERY_STATUS_CHARGING || status == BatteryManager.BATTERY_STATUS_FULL
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun getBatteryPercent(context: Context): Int {
+        return try {
+            val sticky = context.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+                ?: return 100
+            val level = sticky.getIntExtra(BatteryManager.EXTRA_LEVEL, -1)
+            val scale = sticky.getIntExtra(BatteryManager.EXTRA_SCALE, -1)
+            if (level >= 0 && scale > 0) (level * 100) / scale else 100
+        } catch (_: Exception) {
+            100
+        }
+    }
+
+    private fun isPowerSaveMode(context: Context): Boolean {
+        return try {
+            val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return false
+            pm.isPowerSaveMode
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    fun maybeTriggerAutoSync(context: Context, force: Boolean = false, fromMediaObserver: Boolean = false) {
         val appCtx = context.applicationContext
         if (!force && !isAutoSyncEnabled(appCtx)) return
         if (!hasMediaPermission(appCtx)) {
@@ -94,14 +305,29 @@ object PhotoVaultSyncEngine {
         if (!PcOutboxSyncEngine.isLocalNetworkAvailable(appCtx)) return
 
         val now = System.currentTimeMillis()
-        if (!force && (now - lastAttemptMs) < MIN_AUTO_SYNC_INTERVAL_MS) return
-        if (!isSyncing.compareAndSet(false, true)) return
+        if (!force) {
+            if (isPowerSaveMode(appCtx)) {
+                saveStatus(appCtx, "Paused • Android Battery Saver active")
+                return
+            }
+            val charging = isCharging(appCtx)
+            if (!charging && getBatteryPercent(appCtx) < MIN_UNPLUGGED_BATTERY_PCT) {
+                saveStatus(appCtx, "Paused • Battery below $MIN_UNPLUGGED_BATTERY_PCT% (plug in to resume)")
+                return
+            }
+            if (!fromMediaObserver && now < nextAllowedAutoMs.get()) return
+            if (!fromMediaObserver && (now - lastAttemptMs.get()) < MIN_AUTO_SYNC_INTERVAL_MS) return
+            if (fromMediaObserver && now < nextAllowedAutoMs.get()) return
+        }
 
-        lastAttemptMs = now
+        if (!isSyncing.compareAndSet(false, true)) return
+        lastAttemptMs.set(now)
+
         syncExecutor.execute {
             try {
                 runSyncPass(appCtx, force)
             } catch (e: Exception) {
+                applyUnavailableBackoff()
                 saveStatus(appCtx, "Sync paused: ${e.message ?: "error"}")
             } finally {
                 isSyncing.set(false)
@@ -109,19 +335,31 @@ object PhotoVaultSyncEngine {
         }
     }
 
+    private fun applyUnavailableBackoff() {
+        val step = pcDisabledBackoffStep.getAndIncrement().coerceAtMost(2)
+        val delays = longArrayOf(15 * 60_000L, 30 * 60_000L, 60 * 60_000L)
+        nextAllowedAutoMs.set(System.currentTimeMillis() + delays[step])
+    }
+
     private fun runSyncPass(context: Context, manualTrigger: Boolean) {
-        val ctrlClient = PcOutboxSyncEngine.buildAuthedClient(context, connectSec = 5, readSec = 12, writeSec = 15)
-        val uploadClient = PcOutboxSyncEngine.buildAuthedClient(context, connectSec = 10, readSec = 60, writeSec = 0)
+        // Reuse shared OkHttpClient pools (zero leaked Dispatcher/ConnectionPool threads!)
+        val ctrlClient = PcOutboxSyncEngine.getSharedControlClient(context)
+        val uploadClient = PcOutboxSyncEngine.getSharedUploadClient(context)
         val baseUrl = PcOutboxSyncEngine.getBaseUrl(context)
+        val db = getDb(context)
 
         // 1. Check PC vault status
         val statusReq = Request.Builder().url("$baseUrl/api/vault/status").get().build()
         val vaultStatus = try {
             ctrlClient.newCall(statusReq).execute().use { resp ->
-                if (!resp.isSuccessful || resp.body == null) return
+                if (!resp.isSuccessful || resp.body == null) {
+                    applyUnavailableBackoff()
+                    return
+                }
                 JSONObject(resp.body!!.string())
             }
         } catch (_: Exception) {
+            applyUnavailableBackoff()
             return
         }
 
@@ -132,14 +370,18 @@ object PhotoVaultSyncEngine {
         PcOutboxSyncEngine.prefs(context).edit().putString(KEY_VAULT_DRIVE_LETTER, driveLetter).apply()
 
         if (!pcEnabled && !manualTrigger) {
+            applyUnavailableBackoff()
             saveStatus(context, "Turn ON Drive $driveLetter: inside PC Controller first")
             return
         }
 
-        // 2. Load tracked local keys
-        val syncedKeys = loadSyncedKeys(context)
+        pcDisabledBackoffStep.set(0)
+        nextAllowedAutoMs.set(0L)
+
+        // 2. Collect unsynced media using indexed SQLite table (zero 4000-item eviction!)
+        val chargingNow = isCharging(context)
         val candidates = mutableListOf<LocalMediaItem>()
-        collectMedia(context, isVideo = false, syncedKeys = syncedKeys, outList = candidates, limit = MAX_ITEMS_PER_PASS)
+        collectMedia(context, db, isVideo = false, charging = chargingNow, manual = manualTrigger, outList = candidates, limit = MAX_ITEMS_PER_PASS)
         if (syncVideos && candidates.size < MAX_ITEMS_PER_PASS) {
             val allowVideoPerm = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 context.checkSelfPermission(Manifest.permission.READ_MEDIA_VIDEO) == PackageManager.PERMISSION_GRANTED
@@ -147,7 +389,7 @@ object PhotoVaultSyncEngine {
                 hasMediaPermission(context)
             }
             if (allowVideoPerm) {
-                collectMedia(context, isVideo = true, syncedKeys = syncedKeys, outList = candidates, limit = MAX_ITEMS_PER_PASS - candidates.size)
+                collectMedia(context, db, isVideo = true, charging = chargingNow, manual = manualTrigger, outList = candidates, limit = MAX_ITEMS_PER_PASS - candidates.size)
             }
         }
 
@@ -158,11 +400,13 @@ object PhotoVaultSyncEngine {
 
         saveStatus(context, "Checking ${candidates.size} new item(s)...")
 
-        // 3. Compute SHA-256 for candidate items and deduplicate against PC index in one batch
+        // 3. Reuse cached SHA-256 in SQLite so each file is hashed at most ONCE on NAND
         val hashByItem = mutableListOf<Pair<LocalMediaItem, String>>()
         val hashArray = JSONArray()
         for (item in candidates) {
-            val sha = computeUriSha256(context, item.uri) ?: continue
+            val sha = db.getCachedHash(item.localKey) ?: computeUriSha256(context, item.uri)?.also {
+                db.putCachedHash(item.localKey, it)
+            } ?: continue
             hashByItem.add(Pair(item, sha))
             hashArray.put(sha)
         }
@@ -200,9 +444,12 @@ object PhotoVaultSyncEngine {
         for ((item, sha) in hashByItem) {
             if (!PcOutboxSyncEngine.isLocalNetworkAvailable(context)) break
             if (!manualTrigger && !isAutoSyncEnabled(context)) break
+            if (!manualTrigger && isPowerSaveMode(context)) break
 
             if (existingSet.contains(sha.lowercase())) {
-                syncedKeys.add(item.localKey)
+                db.markSynced(item.localKey, sha)
+                failedCounts.remove(item.localKey)
+                failedRetryAfter.remove(item.localKey)
                 skipped++
                 continue
             }
@@ -210,15 +457,23 @@ object PhotoVaultSyncEngine {
             saveStatus(context, "Backing up ${uploaded + 1}/${hashByItem.size - skipped} -> $driveLetter:\\")
             val ok = uploadItemToVault(context, uploadClient, baseUrl, item, sha, deviceB64)
             if (ok) {
-                syncedKeys.add(item.localKey)
+                db.markSynced(item.localKey, sha)
+                failedCounts.remove(item.localKey)
+                failedRetryAfter.remove(item.localKey)
                 uploaded++
-                if ((uploaded + skipped) % 10 == 0) {
-                    saveSyncedKeys(context, syncedKeys)
+            } else {
+                val tries = (failedCounts[item.localKey] ?: 0) + 1
+                failedCounts[item.localKey] = tries
+                val backoffMs = when {
+                    tries == 1 -> 10 * 60_000L
+                    tries == 2 -> 30 * 60_000L
+                    tries == 3 -> 2 * 60 * 60_000L
+                    else -> 6 * 60 * 60_000L
                 }
+                failedRetryAfter[item.localKey] = System.currentTimeMillis() + backoffMs
             }
         }
 
-        saveSyncedKeys(context, syncedKeys)
         val totalNow = pcTotal + uploaded
         PcOutboxSyncEngine.prefs(context).edit()
             .putInt(KEY_VAULT_LAST_COUNT, totalNow)
@@ -284,12 +539,15 @@ object PhotoVaultSyncEngine {
 
     private fun collectMedia(
         context: Context,
+        db: VaultSyncDbHelper,
         isVideo: Boolean,
-        syncedKeys: Set<String>,
+        charging: Boolean,
+        manual: Boolean,
         outList: MutableList<LocalMediaItem>,
         limit: Int
     ) {
         if (limit <= 0) return
+        val now = System.currentTimeMillis()
         val uri = if (isVideo) MediaStore.Video.Media.EXTERNAL_CONTENT_URI else MediaStore.Images.Media.EXTERNAL_CONTENT_URI
         val projection = mutableListOf(
             MediaStore.MediaColumns._ID,
@@ -328,10 +586,14 @@ object PhotoVaultSyncEngine {
                     if (size <= 0L) continue
                     // Skip giant single videos (> 2 GB) during automatic background sync
                     if (isVideo && size > 2L * 1024L * 1024L * 1024L) continue
+                    // Defer > 100 MB videos when unplugged during auto-sync
+                    if (isVideo && !manual && !charging && size > LARGE_VIDEO_UNPLUGGED_LIMIT_BYTES) continue
 
                     val modSec = if (idxMod >= 0) c.getLong(idxMod) else 0L
                     val localKey = "${if (isVideo) "v" else "i"}_${id}_${size}_$modSec"
-                    if (syncedKeys.contains(localKey)) continue
+                    if (db.isSynced(localKey)) continue
+                    val retryAfter = failedRetryAfter[localKey]
+                    if (!manual && retryAfter != null && now < retryAfter) continue
 
                     val name = if (idxName >= 0) (c.getString(idxName) ?: "media_${id}") else "media_${id}"
                     val album = if (idxBucket >= 0) (c.getString(idxBucket) ?: "Camera") else "Camera"
@@ -383,23 +645,6 @@ object PhotoVaultSyncEngine {
         } catch (_: Exception) {
             null
         }
-    }
-
-    private fun loadSyncedKeys(context: Context): MutableSet<String> {
-        val raw = PcOutboxSyncEngine.prefs(context).getString(KEY_VAULT_SYNCED_KEYS, "") ?: ""
-        val set = Collections.synchronizedSet(LinkedHashSet<String>())
-        if (raw.isNotEmpty()) {
-            raw.split('\n').forEach { if (it.isNotBlank()) set.add(it) }
-        }
-        return set
-    }
-
-    private fun saveSyncedKeys(context: Context, keys: Set<String>) {
-        val list = keys.toList()
-        val trimmed = if (list.size > MAX_TRACKED_KEYS) list.subList(list.size - MAX_TRACKED_KEYS, list.size) else list
-        PcOutboxSyncEngine.prefs(context).edit()
-            .putString(KEY_VAULT_SYNCED_KEYS, trimmed.joinToString("\n"))
-            .apply()
     }
 
     private fun saveStatus(context: Context, text: String) {

@@ -244,6 +244,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private var cachedPcVolume: Int = 50
+    private var activeDashboardSheet: DashboardSheet? = null
     private val hudHandler = Handler(Looper.getMainLooper())
     private var hideHudRunnable: Runnable? = null
 
@@ -380,12 +381,14 @@ class MainActivity : AppCompatActivity() {
         }
         telemetryHandler.removeCallbacks(telemetryRunnable)
         telemetryHandler.postDelayed(telemetryRunnable, 1200)
+        activeDashboardSheet?.setHostPaused(false)
     }
 
     override fun onPause() {
         super.onPause()
         isForeground = false
         telemetryHandler.removeCallbacks(telemetryRunnable)
+        activeDashboardSheet?.setHostPaused(true)
         saveChatHistory()
     }
 
@@ -583,12 +586,14 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun openDashboardSheet() {
-        DashboardSheet(
+        val sheet = DashboardSheet(
             this,
             client,
             { getBaseUrl() },
             { forceNow -> handleVaultSyncRequest(forceNow) }
-        ) { cmd -> sendCommand(cmd) }.show()
+        ) { cmd -> sendCommand(cmd) }
+        activeDashboardSheet = sheet
+        sheet.show()
     }
 
     private fun showScreenshotHubDialog() {

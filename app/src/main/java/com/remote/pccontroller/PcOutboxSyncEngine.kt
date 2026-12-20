@@ -126,18 +126,30 @@ object PcOutboxSyncEngine {
     private var sharedTransferClient: OkHttpClient? = null
     @Volatile
     private var sharedControlClient: OkHttpClient? = null
+    @Volatile
+    private var sharedUploadClient: OkHttpClient? = null
 
     private fun getTransferClient(context: Context): OkHttpClient {
         sharedTransferClient?.let { return it }
         return synchronized(this) {
-            sharedTransferClient ?: buildAuthedClient(context, 15, 0, 0).also { sharedTransferClient = it }
+            // Realistic 90s timeouts prevent dead TCP sockets from pinning WakeLocks indefinitely
+            sharedTransferClient ?: buildAuthedClient(context, 10, 90, 90).also { sharedTransferClient = it }
+        }
+    }
+
+    fun getSharedControlClient(context: Context): OkHttpClient = getControlClient(context)
+
+    fun getSharedUploadClient(context: Context): OkHttpClient {
+        sharedUploadClient?.let { return it }
+        return synchronized(this) {
+            sharedUploadClient ?: buildAuthedClient(context, 10, 60, 90).also { sharedUploadClient = it }
         }
     }
 
     private fun getControlClient(context: Context): OkHttpClient {
         sharedControlClient?.let { return it }
         return synchronized(this) {
-            sharedControlClient ?: buildAuthedClient(context, 6, 15, 15).also { sharedControlClient = it }
+            sharedControlClient ?: buildAuthedClient(context, 5, 15, 15).also { sharedControlClient = it }
         }
     }
 
@@ -175,8 +187,7 @@ object PcOutboxSyncEngine {
                 val net = cm.activeNetwork ?: return false
                 val caps = cm.getNetworkCapabilities(net) ?: return false
                 caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
-                    caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) ||
-                    caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+                    caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
             } else {
                 @Suppress("DEPRECATION")
                 val info = cm.activeNetworkInfo
@@ -191,30 +202,30 @@ object PcOutboxSyncEngine {
         val p = prefs(context)
         var foundIp: String? = null
         try {
-            val udpSocket = DatagramSocket()
-            udpSocket.broadcast = true
-            udpSocket.soTimeout = 1200
-            val sendData = "PC_REMOTE_DISCOVER".toByteArray()
-            udpSocket.send(DatagramPacket(sendData, sendData.size, InetAddress.getByName("255.255.255.255"), 5051))
-            val interfaces = NetworkInterface.getNetworkInterfaces()
-            while (interfaces != null && interfaces.hasMoreElements()) {
-                val ni = interfaces.nextElement()
-                if (ni.isLoopback || !ni.isUp) continue
-                for (ia in ni.interfaceAddresses) {
-                    val bcast = ia.broadcast ?: continue
-                    try {
-                        udpSocket.send(DatagramPacket(sendData, sendData.size, bcast, 5051))
-                    } catch (_: Exception) {}
+            DatagramSocket().use { udpSocket ->
+                udpSocket.broadcast = true
+                udpSocket.soTimeout = 1200
+                val sendData = "PC_REMOTE_DISCOVER".toByteArray()
+                udpSocket.send(DatagramPacket(sendData, sendData.size, InetAddress.getByName("255.255.255.255"), 5051))
+                val interfaces = NetworkInterface.getNetworkInterfaces()
+                while (interfaces != null && interfaces.hasMoreElements()) {
+                    val ni = interfaces.nextElement()
+                    if (ni.isLoopback || !ni.isUp) continue
+                    for (ia in ni.interfaceAddresses) {
+                        val bcast = ia.broadcast ?: continue
+                        try {
+                            udpSocket.send(DatagramPacket(sendData, sendData.size, bcast, 5051))
+                        } catch (_: Exception) {}
+                    }
+                }
+                val buf = ByteArray(1024)
+                val recvPacket = DatagramPacket(buf, buf.size)
+                udpSocket.receive(recvPacket)
+                val respStr = String(recvPacket.data, 0, recvPacket.length)
+                if (respStr.contains("pc-remote-controller") || respStr.contains("ready") || respStr.contains("status")) {
+                    foundIp = recvPacket.address.hostAddress
                 }
             }
-            val buf = ByteArray(1024)
-            val recvPacket = DatagramPacket(buf, buf.size)
-            udpSocket.receive(recvPacket)
-            val respStr = String(recvPacket.data, 0, recvPacket.length)
-            if (respStr.contains("pc-remote-controller") || respStr.contains("ready") || respStr.contains("status")) {
-                foundIp = recvPacket.address.hostAddress
-            }
-            udpSocket.close()
         } catch (_: Exception) {}
 
         if (!foundIp.isNullOrBlank()) {
@@ -778,7 +789,8 @@ object PcOutboxSyncEngine {
         return try {
             val pm = context.applicationContext.getSystemService(Context.POWER_SERVICE) as? PowerManager
             pm?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "PCRemote:OutboxTransfer")?.apply {
-                acquire(15 * 60 * 1000L)
+                setReferenceCounted(false)
+                acquire(5 * 60 * 1000L)
             }
         } catch (_: Exception) {
             null
@@ -786,10 +798,13 @@ object PcOutboxSyncEngine {
     }
 
     private fun acquireWifiLock(context: Context): WifiManager.WifiLock? {
+        // On Android 10+ (API 29+), active TCP handles throughput natively without deprecated high-power WifiLock drain
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) return null
         return try {
             val wm = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
             @Suppress("DEPRECATION")
             wm?.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "PCRemote:OutboxWifi")?.apply {
+                setReferenceCounted(false)
                 acquire()
             }
         } catch (_: Exception) {

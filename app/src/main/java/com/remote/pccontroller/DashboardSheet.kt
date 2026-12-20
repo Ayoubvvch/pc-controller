@@ -30,6 +30,17 @@ class DashboardSheet(
 ) {
     private val handler = Handler(Looper.getMainLooper())
     private var isOpen = false
+    private var isHostPaused = false
+    private var pollerRunnable: Runnable? = null
+
+    fun setHostPaused(paused: Boolean) {
+        isHostPaused = paused
+        val p = pollerRunnable ?: return
+        handler.removeCallbacks(p)
+        if (!paused && isOpen) {
+            handler.post(p)
+        }
+    }
 
     fun show() {
         val dialog = BottomSheetDialog(context)
@@ -221,19 +232,21 @@ class DashboardSheet(
 
         val poller = object : Runnable {
             override fun run() {
-                if (!isOpen) return
+                if (!isOpen || isHostPaused) return
                 fetchOnce()
-                handler.postDelayed(this, 2000)
+                handler.postDelayed(this, 3000)
             }
         }
+        pollerRunnable = poller
 
         isOpen = true
         dialog.setOnDismissListener {
             isOpen = false
+            pollerRunnable = null
             handler.removeCallbacks(poller)
         }
         dialog.show()
-        handler.post(poller)
+        if (!isHostPaused) handler.post(poller)
     }
 
     private fun confirm(title: String, msg: String, onYes: () -> Unit) {

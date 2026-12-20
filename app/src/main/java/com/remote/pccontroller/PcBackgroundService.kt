@@ -5,19 +5,24 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
 import android.os.Build
 import android.os.IBinder
+import android.os.PowerManager
 import androidx.core.app.NotificationCompat
+import okhttp3.Call
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONObject
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 class PcBackgroundService : Service() {
 
@@ -25,6 +30,9 @@ class PcBackgroundService : Service() {
         const val CHANNEL_ID = "pc_remote_bg_channel"
         const val NOTIFICATION_ID = 1001
         private const val ACTION_NUDGE = "com.remote.pccontroller.ACTION_NUDGE_SYNC"
+        private const val LONG_POLL_WAIT_SEC = 90
+        private const val UDP_DISCOVERY_COOLDOWN_MS = 10 * 60 * 1000L
+        private const val SCREEN_ON_RETRY_MIN_AGE_MS = 60 * 1000L
 
         private val isServiceRunning = AtomicBoolean(false)
         @Volatile
@@ -50,35 +58,53 @@ class PcBackgroundService : Service() {
         }
 
         fun nudge() {
-            activeInstance?.wakeSyncLoop()
+            activeInstance?.wakeSyncLoop(resetBackoff = true)
         }
     }
 
     private val running = AtomicBoolean(false)
     private val syncLock = Object()
+    private val wasWifiConnected = AtomicBoolean(false)
+    private val isScreenInteractive = AtomicBoolean(true)
+    private val lastNetworkHandle = AtomicLong(0L)
+    private val lastAttemptMs = AtomicLong(0L)
+    private val lastUdpDiscoveryMs = AtomicLong(0L)
+    private val resetBackoffFlag = AtomicBoolean(false)
+
+    @Volatile
+    private var activeCall: Call? = null
     private var syncThread: Thread? = null
     private var connectivityManager: ConnectivityManager? = null
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
+    private var powerReceiver: BroadcastReceiver? = null
     private var lastSubtitle: String = ""
 
     private val longPollClient: OkHttpClient by lazy {
-        PcOutboxSyncEngine.buildAuthedClient(this, connectSec = 5, readSec = 28, writeSec = 10)
+        PcOutboxSyncEngine.buildAuthedClient(this, connectSec = 5, readSec = LONG_POLL_WAIT_SEC + 25L, writeSec = 10)
     }
 
     override fun onCreate() {
         super.onCreate()
         activeInstance = this
         isServiceRunning.set(true)
+        try {
+            val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
+            isScreenInteractive.set(pm?.isInteractive ?: true)
+        } catch (_: Exception) {}
+        wasWifiConnected.set(PcOutboxSyncEngine.isLocalNetworkAvailable(this))
+
         createNotificationChannel()
         registerWifiCallback()
+        registerPowerReceiver()
+        PhotoVaultSyncEngine.registerMediaObserver(this)
         startSyncWorker()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        val subtitle = if (lastSubtitle.isNotEmpty()) lastSubtitle else "Instant PC -> Phone file & clipboard sync"
+        val subtitle = if (lastSubtitle.isNotEmpty()) lastSubtitle else "Zero-drain background sync ready"
         startForeground(NOTIFICATION_ID, buildNotification(subtitle))
         if (intent?.action == ACTION_NUDGE) {
-            wakeSyncLoop()
+            wakeSyncLoop(resetBackoff = true)
         }
         return START_STICKY
     }
@@ -87,20 +113,31 @@ class PcBackgroundService : Service() {
         running.set(false)
         isServiceRunning.set(false)
         activeInstance = null
-        wakeSyncLoop()
+        cancelActiveCall()
+        try { longPollClient.dispatcher.cancelAll() } catch (_: Exception) {}
+        try { longPollClient.connectionPool.evictAll() } catch (_: Exception) {}
+        wakeSyncLoop(resetBackoff = false)
         unregisterWifiCallback()
-        try {
-            syncThread?.interrupt()
-        } catch (_: Exception) {}
+        unregisterPowerReceiver()
+        PhotoVaultSyncEngine.unregisterMediaObserver(this)
+        try { syncThread?.interrupt() } catch (_: Exception) {}
         super.onDestroy()
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
-    fun wakeSyncLoop() {
+    fun wakeSyncLoop(resetBackoff: Boolean = false) {
+        if (resetBackoff) {
+            resetBackoffFlag.set(true)
+        }
         synchronized(syncLock) {
             syncLock.notifyAll()
         }
+    }
+
+    private fun cancelActiveCall() {
+        try { activeCall?.cancel() } catch (_: Exception) {}
+        activeCall = null
     }
 
     private fun startSyncWorker() {
@@ -113,44 +150,73 @@ class PcBackgroundService : Service() {
         }
     }
 
+    private fun computeBackoffMs(failures: Int): Long {
+        val screenOn = isScreenInteractive.get()
+        val steps = if (screenOn) {
+            longArrayOf(15_000L, 30_000L, 60_000L, 120_000L, 300_000L)
+        } else {
+            longArrayOf(30_000L, 60_000L, 120_000L, 300_000L, 600_000L)
+        }
+        val idx = (failures - 1).coerceIn(0, steps.lastIndex)
+        return steps[idx]
+    }
+
     private fun runOutboxLongPollLoop() {
         var lastVersion = 0L
         var consecutiveFailures = 0
+        var didVaultSyncOnThisConnect = false
 
         while (running.get()) {
             try {
+                if (resetBackoffFlag.getAndSet(false)) {
+                    consecutiveFailures = 0
+                }
+
+                // TRUE ZERO-WAKEUP PARK: wait indefinitely until paired (MainActivity calls nudge())
                 val token = PcOutboxSyncEngine.getAuthToken(this)
                 if (token.isNullOrEmpty()) {
+                    didVaultSyncOnThisConnect = false
                     updateSubtitleIfChanged("Open app to pair with your PC")
-                    sleepInterruptible(5000L)
+                    sleepIndefinitely()
                     continue
                 }
 
+                // TRUE ZERO-WAKEUP PARK: wait indefinitely until Wi-Fi / Ethernet returns (NetworkCallback wakes)
                 if (!PcOutboxSyncEngine.isLocalNetworkAvailable(this)) {
+                    didVaultSyncOnThisConnect = false
                     updateSubtitleIfChanged("Waiting for Wi-Fi connection...")
-                    sleepInterruptible(60000L)
+                    sleepIndefinitely()
                     continue
                 }
 
-                val url = "${PcOutboxSyncEngine.getBaseUrl(this)}/api/outbox/wait?version=$lastVersion&wait=18"
+                lastAttemptMs.set(System.currentTimeMillis())
+                val url = "${PcOutboxSyncEngine.getBaseUrl(this)}/api/outbox/wait?version=$lastVersion&wait=$LONG_POLL_WAIT_SEC"
                 val req = Request.Builder().url(url).get().build()
+                val call = longPollClient.newCall(req)
+                activeCall = call
 
-                longPollClient.newCall(req).execute().use { resp ->
+                call.execute().use { resp ->
                     if (resp.code == 401) {
+                        didVaultSyncOnThisConnect = false
                         updateSubtitleIfChanged("Device unpaired • Open app to pair")
-                        sleepInterruptible(15000L)
+                        sleepIndefinitely()
                         return@use
                     }
                     if (!resp.isSuccessful) {
                         consecutiveFailures++
-                        sleepInterruptible(minOf(15000L, 3000L * consecutiveFailures))
+                        sleepInterruptible(computeBackoffMs(consecutiveFailures))
                         return@use
                     }
 
                     val body = resp.body?.string() ?: ""
                     consecutiveFailures = 0
-                    updateSubtitleIfChanged("Connected on LAN • Instant background receive")
-                    PhotoVaultSyncEngine.maybeTriggerAutoSync(this, force = false)
+                    updateSubtitleIfChanged("Connected • Low-power instant receive")
+
+                    // Check PhotoVault only once per connect session (normal triggers use ContentObserver / charging)
+                    if (!didVaultSyncOnThisConnect) {
+                        didVaultSyncOnThisConnect = true
+                        PhotoVaultSyncEngine.maybeTriggerAutoSync(this, force = false)
+                    }
 
                     if (body.isNotEmpty()) {
                         val json = JSONObject(body)
@@ -165,8 +231,22 @@ class PcBackgroundService : Service() {
             } catch (_: InterruptedException) {
                 if (!running.get()) break
             } catch (_: Exception) {
+                if (!running.get()) break
+                if (!PcOutboxSyncEngine.isLocalNetworkAvailable(this)) {
+                    didVaultSyncOnThisConnect = false
+                    updateSubtitleIfChanged("Waiting for Wi-Fi connection...")
+                    sleepIndefinitely()
+                    continue
+                }
+
                 consecutiveFailures++
-                if (consecutiveFailures == 1 || consecutiveFailures % 4 == 0) {
+                didVaultSyncOnThisConnect = false
+
+                // Rate-limit UDP broadcast discovery: failure #1 or at most once every 10 minutes
+                val now = System.currentTimeMillis()
+                val lastUdp = lastUdpDiscoveryMs.get()
+                if (consecutiveFailures == 1 || (now - lastUdp) >= UDP_DISCOVERY_COOLDOWN_MS) {
+                    lastUdpDiscoveryMs.set(now)
                     val prevIp = PcOutboxSyncEngine.prefs(this).getString("pc_ip", "")
                     val found = PcOutboxSyncEngine.discoverPcIpUdp(this)
                     if (!found.isNullOrEmpty() && found != prevIp) {
@@ -174,17 +254,30 @@ class PcBackgroundService : Service() {
                         continue
                     }
                 }
+
                 if (consecutiveFailures >= 2) {
-                    updateSubtitleIfChanged("Waiting for PC on Wi-Fi...")
+                    updateSubtitleIfChanged("PC offline • Low-power standby")
                 }
-                sleepInterruptible(minOf(15000L, 3000L * consecutiveFailures))
+                sleepInterruptible(computeBackoffMs(consecutiveFailures))
+            } finally {
+                activeCall = null
             }
         }
     }
 
-    private fun sleepInterruptible(ms: Long) {
+    private fun sleepIndefinitely() {
         synchronized(syncLock) {
-            if (!running.get()) return
+            if (!running.get() || resetBackoffFlag.get()) return
+            try {
+                syncLock.wait()
+            } catch (_: InterruptedException) {}
+        }
+    }
+
+    private fun sleepInterruptible(ms: Long) {
+        if (ms <= 0L) return
+        synchronized(syncLock) {
+            if (!running.get() || resetBackoffFlag.get()) return
             try {
                 syncLock.wait(ms)
             } catch (_: InterruptedException) {}
@@ -197,18 +290,31 @@ class PcBackgroundService : Service() {
             connectivityManager = cm
             val cb = object : ConnectivityManager.NetworkCallback() {
                 override fun onAvailable(network: Network) {
-                    wakeSyncLoop()
-                }
-
-                override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
-                    if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) {
-                        wakeSyncLoop()
+                    val handle = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) network.networkHandle else network.hashCode().toLong()
+                    val wasConnected = wasWifiConnected.getAndSet(true)
+                    val prevHandle = lastNetworkHandle.getAndSet(handle)
+                    // Wake ONLY when transitioning from offline -> Wi-Fi or switching to a different Wi-Fi network
+                    if (!wasConnected || handle != prevHandle) {
+                        lastUdpDiscoveryMs.set(0L)
+                        wakeSyncLoop(resetBackoff = true)
                     }
                 }
+
+                override fun onLost(network: Network) {
+                    val stillLocal = PcOutboxSyncEngine.isLocalNetworkAvailable(this@PcBackgroundService)
+                    if (!stillLocal) {
+                        wasWifiConnected.set(false)
+                        lastNetworkHandle.set(0L)
+                        cancelActiveCall()
+                        updateSubtitleIfChanged("Waiting for Wi-Fi connection...")
+                    }
+                }
+                // Intentionally NO onCapabilitiesChanged() wakeups — avoids RSSI signal fluctuations breaking backoff!
             }
             networkCallback = cb
             val req = NetworkRequest.Builder()
                 .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+                .addTransportType(NetworkCapabilities.TRANSPORT_ETHERNET)
                 .build()
             cm.registerNetworkCallback(req, cb)
         } catch (_: Exception) {}
@@ -218,6 +324,52 @@ class PcBackgroundService : Service() {
         try {
             val cb = networkCallback ?: return
             connectivityManager?.unregisterNetworkCallback(cb)
+        } catch (_: Exception) {}
+    }
+
+    private fun registerPowerReceiver() {
+        try {
+            val filter = IntentFilter().apply {
+                addAction(Intent.ACTION_SCREEN_ON)
+                addAction(Intent.ACTION_SCREEN_OFF)
+                addAction(Intent.ACTION_POWER_CONNECTED)
+            }
+            val rx = object : BroadcastReceiver() {
+                override fun onReceive(context: Context, intent: Intent?) {
+                    when (intent?.action) {
+                        Intent.ACTION_SCREEN_ON -> {
+                            isScreenInteractive.set(true)
+                            // Gentle wakeup only if we've been parked in offline backoff >= 60s
+                            val age = System.currentTimeMillis() - lastAttemptMs.get()
+                            if (wasWifiConnected.get() && age >= SCREEN_ON_RETRY_MIN_AGE_MS && activeCall == null) {
+                                wakeSyncLoop(resetBackoff = true)
+                            }
+                        }
+                        Intent.ACTION_SCREEN_OFF -> {
+                            isScreenInteractive.set(false)
+                        }
+                        Intent.ACTION_POWER_CONNECTED -> {
+                            if (wasWifiConnected.get()) {
+                                PhotoVaultSyncEngine.maybeTriggerAutoSync(this@PcBackgroundService, force = false)
+                            }
+                        }
+                    }
+                }
+            }
+            powerReceiver = rx
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                registerReceiver(rx, filter, Context.RECEIVER_NOT_EXPORTED)
+            } else {
+                registerReceiver(rx, filter)
+            }
+        } catch (_: Exception) {}
+    }
+
+    private fun unregisterPowerReceiver() {
+        try {
+            val rx = powerReceiver ?: return
+            unregisterReceiver(rx)
+            powerReceiver = null
         } catch (_: Exception) {}
     }
 
@@ -237,7 +389,7 @@ class PcBackgroundService : Service() {
                 "PC Controller Background Link",
                 NotificationManager.IMPORTANCE_LOW
             ).apply {
-                description = "Receives shared files from your Windows PC instantly in the background"
+                description = "Receives shared files from your Windows PC instantly with ultra-low idle battery usage"
                 setShowBadge(false)
             }
             val manager = getSystemService(NotificationManager::class.java)

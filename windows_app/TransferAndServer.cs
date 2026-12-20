@@ -246,7 +246,8 @@ namespace PCControllerApp
 
         public static Dictionary<string, object> WaitAndGetPending(long clientVersion, int waitSeconds)
         {
-            int clamped = Math.Max(0, Math.Min(waitSeconds, 20));
+            // Allow up to 120s long-poll so Android wakes 5x less often with zero extra latency
+            int clamped = Math.Max(0, Math.Min(waitSeconds, 120));
             lock (LockObj)
             {
                 if (clamped > 0 && !HasPendingUnsafe() && (clientVersion <= 0 || clientVersion == _version))
@@ -1443,8 +1444,8 @@ namespace PCControllerApp
                 try
                 {
                     client.NoDelay = true;
-                    client.ReceiveTimeout = 60000;
-                    client.SendTimeout = 60000;
+                    client.ReceiveTimeout = 135000;
+                    client.SendTimeout = 135000;
                     NetworkStream ns = client.GetStream();
                     string remoteIp = ((IPEndPoint)client.Client.RemoteEndPoint).Address.ToString();
                     byte[] carry = new byte[0];
