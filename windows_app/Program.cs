@@ -21,6 +21,57 @@ namespace PCControllerApp
         public static TrayHub Tray;
         public static Icon AppIcon;
         public static event Action OnDndChanged;
+        public static event Action OnAutoUpdateChanged;
+        private static readonly AutoResetEvent _autoUpdateWake = new AutoResetEvent(false);
+
+        public static void SetAutoUpdateMode(bool enabled, string source)
+        {
+            if (Settings == null) return;
+            bool changed = Settings.auto_update != enabled;
+            Settings.auto_update = enabled;
+            if (enabled) Settings.auto_check_updates = true;
+            Settings.Save();
+            if (changed)
+            {
+                AppLogger.Info("Updater", enabled
+                    ? ("100% Automatic Updates ON" + (string.IsNullOrEmpty(source) ? "" : " (" + source + ")"))
+                    : ("100% Automatic Updates OFF — manual install only" + (string.IsNullOrEmpty(source) ? "" : " (" + source + ")")));
+            }
+            if (enabled)
+            {
+                UpdateManager.ResetAutoFailCooldown();
+                TriggerAutoUpdateCheckNow();
+            }
+            Action cb = OnAutoUpdateChanged;
+            if (cb != null) { try { cb(); } catch { } }
+            if (Tray != null)
+            {
+                if (_mainWindow != null && !_mainWindow.IsDisposed && _mainWindow.IsHandleCreated && _mainWindow.InvokeRequired)
+                {
+                    try { _mainWindow.BeginInvoke((MethodInvoker)delegate { if (Tray != null) Tray.SyncChecks(); }); } catch { }
+                }
+                else
+                {
+                    Tray.SyncChecks();
+                }
+            }
+        }
+
+        public static void TriggerAutoUpdateCheckNow()
+        {
+            try { _autoUpdateWake.Set(); } catch { }
+        }
+
+        public static bool IsMainWindowVisible()
+        {
+            try
+            {
+                DashboardWindow w = _mainWindow;
+                if (w == null || w.IsDisposed) return false;
+                return w.Visible && w.WindowState != FormWindowState.Minimized;
+            }
+            catch { return false; }
+        }
 
         public static void SetDndMode(bool enabled, string source)
         {
@@ -162,10 +213,22 @@ namespace PCControllerApp
                 ThreadPool.QueueUserWorkItem(delegate { OutboxManager.EnqueuePaths(queued); });
             }
 
-            if (Settings.auto_check_updates)
+            if (isUpdatedRestart)
             {
-                ScheduleStartupUpdateCheck();
+                AppLogger.Info("Updater", "Successfully restarted on v" + AppPaths.Version + " after update.");
+                ToastManager.ShowOrUpdate(new ToastPayload
+                {
+                    id = "update_completed",
+                    kind = "success",
+                    title = "Updated to v" + AppPaths.Version,
+                    subtitle = "PC Controller updated automatically and is ready.",
+                    badge = "UPDATED",
+                    duration_ms = 5000,
+                    sound = "done"
+                });
             }
+
+            StartAutoUpdateScheduler();
 
             Application.Run(_mainWindow);
             CleanupOnExit();
@@ -296,39 +359,104 @@ namespace PCControllerApp
             }
         }
 
-        private static void ScheduleStartupUpdateCheck()
+        private static void StartAutoUpdateScheduler()
         {
-            ThreadPool.QueueUserWorkItem(delegate
+            Thread t = new Thread(delegate
             {
-                Thread.Sleep(3500);
-                if (_shuttingDown) return;
-                UpdateManager.CheckForUpdatesAsync(delegate(UpdateCheckResult res)
+                try
                 {
-                    if (!_shuttingDown && res != null && res.Success && res.UpdateAvailable)
+                    bool didNotifyOnlyCheck = false;
+                    // Short initial grace period after boot so UI/server finish warming up first
+                    if (_autoUpdateWake.WaitOne(4000))
                     {
-                        AppLogger.Info("Updater", "Update available: v" + res.LatestVersion);
-                        ToastManager.ShowOrUpdate(new ToastPayload
+                        // Early manual signal (e.g. user clicked toggle immediately)
+                    }
+
+                    while (!_shuttingDown)
+                    {
+                        bool autoInstall = Settings != null && Settings.auto_update;
+                        bool autoCheck = Settings != null && Settings.auto_check_updates;
+
+                        if (!autoInstall && (!autoCheck || didNotifyOnlyCheck))
                         {
-                            id = "update_available",
-                            kind = "info",
-                            title = "Update v" + res.LatestVersion + " Ready",
-                            subtitle = "1-click upgrade available for PC Controller",
-                            badge = "NEW",
-                            duration_ms = 8000,
-                            sound = "clip",
-                            actionLabel = "Update Now",
-                            onActionClick = delegate
+                            // True zero-CPU park when Auto-Update is OFF and launch check is done
+                            _autoUpdateWake.WaitOne();
+                            continue;
+                        }
+
+                        if (!UpdateManager.IsBusy)
+                        {
+                            UpdateCheckResult res = UpdateManager.CheckForUpdatesSync();
+                            if (_shuttingDown) break;
+
+                            if (res != null && res.Success && res.UpdateAvailable)
                             {
-                                if (_mainWindow != null && !_mainWindow.IsDisposed)
+                                if (Settings != null && Settings.auto_update)
                                 {
-                                    _mainWindow.ShowAndFocus();
-                                    _mainWindow.NavigateToSettingsAndCheckUpdate();
+                                    if (!UpdateManager.IsAutoRetryCoolingDown(res.LatestVersion))
+                                    {
+                                        AppLogger.Info("Updater", "Auto-Update found v" + res.LatestVersion + " — preparing automatic install...");
+                                        // Never interrupt an active file transfer mid-stream
+                                        int waitLoops = 0;
+                                        while (!_shuttingDown && Settings != null && Settings.auto_update &&
+                                               TransferRegistry.GetActiveCount() > 0 && waitLoops < 15)
+                                        {
+                                            if (waitLoops == 0)
+                                            {
+                                                AppLogger.Info("Updater", "Deferring auto-update v" + res.LatestVersion + " until active transfer(s) finish.");
+                                            }
+                                            waitLoops++;
+                                            _autoUpdateWake.WaitOne(60 * 1000);
+                                        }
+
+                                        if (!_shuttingDown && Settings != null && Settings.auto_update &&
+                                            !UpdateManager.IsBusy && TransferRegistry.GetActiveCount() == 0)
+                                        {
+                                            bool startMin = !IsMainWindowVisible();
+                                            UpdateManager.DownloadAndInstallUpdateAsync(res, null, null, true, startMin);
+                                        }
+                                    }
+                                }
+                                else if (!didNotifyOnlyCheck)
+                                {
+                                    didNotifyOnlyCheck = true;
+                                    AppLogger.Info("Updater", "Update available: v" + res.LatestVersion);
+                                    ToastManager.ShowOrUpdate(new ToastPayload
+                                    {
+                                        id = "update_available",
+                                        kind = "info",
+                                        title = "Update v" + res.LatestVersion + " Ready",
+                                        subtitle = "1-click upgrade available for PC Controller",
+                                        badge = "NEW",
+                                        duration_ms = 8000,
+                                        sound = "clip",
+                                        actionLabel = "Update Now",
+                                        onActionClick = delegate
+                                        {
+                                            if (_mainWindow != null && !_mainWindow.IsDisposed)
+                                            {
+                                                _mainWindow.ShowAndFocus();
+                                                _mainWindow.NavigateToSettingsAndCheckUpdate();
+                                            }
+                                        }
+                                    });
                                 }
                             }
-                        });
+                            else if (!autoInstall)
+                            {
+                                didNotifyOnlyCheck = true;
+                            }
+                        }
+
+                        // Re-check GitHub Releases every 30 minutes when Auto-Update is ON (0% idle CPU)
+                        _autoUpdateWake.WaitOne(30 * 60 * 1000);
                     }
-                });
+                }
+                catch { }
             });
+            t.IsBackground = true;
+            t.Name = "PCControllerAutoUpdater";
+            t.Start();
         }
 
         public static void RestartServer()
@@ -403,6 +531,7 @@ namespace PCControllerApp
             if (_cleanedUp) return;
             _cleanedUp = true;
             _shuttingDown = true;
+            try { _autoUpdateWake.Set(); } catch { }
             try { ClipboardManagerService.Stop(); } catch { }
             try { TelemetryEngine.Stop(); } catch { }
             try { UdpDiscoveryEngine.Stop(); } catch { }

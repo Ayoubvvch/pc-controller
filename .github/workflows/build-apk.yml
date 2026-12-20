@@ -83,7 +83,7 @@ jobs:
             $iscc = @("C:\Program Files (x86)\Inno Setup 6\ISCC.exe", "C:\Program Files\Inno Setup 6\ISCC.exe") | Where-Object { Test-Path $_ } | Select-Object -First 1
           }
           if (-not $iscc) { throw "ISCC.exe not found!" }
-          & $iscc "/DAppVersion=4.8.0" "windows_app\installer.iss"
+          & $iscc "/DAppVersion=4.9.0" "windows_app\installer.iss"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Get-Item "windows_app\dist\PCControllerSetup.exe" | Format-List Name, Length
 
@@ -98,7 +98,7 @@ jobs:
           Copy-Item "windows_app\PCController.exe" -Destination $portableStage -Force
           Copy-Item "windows_app\win11_share\*" -Destination $shareDst -Force
           $readmeLines = @(
-            "PC Controller Portable v4.8.0",
+            "PC Controller Portable v4.9.0",
             "==============================",
             "1. Double-click PCController.exe to start immediately (zero installation needed).",
             "2. Windows 11 native Share menu (optional):",
@@ -143,16 +143,16 @@ jobs:
         run: ./gradlew assembleDebug --stacktrace
 
       - name: Rename APK for Release
-        run: cp app/build/outputs/apk/debug/app-debug.apk PCRemote-v4.8.0.apk
+        run: cp app/build/outputs/apk/debug/app-debug.apk PCRemote-v4.9.0.apk
 
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
           name: PCRemote-APK
-          path: PCRemote-v4.8.0.apk
+          path: PCRemote-v4.9.0.apk
 
   release:
-    name: Publish GitHub Release v4.8.0
+    name: Publish GitHub Release v4.9.0
     needs: [ build-windows, build-android ]
     runs-on: ubuntu-latest
     if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master'
@@ -178,26 +178,28 @@ jobs:
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v4.8.0
-          name: "PC Controller v4.8.0 — Live 2-Way P:\\Gallery.html Sync"
+          tag_name: v4.9.0
+          name: "PC Controller v4.9.0 — 100% Automatic Self-Updater"
           body: |
-            ### 🔄 PC Controller v4.8.0 — Live 2-Way `P:\Gallery.html` ↔ Phone Sync
+            ### 🚀 PC Controller v4.9.0 — 100% Automatic Self-Updater (`Auto-Update`)
 
-            #### ✨ True 2-Way Gallery (PC ↔ Android)
-            * **Delete on PC → Deletes on Phone:** Hover delete button, Lightbox `Delete` key/button, or multi-select (`Shift+Click`) bulk delete moves PC masters to `.vault/trash/` (or permanent delete checkbox) and queues deletion to your phone.
-              * Items added from PC delete **silently** on Android; Camera/other-app photos on Android 11+ trigger a single **1-tap native system confirmation sheet** (`MediaStore.createDeleteRequest`) batching all pending deletes cleanly.
-            * **Add / Drop / Paste on PC → Adds to Phone:** Click **`+ Add to PC & Phone`**, drag & drop files anywhere onto `P:\Gallery.html`, or press **`Ctrl+V`** to paste clipboard images directly into a chosen album (`From PC` by default). Streams straight to the Vault & pushes to `Pictures/<Album>/` or `Movies/<Album>/` on your phone.
-            * **Zero Echo Loops & Offline Safe:** Newly pushed items are indexed into SQLite `synced_media` with exact MediaStore `_ID` / `SIZE` / `DATE_MODIFIED` + `inFlightIncomingShas` guard before clearing `IS_PENDING = 0`, so `ContentObserver` never re-uploads them back to PC. When `PCController.exe` is closed, `Gallery.html` gracefully falls back to a full offline archive.
-            * **Zero Extra Idle Battery (`lim x → 0`):** Reuses the existing `90s` `/api/outbox/wait` long-poll with monotonic **`vault_ops_version`** tracking — **0 extra idle wakeups**, **0 spin loops** even while deletes await user confirmation on Android 11+.
-            * **Hardened Local Loopback Security:** `/api/vault/local/*` requires both loopback IP (`127.0.0.1` / `::1`) and a random per-PC `X-Vault-Local-Key` stored inside `.vault/catalog.js` (with `Access-Control-Allow-Private-Network: true` for Chrome `file://`).
+            #### ✨ Hands-Free Automatic Updates
+            * **Dedicated `Auto-Update` Toggle & Button:** Added a prominent **`Auto-Update (100% Automatic)`** switch + live **`AUTO ON` / `AUTO OFF`** badge + button right inside **Settings → Software Updates** (and in the **System Tray** right-click menu).
+            * **Enabled by Default (`auto_update = true`):** Checks GitHub Releases **4 seconds after launch** and every **30 minutes** (zero-CPU `AutoResetEvent` wait when idle). When a newer version ships, it automatically downloads, verifies integrity, installs, and restarts — **zero clicks required**.
+            * **Safe Integrity & Transfer Protection:**
+              * Downloads to `.part` first, verifies file size (`>= 100 KB`) and binary magic header (**`MZ`** for `.exe`, **`PK`** for `.zip`) before replacing anything.
+              * **Never interrupts active transfers:** Waits until `TransferRegistry.GetActiveCount() == 0` before updating.
+              * **Silent restart when hidden/DND:** Restarts with `--updated --minimized` if the app was hidden to Tray (so it never steals focus while studying!), and honors DND/Focus Mode automatically.
+              * **Antivirus-safe Portable copy retry loop** (`6×` 1s retries) + 30-min failure cooldown per failing version to eliminate infinite retry loops.
+            * **Live UI Sync & Post-Update Confirmation:** Progress bar & status text animate live during background updates if Settings is open; shows a brief confirmation toast on `--updated` restart (unless DND is active).
 
             #### 📦 Downloads (3 Clean Assets Only)
             1. **`PCControllerSetup.exe`** — All-in-One Windows Installer.
             2. **`PCController-Portable.zip`** — Portable ZIP bundle.
-            3. **`PCRemote-v4.8.0.apk`** — Android app (`versionCode 53`).
+            3. **`PCRemote-v4.9.0.apk`** — Android app (`versionCode 54`, synced with `v4.8.0` 2-way Gallery engine).
           files: |
             PCControllerSetup.exe
             PCController-Portable.zip
-            PCRemote-v4.8.0.apk
+            PCRemote-v4.9.0.apk
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

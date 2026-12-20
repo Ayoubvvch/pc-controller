@@ -39,10 +39,56 @@ namespace PCControllerApp
     {
         private static readonly object _sync = new object();
         private static bool _busy = false;
+        private static string _lastAutoFailedVersion = "";
+        private static DateTime _lastAutoFailedUtc = DateTime.MinValue;
+        public static event Action<int, string, bool> OnLiveStatus;
 
         public static bool IsBusy
         {
             get { lock (_sync) { return _busy; } }
+        }
+
+        public static void ResetAutoFailCooldown()
+        {
+            lock (_sync)
+            {
+                _lastAutoFailedVersion = "";
+                _lastAutoFailedUtc = DateTime.MinValue;
+            }
+        }
+
+        public static bool IsAutoRetryCoolingDown(string version)
+        {
+            if (string.IsNullOrEmpty(version)) return false;
+            lock (_sync)
+            {
+                return string.Equals(_lastAutoFailedVersion, version, StringComparison.OrdinalIgnoreCase)
+                    && (DateTime.UtcNow - _lastAutoFailedUtc).TotalMinutes < 30.0;
+            }
+        }
+
+        private static void RaiseLiveStatus(int pct, string msg, bool isError)
+        {
+            Action<int, string, bool> cb = OnLiveStatus;
+            if (cb != null)
+            {
+                DispatchToUi(delegate { try { cb(pct, msg, isError); } catch { } });
+            }
+        }
+
+        private static bool VerifyBinaryMagic(string filePath, string updateMode)
+        {
+            try
+            {
+                byte[] hdr = new byte[2];
+                using (FileStream fs = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.Read))
+                {
+                    if (fs.Read(hdr, 0, 2) < 2) return false;
+                }
+                if (updateMode == "PortableZip") return hdr[0] == 0x50 && hdr[1] == 0x4B; // PK
+                return hdr[0] == 0x4D && hdr[1] == 0x5A; // MZ
+            }
+            catch { return false; }
         }
 
         public static bool IsInstalledViaSetup()
@@ -192,6 +238,16 @@ namespace PCControllerApp
             Action<int, string> onProgress,
             Action<string> onError)
         {
+            DownloadAndInstallUpdateAsync(release, onProgress, onError, false, false);
+        }
+
+        public static void DownloadAndInstallUpdateAsync(
+            UpdateCheckResult release,
+            Action<int, string> onProgress,
+            Action<string> onError,
+            bool isAuto,
+            bool restartMinimized)
+        {
             lock (_sync)
             {
                 if (_busy)
@@ -204,6 +260,7 @@ namespace PCControllerApp
 
             ThreadPool.QueueUserWorkItem(delegate
             {
+                string partPath = "";
                 try
                 {
                     if (release == null || !release.Success)
@@ -254,16 +311,20 @@ namespace PCControllerApp
                     string tempDir = Path.Combine(Path.GetTempPath(), "PCControllerUpdate");
                     Directory.CreateDirectory(tempDir);
                     string downloadPath = Path.Combine(tempDir, targetAsset.Name);
+                    partPath = downloadPath + ".part";
+                    if (File.Exists(partPath)) File.Delete(partPath);
                     if (File.Exists(downloadPath)) File.Delete(downloadPath);
 
-                    AppLogger.Info("Updater", string.Format("Downloading v{0}: {1}", release.LatestVersion, targetAsset.DownloadUrl));
+                    AppLogger.Info("Updater", string.Format("{0}Downloading v{1}: {2}",
+                        isAuto ? "[Auto] " : "", release.LatestVersion, targetAsset.DownloadUrl));
+                    RaiseLiveStatus(0, string.Format("{0}Downloading v{1}...", isAuto ? "Auto-updating: " : "", release.LatestVersion), false);
                     ToastManager.ShowOrUpdate(new ToastPayload
                     {
                         id = "app_update",
                         kind = "info",
-                        title = "Downloading v" + release.LatestVersion,
+                        title = (isAuto ? "Auto-Updating to v" : "Downloading v") + release.LatestVersion,
                         subtitle = targetAsset.Name,
-                        badge = "UPDATE",
+                        badge = isAuto ? "AUTO" : "UPDATE",
                         progress = 0,
                         duration_ms = 0,
                         sound = "start"
@@ -278,7 +339,7 @@ namespace PCControllerApp
 
                     using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
                     using (Stream inStream = resp.GetResponseStream())
-                    using (FileStream outStream = new FileStream(downloadPath, FileMode.Create, FileAccess.Write, FileShare.None))
+                    using (FileStream outStream = new FileStream(partPath, FileMode.Create, FileAccess.Write, FileShare.None))
                     {
                         long total = resp.ContentLength > 0 ? resp.ContentLength : targetAsset.SizeBytes;
                         byte[] buf = new byte[65536];
@@ -314,6 +375,7 @@ namespace PCControllerApp
                                     : string.Format("{0:0.0} MB  •  {1:0.0} MB/s",
                                         readTotal / (1024.0 * 1024.0), mbPerSec);
 
+                                RaiseLiveStatus(pct, string.Format("{0}v{1}: {2}%  •  {3}", isAuto ? "Auto-updating to " : "Updating to ", release.LatestVersion, pct, detail), false);
                                 if (onProgress != null)
                                 {
                                     int capturedPct = pct;
@@ -325,7 +387,7 @@ namespace PCControllerApp
                                 {
                                     id = "app_update",
                                     kind = "info",
-                                    title = "Downloading v" + release.LatestVersion,
+                                    title = (isAuto ? "Auto-Updating to v" : "Downloading v") + release.LatestVersion,
                                     subtitle = targetAsset.Name,
                                     meta = detail,
                                     badge = pct + "%",
@@ -336,11 +398,18 @@ namespace PCControllerApp
                         }
                     }
 
-                    FileInfo fi = new FileInfo(downloadPath);
+                    FileInfo fi = new FileInfo(partPath);
                     if (!fi.Exists || fi.Length < 100 * 1024)
                     {
                         throw new InvalidOperationException("Downloaded update binary failed size verification.");
                     }
+                    if (!VerifyBinaryMagic(partPath, updateMode))
+                    {
+                        throw new InvalidOperationException("Downloaded update file failed header integrity verification.");
+                    }
+                    if (File.Exists(downloadPath)) File.Delete(downloadPath);
+                    File.Move(partPath, downloadPath);
+                    partPath = "";
 
                     ToastManager.ShowOrUpdate(new ToastPayload
                     {
@@ -354,6 +423,7 @@ namespace PCControllerApp
                         sound = "done"
                     });
 
+                    RaiseLiveStatus(100, "Installing v" + release.LatestVersion + " — restarting automatically...", false);
                     if (onProgress != null)
                     {
                         DispatchToUi(delegate { onProgress(100, "Launching seamless installer..."); });
@@ -365,13 +435,23 @@ namespace PCControllerApp
                     try { HttpServerEngine.Stop(); } catch { }
                     Thread.Sleep(250);
 
-                    LaunchSelfUpdaterScript(downloadPath, updateMode);
+                    LaunchSelfUpdaterScript(downloadPath, updateMode, restartMinimized);
                     Thread.Sleep(250);
                     DispatchToUi(delegate { Program.QuitApplication(); });
                 }
                 catch (Exception ex)
                 {
+                    if (!string.IsNullOrEmpty(partPath)) { try { if (File.Exists(partPath)) File.Delete(partPath); } catch { } }
+                    if (isAuto && release != null && !string.IsNullOrEmpty(release.LatestVersion))
+                    {
+                        lock (_sync)
+                        {
+                            _lastAutoFailedVersion = release.LatestVersion;
+                            _lastAutoFailedUtc = DateTime.UtcNow;
+                        }
+                    }
                     AppLogger.Info("Updater", "Update failed: " + ex.Message);
+                    RaiseLiveStatus(0, "Update error: " + ex.Message, true);
                     ToastManager.ShowOrUpdate(new ToastPayload
                     {
                         id = "app_update",
@@ -396,7 +476,7 @@ namespace PCControllerApp
             });
         }
 
-        private static void LaunchSelfUpdaterScript(string downloadedFile, string updateMode)
+        private static void LaunchSelfUpdaterScript(string downloadedFile, string updateMode, bool restartMinimized)
         {
             string tempDir = Path.Combine(Path.GetTempPath(), "PCControllerUpdate");
             Directory.CreateDirectory(tempDir);
@@ -404,6 +484,7 @@ namespace PCControllerApp
             string currentExe = Application.ExecutablePath;
             string currentDir = Path.GetDirectoryName(currentExe) ?? tempDir;
             int myPid = Process.GetCurrentProcess().Id;
+            string restartArgs = restartMinimized ? "--updated --minimized" : "--updated";
 
             StringBuilder sb = new StringBuilder();
             sb.AppendLine("@echo off");
@@ -432,24 +513,42 @@ namespace PCControllerApp
                     "Programs", "PCController", "PCController.exe");
                 sb.AppendLine(string.Format("start /wait \"\" \"{0}\" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART", downloadedFile));
                 sb.AppendLine("timeout /t 1 /nobreak >NUL");
-                sb.AppendLine(string.Format("if exist \"{0}\" (start \"\" \"{0}\" --updated) else (if exist \"{1}\" start \"\" \"{1}\" --updated)", installedExe, currentExe));
+                sb.AppendLine(string.Format("if exist \"{0}\" (start \"\" \"{0}\" {2}) else (if exist \"{1}\" start \"\" \"{1}\" {2})", installedExe, currentExe, restartArgs));
             }
             else if (updateMode == "PortableZip")
             {
                 string extractDir = Path.Combine(tempDir, "extracted");
                 sb.AppendLine(string.Format("powershell -NoProfile -ExecutionPolicy Bypass -Command \"Remove-Item -LiteralPath '{0}' -Recurse -Force -ErrorAction SilentlyContinue; Expand-Archive -LiteralPath '{1}' -DestinationPath '{0}' -Force\"",
                     extractDir.Replace("'", "''"), downloadedFile.Replace("'", "''")));
-                sb.AppendLine(string.Format("if exist \"{0}\\PCController.exe\" copy /Y \"{0}\\PCController.exe\" \"{1}\"", extractDir, currentExe));
+                sb.AppendLine("set /a CTRY=0");
+                sb.AppendLine(":copyloop");
+                sb.AppendLine(string.Format("if exist \"{0}\\PCController.exe\" copy /Y \"{0}\\PCController.exe\" \"{1}\" >NUL 2>&1", extractDir, currentExe));
+                sb.AppendLine("if errorlevel 1 (");
+                sb.AppendLine("  set /a CTRY+=1");
+                sb.AppendLine("  if %CTRY% LSS 6 (");
+                sb.AppendLine("    timeout /t 1 /nobreak >NUL");
+                sb.AppendLine("    goto copyloop");
+                sb.AppendLine("  )");
+                sb.AppendLine(")");
                 sb.AppendLine(string.Format("if exist \"{0}\\Win11-Share\" xcopy /E /I /Y \"{0}\\Win11-Share\" \"{1}\\Win11-Share\" >NUL 2>&1", extractDir, currentDir));
                 sb.AppendLine(string.Format("rmdir /S /Q \"{0}\" >NUL 2>&1", extractDir));
                 sb.AppendLine("timeout /t 1 /nobreak >NUL");
-                sb.AppendLine(string.Format("start \"\" \"{0}\" --updated", currentExe));
+                sb.AppendLine(string.Format("start \"\" \"{0}\" {1}", currentExe, restartArgs));
             }
             else
             {
-                sb.AppendLine(string.Format("copy /Y \"{0}\" \"{1}\"", downloadedFile, currentExe));
+                sb.AppendLine("set /a CTRY=0");
+                sb.AppendLine(":copyloop");
+                sb.AppendLine(string.Format("copy /Y \"{0}\" \"{1}\" >NUL 2>&1", downloadedFile, currentExe));
+                sb.AppendLine("if errorlevel 1 (");
+                sb.AppendLine("  set /a CTRY+=1");
+                sb.AppendLine("  if %CTRY% LSS 6 (");
+                sb.AppendLine("    timeout /t 1 /nobreak >NUL");
+                sb.AppendLine("    goto copyloop");
+                sb.AppendLine("  )");
+                sb.AppendLine(")");
                 sb.AppendLine("timeout /t 1 /nobreak >NUL");
-                sb.AppendLine(string.Format("start \"\" \"{0}\" --updated", currentExe));
+                sb.AppendLine(string.Format("start \"\" \"{0}\" {1}", currentExe, restartArgs));
             }
 
             sb.AppendLine("del /f /q \"%~f0\" >NUL 2>&1");
@@ -1590,6 +1689,7 @@ namespace PCControllerApp
         private ContextMenuStrip _menu;
         private ToolStripMenuItem _miSounds;
         private ToolStripMenuItem _miDnd;
+        private ToolStripMenuItem _miAutoUpdate;
         private ToolStripMenuItem _miDismiss;
         private DashboardWindow _dashboard;
 
@@ -1619,7 +1719,7 @@ namespace PCControllerApp
             ToolStripMenuItem miOpenVault = new ToolStripMenuItem("Open Phone Photos (" + PhotoVaultEngine.GetEffectiveDriveLetter() + ":)");
             miOpenVault.Click += delegate { PhotoVaultEngine.OpenDriveInExplorer(); };
 
-            ToolStripMenuItem miOpenGallery = new ToolStripMenuItem("Open Offline Photo Gallery");
+            ToolStripMenuItem miOpenGallery = new ToolStripMenuItem("Open Live Photo Gallery (2-Way)");
             miOpenGallery.Click += delegate { PhotoVaultEngine.OpenSmartGallery(); };
 
             _miDnd = new ToolStripMenuItem("Focus Mode / DND (Zero Popups)");
@@ -1666,6 +1766,13 @@ namespace PCControllerApp
             ToolStripMenuItem miRestart = new ToolStripMenuItem("Restart Server");
             miRestart.Click += delegate { Program.RestartServer(); };
 
+            _miAutoUpdate = new ToolStripMenuItem("Auto-Update (100% Automatic)");
+            _miAutoUpdate.CheckOnClick = false;
+            _miAutoUpdate.Click += delegate
+            {
+                Program.SetAutoUpdateMode(!Program.Settings.auto_update, "Tray menu");
+            };
+
             ToolStripMenuItem miUpdate = new ToolStripMenuItem("Check for Updates...");
             miUpdate.Click += delegate
             {
@@ -1690,6 +1797,7 @@ namespace PCControllerApp
             _menu.Items.Add(miTestToast);
             _menu.Items.Add(new ToolStripSeparator());
             _menu.Items.Add(miRestart);
+            _menu.Items.Add(_miAutoUpdate);
             _menu.Items.Add(miUpdate);
             _menu.Items.Add(new ToolStripSeparator());
             _menu.Items.Add(miQuit);
@@ -1707,6 +1815,7 @@ namespace PCControllerApp
         public void SyncChecks()
         {
             if (_miSounds != null) _miSounds.Checked = Program.Settings.sounds_enabled;
+            if (_miAutoUpdate != null) _miAutoUpdate.Checked = Program.Settings.auto_update;
             if (_miDnd != null)
             {
                 _miDnd.Checked = Program.Settings.silent_mode;
@@ -1894,9 +2003,13 @@ namespace PCControllerApp
         private Label _lblUpdateStatus;
         private Label _lblUpdateNotes;
         private StatusBadge _badgeUpdateMode;
+        private StatusBadge _badgeAutoUpdate;
         private ProgressStrip _barUpdate;
+        private AccentButton _btnAutoUpdateToggle;
         private AccentButton _btnCheckUpdate;
         private AccentButton _btnInstallUpdate;
+        private ToggleSwitch _swAutoUpdate;
+        private readonly List<ToggleRowRef> _updateRows = new List<ToggleRowRef>();
         private ToggleSwitch _swDnd;
         private ToggleSwitch _swDndAllowErrors;
         private ToggleSwitch _swSounds;
@@ -1938,6 +2051,8 @@ namespace PCControllerApp
             HttpServerEngine.OnServerStateChanged += HandleServerStateChanged;
             PhotoVaultEngine.OnVaultChanged += HandleVaultChanged;
             Program.OnDndChanged += HandleDndStateChanged;
+            Program.OnAutoUpdateChanged += HandleAutoUpdateStateChanged;
+            UpdateManager.OnLiveStatus += HandleLiveUpdateStatus;
             ToastManager.OnSuppressedCountChanged += HandleDndStateChanged;
 
             _refreshTimer = new System.Windows.Forms.Timer();
@@ -2025,6 +2140,8 @@ namespace PCControllerApp
             HttpServerEngine.OnServerStateChanged -= HandleServerStateChanged;
             PhotoVaultEngine.OnVaultChanged -= HandleVaultChanged;
             Program.OnDndChanged -= HandleDndStateChanged;
+            Program.OnAutoUpdateChanged -= HandleAutoUpdateStateChanged;
+            UpdateManager.OnLiveStatus -= HandleLiveUpdateStatus;
             ToastManager.OnSuppressedCountChanged -= HandleDndStateChanged;
             this.Close();
         }
@@ -3826,6 +3943,11 @@ namespace PCControllerApp
             _badgeUpdateMode.TintColor = ThemeColors.Cyan;
             _badgeUpdateMode.TextColor = ThemeColors.Cyan;
 
+            _badgeAutoUpdate = new StatusBadge();
+            _badgeAutoUpdate.Text = "AUTO ON";
+            _badgeAutoUpdate.TintColor = ThemeColors.Emerald;
+            _badgeAutoUpdate.TextColor = ThemeColors.Emerald;
+
             _lblUpdateStatus = new Label();
             _lblUpdateStatus.Text = string.Format("PC Controller v{0}  •  Ready to check GitHub Releases.", AppPaths.Version);
             _lblUpdateStatus.Font = new Font("Segoe UI", 9.8f, FontStyle.Bold);
@@ -3841,6 +3963,22 @@ namespace PCControllerApp
 
             _barUpdate = new ProgressStrip();
             _barUpdate.FillColor = ThemeColors.Emerald;
+
+            _updateRows.Clear();
+            _swAutoUpdate = AddToggleRowRef(_cardUpdate, _updateRows,
+                "Auto-Update (100% Automatic)",
+                "Downloads, verifies integrity (MZ/PK), installs & restarts silently every 30 min — waits for active transfers.",
+                ThemeColors.Emerald, ThemeColors.EmeraldHover,
+                delegate { Program.SetAutoUpdateMode(_swAutoUpdate.Checked, "Settings toggle"); });
+
+            _btnAutoUpdateToggle = new AccentButton();
+            _btnAutoUpdateToggle.Text = "Auto-Update: ON";
+            _btnAutoUpdateToggle.Icon = IconKind.Sparkle;
+            _btnAutoUpdateToggle.NormalColor = ThemeColors.Emerald;
+            _btnAutoUpdateToggle.HoverColor = ThemeColors.EmeraldHover;
+            _btnAutoUpdateToggle.CornerRadius = S(8);
+            _btnAutoUpdateToggle.Font = new Font("Segoe UI", 8.6f, FontStyle.Bold);
+            _btnAutoUpdateToggle.Click += delegate { Program.SetAutoUpdateMode(!Program.Settings.auto_update, "Auto-Update button"); };
 
             _btnCheckUpdate = new AccentButton();
             _btnCheckUpdate.Text = "Check for Updates";
@@ -3862,10 +4000,12 @@ namespace PCControllerApp
             _btnInstallUpdate.Click += delegate { StartInteractiveUpdateDownload(); };
 
             _cardUpdate.Controls.Add(lblUpHdr);
+            _cardUpdate.Controls.Add(_badgeAutoUpdate);
             _cardUpdate.Controls.Add(_badgeUpdateMode);
             _cardUpdate.Controls.Add(_lblUpdateStatus);
             _cardUpdate.Controls.Add(_lblUpdateNotes);
             _cardUpdate.Controls.Add(_barUpdate);
+            _cardUpdate.Controls.Add(_btnAutoUpdateToggle);
             _cardUpdate.Controls.Add(_btnCheckUpdate);
             _cardUpdate.Controls.Add(_btnInstallUpdate);
 
@@ -3978,8 +4118,8 @@ namespace PCControllerApp
                 });
 
             _swAutoCheckUpdates = AddToggleRowRef(_cardIntegration, _integrationRows,
-                "Check for updates automatically on launch",
-                "Checks GitHub Releases silently in background (suppressed during DND).",
+                "Check for updates on launch (notify when Auto-Update is OFF)",
+                "Shows a silent toast if a newer version exists (suppressed during DND).",
                 ThemeColors.Emerald, ThemeColors.EmeraldHover,
                 delegate
                 {
@@ -4120,18 +4260,30 @@ namespace PCControllerApp
             if (upHdr != null) { upHdr.Location = new Point(pad, S(16)); upHdr.Size = new Size(S(240), S(16)); }
             _badgeUpdateMode.Location = new Point(w - pad - S(92), S(13));
             _badgeUpdateMode.Size = new Size(S(92), S(21));
+            _badgeAutoUpdate.Location = new Point(w - pad - S(92) - S(92), S(13));
+            _badgeAutoUpdate.Size = new Size(S(84), S(21));
             _lblUpdateStatus.Location = new Point(pad, S(40));
             _lblUpdateStatus.Size = new Size(innerW, S(24));
             _lblUpdateNotes.Location = new Point(pad, S(66));
             _lblUpdateNotes.Size = new Size(innerW, S(38));
             _barUpdate.Location = new Point(pad, S(112));
             _barUpdate.Size = new Size(innerW, S(7));
-            _btnCheckUpdate.Location = new Point(pad, S(130));
-            _btnCheckUpdate.Size = new Size(S(168), S(36));
-            _btnInstallUpdate.Location = new Point(pad + S(178), S(130));
-            _btnInstallUpdate.Size = new Size(S(190), S(36));
+            int ury = S(128);
+            for (int i = 0; i < _updateRows.Count; i++)
+            {
+                LayoutToggleRow(_updateRows[i], pad, w, ury);
+                ury += S(54);
+            }
+            int gap = S(10);
+            int bw = Math.Min(S(184), Math.Max(S(136), (innerW - gap * 2) / 3));
+            _btnAutoUpdateToggle.Location = new Point(pad, ury + S(6));
+            _btnAutoUpdateToggle.Size = new Size(bw, S(36));
+            _btnCheckUpdate.Location = new Point(pad + bw + gap, ury + S(6));
+            _btnCheckUpdate.Size = new Size(bw, S(36));
+            _btnInstallUpdate.Location = new Point(pad + (bw + gap) * 2, ury + S(6));
+            _btnInstallUpdate.Size = new Size(bw, S(36));
             _cardUpdate.Location = new Point(0, y);
-            _cardUpdate.Size = new Size(w, S(184));
+            _cardUpdate.Size = new Size(w, ury + S(58));
             y += _cardUpdate.Height + S(14);
 
             // 2. Focus / DND Card
@@ -4360,6 +4512,8 @@ namespace PCControllerApp
             if (_swDnd != null) _swDnd.SetCheckedSilent(Program.Settings.silent_mode);
             if (_swDndAllowErrors != null) _swDndAllowErrors.SetCheckedSilent(Program.Settings.dnd_allow_errors);
             if (_swAutoCheckUpdates != null) _swAutoCheckUpdates.SetCheckedSilent(Program.Settings.auto_check_updates);
+            if (_swAutoUpdate != null) _swAutoUpdate.SetCheckedSilent(Program.Settings.auto_update);
+            SyncAutoUpdateUi();
             if (_swExplorerShare != null) _swExplorerShare.SetCheckedSilent(StartupManager.IsExplorerShareIntegrationEnabled());
             if (_txtPort != null) _txtPort.Text = Program.Settings.port.ToString();
             if (_txtDiscoveryPort != null) _txtDiscoveryPort.Text = Program.Settings.discovery_port.ToString();
@@ -4397,6 +4551,54 @@ namespace PCControllerApp
             if (!IsDisposed && IsHandleCreated)
             {
                 try { BeginInvoke((MethodInvoker)delegate { SyncDndUi(); }); } catch { }
+            }
+        }
+
+        private void HandleAutoUpdateStateChanged()
+        {
+            if (IsDisposed || !IsHandleCreated) return;
+            try { BeginInvoke((MethodInvoker)delegate { SyncAutoUpdateUi(); }); } catch { }
+        }
+
+        private void HandleLiveUpdateStatus(int pct, string msg, bool isError)
+        {
+            if (IsDisposed || !IsHandleCreated) return;
+            try
+            {
+                BeginInvoke((MethodInvoker)delegate
+                {
+                    if (_barUpdate != null) _barUpdate.Value = Math.Max(0, Math.Min(100, pct));
+                    if (_lblUpdateStatus != null && !string.IsNullOrEmpty(msg)) _lblUpdateStatus.Text = msg;
+                    if (isError)
+                    {
+                        if (_btnCheckUpdate != null) _btnCheckUpdate.Enabled = true;
+                        if (_btnInstallUpdate != null && _lastRelease != null && _lastRelease.UpdateAvailable) _btnInstallUpdate.Enabled = true;
+                    }
+                });
+            }
+            catch { }
+        }
+
+        public void SyncAutoUpdateUi()
+        {
+            bool autoOn = Program.Settings != null && Program.Settings.auto_update;
+            if (_swAutoUpdate != null) _swAutoUpdate.SetCheckedSilent(autoOn);
+            if (_badgeAutoUpdate != null)
+            {
+                _badgeAutoUpdate.Text = autoOn ? "AUTO ON" : "AUTO OFF";
+                _badgeAutoUpdate.TintColor = autoOn ? ThemeColors.Emerald : ThemeColors.Amber;
+                _badgeAutoUpdate.TextColor = autoOn ? ThemeColors.Emerald : ThemeColors.Amber;
+                _badgeAutoUpdate.Invalidate();
+            }
+            if (_btnAutoUpdateToggle != null)
+            {
+                _btnAutoUpdateToggle.Text = autoOn ? "Auto-Update: ON" : "Auto-Update: OFF";
+                _btnAutoUpdateToggle.NormalColor = autoOn ? ThemeColors.Emerald : ThemeColors.SurfaceButton;
+                _btnAutoUpdateToggle.HoverColor = autoOn ? ThemeColors.EmeraldHover : ThemeColors.SurfaceButtonHover;
+                _btnAutoUpdateToggle.BorderColor = autoOn ? ThemeColors.Emerald : ThemeColors.Border;
+                _btnAutoUpdateToggle.TextColor = autoOn ? Color.White : ThemeColors.TextSecondary;
+                _btnAutoUpdateToggle.IconColor = autoOn ? Color.White : ThemeColors.TextSecondary;
+                _btnAutoUpdateToggle.Invalidate();
             }
         }
 
@@ -5120,6 +5322,7 @@ namespace PCControllerApp
 
         private void RunUpdateCheckInteractive()
         {
+            UpdateManager.ResetAutoFailCooldown();
             _btnCheckUpdate.Enabled = false;
             _btnInstallUpdate.Enabled = false;
             _barUpdate.Value = 25;

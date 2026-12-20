@@ -21,7 +21,7 @@ namespace PCControllerApp
 {
     internal static class AppPaths
     {
-        public const string Version = "4.8.0";
+        public const string Version = "4.9.0";
         public const string RepoOwner = "Ayoubvvch";
         public const string RepoName = "pc-controller";
 
@@ -70,6 +70,7 @@ namespace PCControllerApp
         public bool dnd_allow_errors = false;
         public bool start_minimized = false;
         public bool auto_check_updates = true;
+        public bool auto_update = true;
         public string upload_dir = "";
         public bool vault_enabled = false;
         public string vault_drive_letter = "P";
@@ -111,6 +112,7 @@ namespace PCControllerApp
                             if (d.ContainsKey("dnd_allow_errors")) s.dnd_allow_errors = Convert.ToBoolean(d["dnd_allow_errors"]);
                             if (d.ContainsKey("start_minimized")) s.start_minimized = Convert.ToBoolean(d["start_minimized"]);
                             if (d.ContainsKey("auto_check_updates")) s.auto_check_updates = Convert.ToBoolean(d["auto_check_updates"]);
+                            if (d.ContainsKey("auto_update")) s.auto_update = Convert.ToBoolean(d["auto_update"]);
                             if (d.ContainsKey("upload_dir") && d["upload_dir"] != null) s.upload_dir = d["upload_dir"].ToString();
                             if (d.ContainsKey("vault_enabled")) s.vault_enabled = Convert.ToBoolean(d["vault_enabled"]);
                             if (d.ContainsKey("vault_drive_letter") && d["vault_drive_letter"] != null) s.vault_drive_letter = d["vault_drive_letter"].ToString();
@@ -169,6 +171,7 @@ namespace PCControllerApp
                     d["dnd_allow_errors"] = dnd_allow_errors;
                     d["start_minimized"] = start_minimized;
                     d["auto_check_updates"] = auto_check_updates;
+                    d["auto_update"] = auto_update;
                     d["upload_dir"] = upload_dir ?? "";
                     d["vault_enabled"] = vault_enabled;
                     d["vault_drive_letter"] = string.IsNullOrEmpty(vault_drive_letter) ? "P" : vault_drive_letter.Substring(0, 1).ToUpperInvariant();
