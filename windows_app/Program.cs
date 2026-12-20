@@ -361,7 +361,7 @@ namespace PCControllerApp
 
         private static void StartAutoUpdateScheduler()
         {
-            Thread t = new Thread(delegate
+            Thread t = new Thread((ThreadStart)delegate
             {
                 try
                 {
