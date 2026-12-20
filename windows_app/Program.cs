@@ -54,12 +54,15 @@ namespace PCControllerApp
         private const string PipeName = "PCController_CmdPipe_v4";
         private static DashboardWindow _mainWindow;
         private static Mutex _singleInstanceMutex;
+        private static readonly object RestartLock = new object();
         private static volatile bool _shuttingDown = false;
+        private static volatile bool _cleanedUp = false;
 
         [STAThread]
         public static void Main(string[] args)
         {
             bool hasMinimizedArg = false;
+            bool isUpdatedRestart = false;
             List<string> sendPaths = new List<string>();
             if (args != null)
             {
@@ -71,6 +74,10 @@ namespace PCControllerApp
                         string.Equals(arg, "-m", StringComparison.OrdinalIgnoreCase))
                     {
                         hasMinimizedArg = true;
+                    }
+                    else if (string.Equals(arg, "--updated", StringComparison.OrdinalIgnoreCase))
+                    {
+                        isUpdatedRestart = true;
                     }
                     else if (string.Equals(arg, "--send", StringComparison.OrdinalIgnoreCase) ||
                              string.Equals(arg, "/send", StringComparison.OrdinalIgnoreCase))
@@ -86,6 +93,19 @@ namespace PCControllerApp
 
             bool createdNew;
             _singleInstanceMutex = new Mutex(true, "Local\\PCController_SingleInstance_v4", out createdNew);
+            if (!createdNew && isUpdatedRestart)
+            {
+                try
+                {
+                    // Wait smoothly for the previous pre-update instance to finish closing
+                    createdNew = _singleInstanceMutex.WaitOne(6000);
+                }
+                catch (AbandonedMutexException)
+                {
+                    createdNew = true;
+                }
+                catch { }
+            }
             if (!createdNew)
             {
                 if (sendPaths.Count > 0)
@@ -315,27 +335,31 @@ namespace PCControllerApp
         {
             ThreadPool.QueueUserWorkItem(delegate
             {
-                try
+                lock (RestartLock)
                 {
-                    UdpDiscoveryEngine.Stop();
-                    HttpServerEngine.Stop();
-                    Thread.Sleep(250);
-                    HttpServerEngine.Start(Settings.port);
-                    UdpDiscoveryEngine.Start(Settings.discovery_port);
-                    ToastManager.ShowOrUpdate(new ToastPayload
+                    try
                     {
-                        id = "server_restart",
-                        kind = "success",
-                        title = "Server Restarted",
-                        subtitle = string.Format("Listening on TCP {0} / UDP {1}", Settings.port, Settings.discovery_port),
-                        badge = "ONLINE",
-                        duration_ms = 3200,
-                        sound = "done"
-                    });
-                }
-                catch (Exception ex)
-                {
-                    AppLogger.Info("Server", "Restart failed: " + ex.Message);
+                        UdpDiscoveryEngine.Stop();
+                        HttpServerEngine.Stop();
+                        Thread.Sleep(250);
+                        if (_shuttingDown) return;
+                        HttpServerEngine.Start(Settings.port);
+                        UdpDiscoveryEngine.Start(Settings.discovery_port);
+                        ToastManager.ShowOrUpdate(new ToastPayload
+                        {
+                            id = "server_restart",
+                            kind = "success",
+                            title = "Server Restarted",
+                            subtitle = string.Format("Listening on TCP {0} / UDP {1}", Settings.port, Settings.discovery_port),
+                            badge = "ONLINE",
+                            duration_ms = 3200,
+                            sound = "done"
+                        });
+                    }
+                    catch (Exception ex)
+                    {
+                        AppLogger.Info("Server", "Restart failed: " + ex.Message);
+                    }
                 }
             });
         }
@@ -376,6 +400,8 @@ namespace PCControllerApp
 
         private static void CleanupOnExit()
         {
+            if (_cleanedUp) return;
+            _cleanedUp = true;
             _shuttingDown = true;
             try { ClipboardManagerService.Stop(); } catch { }
             try { TelemetryEngine.Stop(); } catch { }

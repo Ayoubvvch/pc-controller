@@ -359,8 +359,14 @@ namespace PCControllerApp
                         DispatchToUi(delegate { onProgress(100, "Launching seamless installer..."); });
                     }
 
+                    // Release TCP 5050 & UDP 5051 sockets BEFORE spawning updater script
+                    // so neither the dying process nor any child process can keep them bound.
+                    try { UdpDiscoveryEngine.Stop(); } catch { }
+                    try { HttpServerEngine.Stop(); } catch { }
+                    Thread.Sleep(250);
+
                     LaunchSelfUpdaterScript(downloadPath, updateMode);
-                    Thread.Sleep(350);
+                    Thread.Sleep(250);
                     DispatchToUi(delegate { Program.QuitApplication(); });
                 }
                 catch (Exception ex)
@@ -403,13 +409,20 @@ namespace PCControllerApp
             sb.AppendLine("@echo off");
             sb.AppendLine("setlocal");
             sb.AppendLine("set PID=" + myPid);
+            sb.AppendLine("set /a TRIES=0");
             sb.AppendLine(":waitloop");
-            // Exact PID token match prevents substring collisions (e.g. PID 123 matching 1234)
-            sb.AppendLine("tasklist /FI \"PID eq %PID%\" /NH 2>NUL | findstr /R /C:\" %PID% \" >NUL");
+            // Locale-independent CSV PID match avoids substring collisions & localized tasklist text
+            sb.AppendLine("tasklist /FI \"PID eq %PID%\" /FO CSV /NH 2>NUL | findstr /C:\",\\\"%PID%\\\",\" >NUL");
             sb.AppendLine("if %ERRORLEVEL%==0 (");
+            sb.AppendLine("  set /a TRIES+=1");
+            sb.AppendLine("  if %TRIES% GEQ 10 (");
+            sb.AppendLine("    taskkill /F /T /PID %PID% >NUL 2>&1");
+            sb.AppendLine("    goto afterwait");
+            sb.AppendLine("  )");
             sb.AppendLine("  timeout /t 1 /nobreak >NUL");
             sb.AppendLine("  goto waitloop");
             sb.AppendLine(")");
+            sb.AppendLine(":afterwait");
             sb.AppendLine("timeout /t 1 /nobreak >NUL");
 
             if (updateMode == "SetupExe")
@@ -418,7 +431,8 @@ namespace PCControllerApp
                     Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
                     "Programs", "PCController", "PCController.exe");
                 sb.AppendLine(string.Format("start /wait \"\" \"{0}\" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART", downloadedFile));
-                sb.AppendLine(string.Format("if exist \"{0}\" (start \"\" \"{0}\") else (if exist \"{1}\" start \"\" \"{1}\")", installedExe, currentExe));
+                sb.AppendLine("timeout /t 1 /nobreak >NUL");
+                sb.AppendLine(string.Format("if exist \"{0}\" (start \"\" \"{0}\" --updated) else (if exist \"{1}\" start \"\" \"{1}\" --updated)", installedExe, currentExe));
             }
             else if (updateMode == "PortableZip")
             {
@@ -428,20 +442,22 @@ namespace PCControllerApp
                 sb.AppendLine(string.Format("if exist \"{0}\\PCController.exe\" copy /Y \"{0}\\PCController.exe\" \"{1}\"", extractDir, currentExe));
                 sb.AppendLine(string.Format("if exist \"{0}\\Win11-Share\" xcopy /E /I /Y \"{0}\\Win11-Share\" \"{1}\\Win11-Share\" >NUL 2>&1", extractDir, currentDir));
                 sb.AppendLine(string.Format("rmdir /S /Q \"{0}\" >NUL 2>&1", extractDir));
-                sb.AppendLine(string.Format("start \"\" \"{0}\"", currentExe));
+                sb.AppendLine("timeout /t 1 /nobreak >NUL");
+                sb.AppendLine(string.Format("start \"\" \"{0}\" --updated", currentExe));
             }
             else
             {
                 sb.AppendLine(string.Format("copy /Y \"{0}\" \"{1}\"", downloadedFile, currentExe));
-                sb.AppendLine(string.Format("start \"\" \"{0}\"", currentExe));
+                sb.AppendLine("timeout /t 1 /nobreak >NUL");
+                sb.AppendLine(string.Format("start \"\" \"{0}\" --updated", currentExe));
             }
 
             sb.AppendLine("del /f /q \"%~f0\" >NUL 2>&1");
             File.WriteAllText(cmdPath, sb.ToString(), Encoding.Default);
 
+            // UseShellExecute = true launches via ShellExecuteEx so ZERO socket/pipe handles are inherited!
             ProcessStartInfo psi = new ProcessStartInfo("cmd.exe", "/c \"" + cmdPath + "\"");
-            psi.UseShellExecute = false;
-            psi.CreateNoWindow = true;
+            psi.UseShellExecute = true;
             psi.WindowStyle = ProcessWindowStyle.Hidden;
             Process.Start(psi);
         }

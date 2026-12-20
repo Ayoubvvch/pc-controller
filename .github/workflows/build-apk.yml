@@ -83,7 +83,7 @@ jobs:
             $iscc = @("C:\Program Files (x86)\Inno Setup 6\ISCC.exe", "C:\Program Files\Inno Setup 6\ISCC.exe") | Where-Object { Test-Path $_ } | Select-Object -First 1
           }
           if (-not $iscc) { throw "ISCC.exe not found!" }
-          & $iscc "/DAppVersion=4.6.0" "windows_app\installer.iss"
+          & $iscc "/DAppVersion=4.6.1" "windows_app\installer.iss"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Get-Item "windows_app\dist\PCControllerSetup.exe" | Format-List Name, Length
 
@@ -98,7 +98,7 @@ jobs:
           Copy-Item "windows_app\PCController.exe" -Destination $portableStage -Force
           Copy-Item "windows_app\win11_share\*" -Destination $shareDst -Force
           $readmeLines = @(
-            "PC Controller Portable v4.6.0",
+            "PC Controller Portable v4.6.1",
             "==============================",
             "1. Double-click PCController.exe to start immediately (zero installation needed).",
             "2. Windows 11 native Share menu (optional):",
@@ -143,16 +143,16 @@ jobs:
         run: ./gradlew assembleDebug --stacktrace
 
       - name: Rename APK for Release
-        run: cp app/build/outputs/apk/debug/app-debug.apk PCRemote-v4.6.0.apk
+        run: cp app/build/outputs/apk/debug/app-debug.apk PCRemote-v4.6.1.apk
 
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
           name: PCRemote-APK
-          path: PCRemote-v4.6.0.apk
+          path: PCRemote-v4.6.1.apk
 
   release:
-    name: Publish GitHub Release v4.6.0
+    name: Publish GitHub Release v4.6.1
     needs: [ build-windows, build-android ]
     runs-on: ubuntu-latest
     if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master'
@@ -178,43 +178,25 @@ jobs:
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v4.6.0
-          name: "PC Controller v4.6.0 — Obsidian Glass Desktop UI Redesign + True Focus DND"
+          tag_name: v4.6.1
+          name: "PC Controller v4.6.1 — Auto-Update Port 5050 Bind Conflict Fix"
           body: |
-            ### ✨ PC Controller v4.6.0 — Obsidian Glass Redesign, True Focus Mode (DND) & Bug Fixes
+            ### 🔧 PC Controller v4.6.1 — Hotfix for Auto-Update Port 5050 Conflict
 
-            #### 🎨 Complete Windows Desktop UI Overhaul (DPI-Aware 100%–200%)
-            * **6 Clean, Organized Pages** with native Windows 10/11 dark title bar, dark scrollbars, rounded recessed input frames, and antialiased GDI+ vector icons (no more ugly emoji/border hacks or clipped overlaps!):
-              * **Overview:** Copyable IP address pill, `ONLINE`/`OFFLINE` badge, 2×2 action tiles, 4 live KPI tiles (`CPU`/`RAM`/`DISK`/`POWER`), real-time dual-series CPU/RAM **Sparkline chart**, active window readout, smooth Master Volume slider (scroll-wheel supported), Focus/DND & Power Timer banners, and recent activity preview.
-              * **Paired Devices:** Clean cards with Copy ID, empty state, and confirmation-protected Revoke.
-              * **Transfers:** Interactive dashed Drag & Drop zone (`Send Files` & `Send Folder`), clean receive folder bar, and **zero-flicker in-place card updates** with `Clear Completed`.
-              * **Photo Vault (`P:`):** Full v4.5.0 Drive `P:` Vault preserved & redesigned cleanly — Hero drive card with bold letter badge, mount switch, drive picker, 4 KPI library tiles (`Photos`, `Videos`, `Vault Size`, `Dups Skipped`), `Open Gallery`, `Import Folder`, `Rebuild Index`, persistence toggles, and System-Wide DOS Device registration.
-              * **Activity Console:** Dedicated color-coded log console with tag filter pills (`ALL`, `CMD`, `TRANSFER`, `AUTH`, `DND`, `SYSTEM`), Copy, File, and Clear.
-              * **Settings & Updates:** Clean grouped cards with deterministic layout — Software Updates, Focus Mode (DND), Windows Integration (with live Win11 Share `INSTALLED` badge), and Network Ports.
-            * **Redesigned Glass Toast HUD & Pairing Dialog:** Dynamic pill/badge measurement, left accent rail, frosted obsidian sheen, custom vector shield icon, smooth custom countdown strip, and Win11 rounded corners.
-
-            #### 🌙 True Focus Mode / Do Not Disturb (DND)
-            * Previously DND only muted sounds while still popping up floating bottom `Photo Vault Syncing`, `transfer_out`, `transfer_in`, and `error` overlays right over your study screen!
-            * **Now DND silences 100% of ALL sounds AND hides 100% of ALL floating bottom overlays** (including Photo Vault sync, transfers, clipboard, info, warning & errors — optional off-by-default switch for critical errors), tracks muted alert count, and **dismisses active toasts immediately** when turned ON.
-            * 1-click **Focus (DND)** toggle added in the Windows header bar, System Tray menu, Settings, AND inside the **Android System & Power Hub** (`POST /api/dnd` + `dnd on`/`dnd off` commands).
-
-            #### 🛠️ Bug Fixes & Reliability
-            * Fixed `KeyNotFoundException` crash when viewing an active scheduled power timer (`active` & `target_time` missing from `PowerManager.GetActiveStatus()`).
-            * Fixed wrong dictionary keys (`total_bytes`/`total_size_str` → `size_bytes`/`size_str`) in `OutboxManager.EnqueuePaths` so shared folders report real sizes.
-            * Fixed `ClipboardManagerService.WaitAndGetState` lock-order deadlock risk with `WM_CLIPBOARDUPDATE`.
-            * Eliminated 120ms UI-thread stall via non-blocking `TelemetryEngine.GetStatsNonBlocking()`.
-            * Fixed `AudioEngine` COM reference leaks on every telemetry tick.
-            * Fixed truncated streaming uploads falsely reporting HTTP 200 "Saved", rejected unsupported chunked uploads cleanly, and guarded stuck HTTP download toasts on disconnect.
-            * Fixed `LaunchSelfUpdaterScript` PID substring collision & added fallback launch path.
-            * Unified firewall rule names (`PC Controller TCP`/`UDP`/`App`), added 2 MB `app.log` rotation, and disposed WinForms timers cleanly.
+            #### 🛠️ What Was Fixed
+            * **Fixed `Port 5050 bind error: Only one usage of each socket address` after auto-updating or restarting the server:**
+              1. **Cleared OS Handle Inheritance (`SetHandleInformation(HANDLE_FLAG_INHERIT = 0)`):** Child processes (including `apply_update.cmd` and PowerShell) can no longer inherit listening sockets on TCP `5050` / UDP `5051` from `PCController.exe`.
+              2. **Clean Updater Launch (`UseShellExecute = true` + pre-stop sockets):** `UpdateManager` now cleanly stops both `HttpServerEngine` & `UdpDiscoveryEngine` *before* launching `apply_update.cmd` via `ShellExecuteEx`, with locale-safe CSV PID tracking, 10s stuck-process kill fallback, and `--updated` single-instance mutex handoff.
+              3. **Eliminated `HttpServerEngine` / `UdpDiscoveryEngine` Restart Race:** Added generation counters, `ExclusiveAddressUse = true`, lock-free `Join()` on stop, silent startup retry grace window (`4 × 750ms`), and auto-dismiss of `port_busy` toast once bound.
+              4. **Serialized `Program.RestartServer()`** and made `CleanupOnExit()` idempotent.
 
             #### 📦 Downloads (3 Clean Assets Only)
-            1. **`PCControllerSetup.exe`** — All-in-One Installer (Desktop App + Native C++/WinRT Win11 Share `MSIX` + Firewall + Context Menu + Autostart).
-            2. **`PCController-Portable.zip`** — Tiny extract-and-run bundle (`PCController.exe` + `Win11-Share\` + in-place updater).
-            3. **`PCRemote-v4.6.0.apk`** — Android app with background Photo Vault auto-backup, instant outbox receiver & PC Focus Mode (DND) toggle.
+            1. **`PCControllerSetup.exe`** — All-in-One Windows Installer.
+            2. **`PCController-Portable.zip`** — Portable ZIP bundle.
+            3. **`PCRemote-v4.6.1.apk`** — Android app (unchanged features from v4.6.0).
           files: |
             PCControllerSetup.exe
             PCController-Portable.zip
-            PCRemote-v4.6.0.apk
+            PCRemote-v4.6.1.apk
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

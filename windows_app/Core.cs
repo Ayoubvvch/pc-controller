@@ -21,7 +21,7 @@ namespace PCControllerApp
 {
     internal static class AppPaths
     {
-        public const string Version = "4.6.0";
+        public const string Version = "4.6.1";
         public const string RepoOwner = "Ayoubvvch";
         public const string RepoName = "pc-controller";
 
@@ -155,6 +155,20 @@ namespace PCControllerApp
                 }
                 catch { }
             }
+        }
+    }
+
+    internal static class NativeHandleUtils
+    {
+        private const uint HANDLE_FLAG_INHERIT = 0x00000001;
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool SetHandleInformation(IntPtr hObject, uint dwMask, uint dwFlags);
+
+        public static void DisableHandleInheritance(IntPtr handle)
+        {
+            if (handle == IntPtr.Zero || handle == new IntPtr(-1)) return;
+            try { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0); } catch { }
         }
     }
 

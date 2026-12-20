@@ -247,6 +247,30 @@ namespace PCControllerApp
             catch { }
         }
 
+        public static void DismissById(string toastId)
+        {
+            if (string.IsNullOrEmpty(toastId) || Program.UiHost == null || Program.UiHost.IsDisposed) return;
+            Action act = delegate
+            {
+                for (int i = Active.Count - 1; i >= 0; i--)
+                {
+                    if (Active[i].ToastId == toastId)
+                    {
+                        GlassToastForm f = Active[i];
+                        Active.RemoveAt(i);
+                        try { f.DismissImmediate(); } catch { }
+                    }
+                }
+                RepositionAll();
+            };
+            try
+            {
+                if (Program.UiHost.InvokeRequired) Program.UiHost.BeginInvoke((MethodInvoker)delegate { act(); });
+                else act();
+            }
+            catch { }
+        }
+
         public static int ActiveCount
         {
             get { return Active.Count; }

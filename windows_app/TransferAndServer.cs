@@ -1277,7 +1277,10 @@ namespace PCControllerApp
 
     internal static class HttpServerEngine
     {
+        private static readonly object StateLock = new object();
         private static TcpListener _listener;
+        private static Thread _acceptThread;
+        private static int _generation = 0;
         private static volatile bool _running = false;
         private static volatile bool _bound = false;
         public static bool IsRunning { get { return _running && _bound; } }
@@ -1285,25 +1288,58 @@ namespace PCControllerApp
 
         public static void Start(int port)
         {
-            Stop();
-            _running = true;
-            _bound = false;
-            try { ThreadPool.SetMinThreads(16, 16); } catch { }
-            Thread t = new Thread(delegate() { ListenLoop(port); });
-            t.IsBackground = true;
-            t.Name = "HttpServerAccept";
+            int myGen;
+            Thread oldThread;
+            Thread t;
+            lock (StateLock)
+            {
+                oldThread = StopLocked();
+            }
+            if (oldThread != null && oldThread != Thread.CurrentThread)
+            {
+                try { oldThread.Join(1500); } catch { }
+            }
+            lock (StateLock)
+            {
+                _running = true;
+                _bound = false;
+                myGen = Interlocked.Increment(ref _generation);
+                try { ThreadPool.SetMinThreads(16, 16); } catch { }
+                t = new Thread(delegate() { ListenLoop(port, myGen); });
+                t.IsBackground = true;
+                t.Name = "HttpServerAccept";
+                _acceptThread = t;
+            }
             t.Start();
             RaiseState();
         }
 
         public static void Stop()
         {
+            Thread threadToJoin;
+            lock (StateLock)
+            {
+                threadToJoin = StopLocked();
+            }
+            if (threadToJoin != null && threadToJoin != Thread.CurrentThread)
+            {
+                try { threadToJoin.Join(1500); } catch { }
+            }
+            RaiseState();
+        }
+
+        private static Thread StopLocked()
+        {
             _running = false;
             _bound = false;
+            Interlocked.Increment(ref _generation);
             OutboxManager.WakeWaiters();
-            try { if (_listener != null) _listener.Stop(); } catch { }
+            TcpListener listenerToClose = _listener;
             _listener = null;
-            RaiseState();
+            Thread threadToJoin = _acceptThread;
+            _acceptThread = null;
+            try { if (listenerToClose != null) listenerToClose.Stop(); } catch { }
+            return threadToJoin;
         }
 
         private static void RaiseState()
@@ -1312,30 +1348,59 @@ namespace PCControllerApp
             if (cb != null) { try { cb(); } catch { } }
         }
 
-        private static void ListenLoop(int port)
+        private static void ListenLoop(int port, int myGen)
         {
             bool alertedPortBusy = false;
-            while (_running)
+            int bindFailures = 0;
+            while (_running && Thread.VolatileRead(ref _generation) == myGen)
             {
+                TcpListener localListener = null;
                 try
                 {
-                    _listener = new TcpListener(IPAddress.Any, port);
-                    _listener.Start();
+                    localListener = new TcpListener(IPAddress.Any, port);
+                    localListener.ExclusiveAddressUse = true;
+                    localListener.Start();
+                    // Prevent any child process (cmd/powershell/ssh/updater) from inheriting port 5050
+                    try { NativeHandleUtils.DisableHandleInheritance(localListener.Server.Handle); } catch { }
+
+                    lock (StateLock)
+                    {
+                        if (!_running || Thread.VolatileRead(ref _generation) != myGen)
+                        {
+                            try { localListener.Stop(); } catch { }
+                            break;
+                        }
+                        _listener = localListener;
+                    }
+
                     _bound = true;
-                    alertedPortBusy = false;
+                    bindFailures = 0;
+                    if (alertedPortBusy)
+                    {
+                        alertedPortBusy = false;
+                        ToastManager.DismissById("port_busy");
+                    }
                     RaiseState();
                     AppLogger.Info("HTTP", string.Format("Server v{0} listening on port {1}", AppPaths.Version, port));
-                    while (_running)
+                    while (_running && Thread.VolatileRead(ref _generation) == myGen)
                     {
-                        TcpClient client = _listener.AcceptTcpClient();
+                        TcpClient client = localListener.AcceptTcpClient();
+                        try { NativeHandleUtils.DisableHandleInheritance(client.Client.Handle); } catch { }
                         ThreadPool.QueueUserWorkItem(delegate { HandleConnection(client); });
                     }
                 }
                 catch (Exception ex)
                 {
                     _bound = false;
+                    if (!_running || Thread.VolatileRead(ref _generation) != myGen) break;
                     RaiseState();
-                    if (!_running) break;
+                    bindFailures++;
+                    // Silent grace window for 1-3 quick retries while previous instance/updater releases port 5050
+                    if (bindFailures <= 4)
+                    {
+                        Thread.Sleep(750);
+                        continue;
+                    }
                     AppLogger.Info("HTTP", string.Format("Port {0} bind error: {1}", port, ex.Message));
                     if (!alertedPortBusy)
                     {
@@ -1352,6 +1417,14 @@ namespace PCControllerApp
                         });
                     }
                     Thread.Sleep(2000);
+                }
+                finally
+                {
+                    try { if (localListener != null) localListener.Stop(); } catch { }
+                    lock (StateLock)
+                    {
+                        if (object.ReferenceEquals(_listener, localListener)) _listener = null;
+                    }
                 }
             }
         }
@@ -2314,47 +2387,109 @@ namespace PCControllerApp
 
     internal static class UdpDiscoveryEngine
     {
+        private static readonly object StateLock = new object();
         private static UdpClient _udp;
+        private static Thread _udpThread;
+        private static int _generation = 0;
         private static volatile bool _running = false;
 
         public static void Start(int port)
         {
-            Stop();
-            _running = true;
-            Thread t = new Thread(delegate()
+            Thread oldThread;
+            int myGen;
+            Thread t;
+            lock (StateLock)
             {
-                while (_running)
-                {
-                    try
-                    {
-                        _udp = new UdpClient(port);
-                        while (_running)
-                        {
-                            IPEndPoint ep = new IPEndPoint(IPAddress.Any, 0);
-                            byte[] data = _udp.Receive(ref ep);
-                            string msg = Encoding.UTF8.GetString(data);
-                            if (msg.Contains("PC_REMOTE_DISCOVER") || msg.Contains("PING") || msg.Contains("DISCOVER"))
-                            {
-                                string resp = string.Format(
-                                    "{{\"service\":\"pc-remote-controller\",\"version\":\"{0}\",\"port\":{1},\"hostname\":\"{2}\",\"os\":\"Windows\",\"status\":\"ready\"}}",
-                                    AppPaths.Version, Program.Settings.port, Environment.MachineName.Replace("\"", ""));
-                                byte[] rb = Encoding.UTF8.GetBytes(resp);
-                                _udp.Send(rb, rb.Length, ep);
-                            }
-                        }
-                    }
-                    catch { if (!_running) break; Thread.Sleep(1500); }
-                    finally { try { if (_udp != null) _udp.Close(); } catch { } }
-                }
-            });
-            t.IsBackground = true;
+                oldThread = StopLocked();
+            }
+            if (oldThread != null && oldThread != Thread.CurrentThread)
+            {
+                try { oldThread.Join(1000); } catch { }
+            }
+            lock (StateLock)
+            {
+                _running = true;
+                myGen = Interlocked.Increment(ref _generation);
+                t = new Thread(delegate() { ListenLoop(port, myGen); });
+                t.IsBackground = true;
+                t.Name = "UdpDiscovery";
+                _udpThread = t;
+            }
             t.Start();
         }
 
         public static void Stop()
         {
+            Thread threadToJoin;
+            lock (StateLock)
+            {
+                threadToJoin = StopLocked();
+            }
+            if (threadToJoin != null && threadToJoin != Thread.CurrentThread)
+            {
+                try { threadToJoin.Join(1000); } catch { }
+            }
+        }
+
+        private static Thread StopLocked()
+        {
             _running = false;
-            try { if (_udp != null) _udp.Close(); } catch { }
+            Interlocked.Increment(ref _generation);
+            UdpClient udpToClose = _udp;
+            _udp = null;
+            Thread threadToJoin = _udpThread;
+            _udpThread = null;
+            try { if (udpToClose != null) udpToClose.Close(); } catch { }
+            return threadToJoin;
+        }
+
+        private static void ListenLoop(int port, int myGen)
+        {
+            while (_running && Thread.VolatileRead(ref _generation) == myGen)
+            {
+                UdpClient localUdp = null;
+                try
+                {
+                    localUdp = new UdpClient(port);
+                    try { NativeHandleUtils.DisableHandleInheritance(localUdp.Client.Handle); } catch { }
+                    lock (StateLock)
+                    {
+                        if (!_running || Thread.VolatileRead(ref _generation) != myGen)
+                        {
+                            try { localUdp.Close(); } catch { }
+                            break;
+                        }
+                        _udp = localUdp;
+                    }
+                    while (_running && Thread.VolatileRead(ref _generation) == myGen)
+                    {
+                        IPEndPoint ep = new IPEndPoint(IPAddress.Any, 0);
+                        byte[] data = localUdp.Receive(ref ep);
+                        string msg = Encoding.UTF8.GetString(data);
+                        if (msg.Contains("PC_REMOTE_DISCOVER") || msg.Contains("PING") || msg.Contains("DISCOVER"))
+                        {
+                            string resp = string.Format(
+                                "{{\"service\":\"pc-remote-controller\",\"version\":\"{0}\",\"port\":{1},\"hostname\":\"{2}\",\"os\":\"Windows\",\"status\":\"ready\"}}",
+                                AppPaths.Version, Program.Settings.port, Environment.MachineName.Replace("\"", ""));
+                            byte[] rb = Encoding.UTF8.GetBytes(resp);
+                            localUdp.Send(rb, rb.Length, ep);
+                        }
+                    }
+                }
+                catch
+                {
+                    if (!_running || Thread.VolatileRead(ref _generation) != myGen) break;
+                    Thread.Sleep(1500);
+                }
+                finally
+                {
+                    try { if (localUdp != null) localUdp.Close(); } catch { }
+                    lock (StateLock)
+                    {
+                        if (object.ReferenceEquals(_udp, localUdp)) _udp = null;
+                    }
+                }
+            }
         }
     }
 }
