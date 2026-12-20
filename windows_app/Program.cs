@@ -20,6 +20,36 @@ namespace PCControllerApp
         public static Control UiHost;
         public static TrayHub Tray;
         public static Icon AppIcon;
+        public static event Action OnDndChanged;
+
+        public static void SetDndMode(bool enabled, string source)
+        {
+            if (Settings == null) return;
+            bool changed = Settings.silent_mode != enabled;
+            Settings.silent_mode = enabled;
+            Settings.Save();
+            if (enabled) ToastManager.DismissAll();
+            else ToastManager.ResetSuppressedCount();
+            if (changed)
+            {
+                AppLogger.Info("DND", enabled
+                    ? ("Focus Mode (DND) ON — all sounds & popups silenced" + (string.IsNullOrEmpty(source) ? "" : " (" + source + ")"))
+                    : ("Focus Mode (DND) OFF — notifications resumed" + (string.IsNullOrEmpty(source) ? "" : " (" + source + ")")));
+            }
+            Action cb = OnDndChanged;
+            if (cb != null) { try { cb(); } catch { } }
+            if (Tray != null)
+            {
+                if (_mainWindow != null && !_mainWindow.IsDisposed && _mainWindow.IsHandleCreated && _mainWindow.InvokeRequired)
+                {
+                    try { _mainWindow.BeginInvoke((MethodInvoker)delegate { if (Tray != null) Tray.SyncChecks(); }); } catch { }
+                }
+                else
+                {
+                    Tray.SyncChecks();
+                }
+            }
+        }
 
         private const string PipeName = "PCController_CmdPipe_v4";
         private static DashboardWindow _mainWindow;
@@ -321,12 +351,14 @@ namespace PCControllerApp
                     {
                         _mainWindow.BeginInvoke((MethodInvoker)delegate
                         {
+                            ToastManager.DismissAll();
                             _mainWindow.ForceClose();
                             Application.Exit();
                         });
                     }
                     else
                     {
+                        ToastManager.DismissAll();
                         _mainWindow.ForceClose();
                         Application.Exit();
                     }

@@ -8,7 +8,7 @@
   <Identity
     Name="Ayoubvvch.PCControllerShare"
     Publisher="CN=Ayoubvvch PC Controller"
-    Version="4.4.0.0"
+    Version="4.6.0.0"
     ProcessorArchitecture="x64" />
 
   <Properties>

@@ -1,4 +1,4 @@
-# 🎮 PC Controller (v4.5.0 — Persistent Phone Photos Vault `P:` + Win11 Share)
+# 🎮 PC Controller (v4.6.0 — Obsidian Glass UI + True Focus DND + Photo Vault `P:`)
 
 > Ultra-lightweight, zero-dependency command center to remotely control, monitor, and share files & links seamlessly between your Windows PC and Android phone over Wi-Fi.
 
@@ -20,12 +20,12 @@ Every release ships **only 3 clean packages**:
 2. **`PCController-Portable.zip`** — **Extract & Run Anywhere (~235 KB):**
    * Unzip and run `PCController.exe` directly — zero installation required!
    * Includes optional `Win11-Share\Install-Win11-Share.cmd` (or 1-click **"Enable Win11 Share"** inside the app Control Center) plus automatic in-place portable updates.
-3. **`PCRemote-v4.5.0.apk`** — **Android App:**
-   * Material 3 UI, Live Screen Clicker (`2.6x` Magnifier Loupe + Auto-Refresh), Wireless Trackpad, Win+V Pin/Delete & Image Clipboard Sync, **Smart Wi-Fi Photo Vault Auto-Backup to Drive `P:`**, and **true background PC ➔ Phone delivery** (via `/api/outbox/wait` long-poll inside `PcBackgroundService`).
+3. **`PCRemote-v4.6.0.apk`** — **Android App:**
+   * Material 3 UI, Live Screen Clicker (`2.6x` Magnifier Loupe + Auto-Refresh), Wireless Trackpad, Win+V Pin/Delete & Image Clipboard Sync, **Smart Wi-Fi Photo Vault Auto-Backup to Drive `P:`**, **PC Focus Mode (DND) toggle**, and **true background PC ➔ Phone delivery** (via `/api/outbox/wait` long-poll inside `PcBackgroundService`).
 
 ---
 
-## 🏗️ Architecture (v4.4.0)
+## 🏗️ Architecture (v4.6.0)
 
 ```
 ┌────────────────────────────────────────┐                     Wi-Fi / LAN                     ┌────────────────────────────────────────┐
@@ -55,4 +55,4 @@ Every release ships **only 3 clean packages**:
 * **Portable:** Download **`PCController-Portable.zip`**, extract anywhere, and double-click **`PCController.exe`**.
 
 ### 📱 Android Phone
-Download and install **`PCRemote-v4.4.0.apk`** from [**GitHub Releases**](https://github.com/Ayoubvvch/pc-controller/releases) (upgrades seamlessly in-place with preserved signing key).
+Download and install **`PCRemote-v4.6.0.apk`** from [**GitHub Releases**](https://github.com/Ayoubvvch/pc-controller/releases) (upgrades seamlessly in-place with preserved signing key).

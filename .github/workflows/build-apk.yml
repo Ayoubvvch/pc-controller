@@ -83,7 +83,7 @@ jobs:
             $iscc = @("C:\Program Files (x86)\Inno Setup 6\ISCC.exe", "C:\Program Files\Inno Setup 6\ISCC.exe") | Where-Object { Test-Path $_ } | Select-Object -First 1
           }
           if (-not $iscc) { throw "ISCC.exe not found!" }
-          & $iscc "/DAppVersion=4.5.0" "windows_app\installer.iss"
+          & $iscc "/DAppVersion=4.6.0" "windows_app\installer.iss"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Get-Item "windows_app\dist\PCControllerSetup.exe" | Format-List Name, Length
 
@@ -98,7 +98,7 @@ jobs:
           Copy-Item "windows_app\PCController.exe" -Destination $portableStage -Force
           Copy-Item "windows_app\win11_share\*" -Destination $shareDst -Force
           $readmeLines = @(
-            "PC Controller Portable v4.5.0",
+            "PC Controller Portable v4.6.0",
             "==============================",
             "1. Double-click PCController.exe to start immediately (zero installation needed).",
             "2. Windows 11 native Share menu (optional):",
@@ -143,16 +143,16 @@ jobs:
         run: ./gradlew assembleDebug --stacktrace
 
       - name: Rename APK for Release
-        run: cp app/build/outputs/apk/debug/app-debug.apk PCRemote-v4.5.0.apk
+        run: cp app/build/outputs/apk/debug/app-debug.apk PCRemote-v4.6.0.apk
 
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
           name: PCRemote-APK
-          path: PCRemote-v4.5.0.apk
+          path: PCRemote-v4.6.0.apk
 
   release:
-    name: Publish GitHub Release v4.5.0
+    name: Publish GitHub Release v4.6.0
     needs: [ build-windows, build-android ]
     runs-on: ubuntu-latest
     if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master'
@@ -178,31 +178,43 @@ jobs:
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v4.5.0
-          name: "PC Controller v4.5.0 — Persistent Phone Photos Vault (Drive P:)"
+          tag_name: v4.6.0
+          name: "PC Controller v4.6.0 — Obsidian Glass Desktop UI Redesign + True Focus DND"
           body: |
-            ### 📸 PC Controller v4.5.0 — Smart Persistent Phone Photos Vault (`P:\`)
+            ### ✨ PC Controller v4.6.0 — Obsidian Glass Redesign, True Focus Mode (DND) & Bug Fixes
 
-            #### ✨ What's New in v4.5.0
-            * **💾 1-Click Persistent Drive `P:` (Windows Desktop App):**
-              * Toggle **ON** inside the new **`Photo Vault (P:)`** tab to instantly mount a dedicated **`P:\`** drive (customizable drive letter) backed by any folder you choose on your PC.
-              * **100% Uninstall-Safe & Offline Forever:** Mounted via an independent startup script (`.vault\mount_vault.vbs` + separate `PhonePhotosVaultDrive` Run key, plus optional **System-Wide Admin** `DOS Devices` mode). Uninstalling PC Controller **never** deletes your photos or unlinks Drive `P:\`!
-            * **🧠 Google Photos-Style Smart Organization & Zero-Waste Storage:**
-              * Automatically sorts photos/videos by real **EXIF Date Taken** into **`Timeline\YYYY\YYYY-MM MMM\`**.
-              * Creates zero-byte **NTFS Hard Links** for **`Albums\<AlbumName>\`**, **`Videos\`**, and rolling **`Recent\`** (latest 120 items).
-              * Real-time **SHA-256 deduplication** prevents duplicate storage across re-syncs and imports.
-            * **🌌 Standalone Offline Web Gallery (`P:\Gallery.html`):**
-              * Double-click `P:\Gallery.html` anytime — even offline with your phone disconnected or the app uninstalled — for a darkroom timeline, album/year filters, instant search, lightbox viewer, slideshow, and EXIF details!
-            * **📱 Android Smart Wi-Fi Auto-Backup:**
-              * Enable **`Photo Vault (Drive P:)`** inside the Android Dashboard sheet to automatically stream new photos (and optional videos) with batch SHA-256 deduplication straight into Drive `P:\`!
+            #### 🎨 Complete Windows Desktop UI Overhaul (DPI-Aware 100%–200%)
+            * **6 Clean, Organized Pages** with native Windows 10/11 dark title bar, dark scrollbars, rounded recessed input frames, and antialiased GDI+ vector icons (no more ugly emoji/border hacks or clipped overlaps!):
+              * **Overview:** Copyable IP address pill, `ONLINE`/`OFFLINE` badge, 2×2 action tiles, 4 live KPI tiles (`CPU`/`RAM`/`DISK`/`POWER`), real-time dual-series CPU/RAM **Sparkline chart**, active window readout, smooth Master Volume slider (scroll-wheel supported), Focus/DND & Power Timer banners, and recent activity preview.
+              * **Paired Devices:** Clean cards with Copy ID, empty state, and confirmation-protected Revoke.
+              * **Transfers:** Interactive dashed Drag & Drop zone (`Send Files` & `Send Folder`), clean receive folder bar, and **zero-flicker in-place card updates** with `Clear Completed`.
+              * **Photo Vault (`P:`):** Full v4.5.0 Drive `P:` Vault preserved & redesigned cleanly — Hero drive card with bold letter badge, mount switch, drive picker, 4 KPI library tiles (`Photos`, `Videos`, `Vault Size`, `Dups Skipped`), `Open Gallery`, `Import Folder`, `Rebuild Index`, persistence toggles, and System-Wide DOS Device registration.
+              * **Activity Console:** Dedicated color-coded log console with tag filter pills (`ALL`, `CMD`, `TRANSFER`, `AUTH`, `DND`, `SYSTEM`), Copy, File, and Clear.
+              * **Settings & Updates:** Clean grouped cards with deterministic layout — Software Updates, Focus Mode (DND), Windows Integration (with live Win11 Share `INSTALLED` badge), and Network Ports.
+            * **Redesigned Glass Toast HUD & Pairing Dialog:** Dynamic pill/badge measurement, left accent rail, frosted obsidian sheen, custom vector shield icon, smooth custom countdown strip, and Win11 rounded corners.
+
+            #### 🌙 True Focus Mode / Do Not Disturb (DND)
+            * Previously DND only muted sounds while still popping up floating bottom `Photo Vault Syncing`, `transfer_out`, `transfer_in`, and `error` overlays right over your study screen!
+            * **Now DND silences 100% of ALL sounds AND hides 100% of ALL floating bottom overlays** (including Photo Vault sync, transfers, clipboard, info, warning & errors — optional off-by-default switch for critical errors), tracks muted alert count, and **dismisses active toasts immediately** when turned ON.
+            * 1-click **Focus (DND)** toggle added in the Windows header bar, System Tray menu, Settings, AND inside the **Android System & Power Hub** (`POST /api/dnd` + `dnd on`/`dnd off` commands).
+
+            #### 🛠️ Bug Fixes & Reliability
+            * Fixed `KeyNotFoundException` crash when viewing an active scheduled power timer (`active` & `target_time` missing from `PowerManager.GetActiveStatus()`).
+            * Fixed wrong dictionary keys (`total_bytes`/`total_size_str` → `size_bytes`/`size_str`) in `OutboxManager.EnqueuePaths` so shared folders report real sizes.
+            * Fixed `ClipboardManagerService.WaitAndGetState` lock-order deadlock risk with `WM_CLIPBOARDUPDATE`.
+            * Eliminated 120ms UI-thread stall via non-blocking `TelemetryEngine.GetStatsNonBlocking()`.
+            * Fixed `AudioEngine` COM reference leaks on every telemetry tick.
+            * Fixed truncated streaming uploads falsely reporting HTTP 200 "Saved", rejected unsupported chunked uploads cleanly, and guarded stuck HTTP download toasts on disconnect.
+            * Fixed `LaunchSelfUpdaterScript` PID substring collision & added fallback launch path.
+            * Unified firewall rule names (`PC Controller TCP`/`UDP`/`App`), added 2 MB `app.log` rotation, and disposed WinForms timers cleanly.
 
             #### 📦 Downloads (3 Clean Assets Only)
             1. **`PCControllerSetup.exe`** — All-in-One Installer (Desktop App + Native C++/WinRT Win11 Share `MSIX` + Firewall + Context Menu + Autostart).
             2. **`PCController-Portable.zip`** — Tiny extract-and-run bundle (`PCController.exe` + `Win11-Share\` + in-place updater).
-            3. **`PCRemote-v4.5.0.apk`** — Android app with background Photo Vault auto-backup & instant outbox receiver.
+            3. **`PCRemote-v4.6.0.apk`** — Android app with background Photo Vault auto-backup, instant outbox receiver & PC Focus Mode (DND) toggle.
           files: |
             PCControllerSetup.exe
             PCController-Portable.zip
-            PCRemote-v4.5.0.apk
+            PCRemote-v4.6.0.apk
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

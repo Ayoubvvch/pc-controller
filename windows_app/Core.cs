@@ -21,7 +21,7 @@ namespace PCControllerApp
 {
     internal static class AppPaths
     {
-        public const string Version = "4.5.0";
+        public const string Version = "4.6.0";
         public const string RepoOwner = "Ayoubvvch";
         public const string RepoName = "pc-controller";
 
@@ -67,6 +67,7 @@ namespace PCControllerApp
         public int discovery_port = 5051;
         public bool sounds_enabled = true;
         public bool silent_mode = false;
+        public bool dnd_allow_errors = false;
         public bool start_minimized = false;
         public bool auto_check_updates = true;
         public string upload_dir = "";
@@ -106,6 +107,7 @@ namespace PCControllerApp
                             if (d.ContainsKey("discovery_port")) s.discovery_port = Convert.ToInt32(d["discovery_port"]);
                             if (d.ContainsKey("sounds_enabled")) s.sounds_enabled = Convert.ToBoolean(d["sounds_enabled"]);
                             if (d.ContainsKey("silent_mode")) s.silent_mode = Convert.ToBoolean(d["silent_mode"]);
+                            if (d.ContainsKey("dnd_allow_errors")) s.dnd_allow_errors = Convert.ToBoolean(d["dnd_allow_errors"]);
                             if (d.ContainsKey("start_minimized")) s.start_minimized = Convert.ToBoolean(d["start_minimized"]);
                             if (d.ContainsKey("auto_check_updates")) s.auto_check_updates = Convert.ToBoolean(d["auto_check_updates"]);
                             if (d.ContainsKey("upload_dir") && d["upload_dir"] != null) s.upload_dir = d["upload_dir"].ToString();
@@ -138,6 +140,7 @@ namespace PCControllerApp
                     d["discovery_port"] = discovery_port;
                     d["sounds_enabled"] = sounds_enabled;
                     d["silent_mode"] = silent_mode;
+                    d["dnd_allow_errors"] = dnd_allow_errors;
                     d["start_minimized"] = start_minimized;
                     d["auto_check_updates"] = auto_check_updates;
                     d["upload_dir"] = upload_dir ?? "";
@@ -170,6 +173,13 @@ namespace PCControllerApp
                 if (Ring.Count > 150) Ring.RemoveAt(0);
                 try
                 {
+                    FileInfo fi = new FileInfo(AppPaths.LogFile);
+                    if (fi.Exists && fi.Length > 2 * 1024 * 1024)
+                    {
+                        string backup = AppPaths.LogFile + ".old";
+                        try { if (File.Exists(backup)) File.Delete(backup); } catch { }
+                        File.Move(AppPaths.LogFile, backup);
+                    }
                     File.AppendAllText(AppPaths.LogFile, DateTime.Now.ToString("yyyy-MM-dd ") + line + Environment.NewLine, Encoding.UTF8);
                 }
                 catch { }
@@ -178,6 +188,15 @@ namespace PCControllerApp
             if (cb != null)
             {
                 try { cb(line); } catch { }
+            }
+        }
+
+        public static void ClearLogs()
+        {
+            lock (LogLock)
+            {
+                Ring.Clear();
+                try { File.WriteAllText(AppPaths.LogFile, "", Encoding.UTF8); } catch { }
             }
         }
 
@@ -305,9 +324,11 @@ namespace PCControllerApp
                 string exe = Application.ExecutablePath;
                 string cmd = string.Format(
                     "netsh advfirewall firewall delete rule name=\"PC Controller App\" >nul 2>&1 & " +
-                    "netsh advfirewall firewall add rule name=\"PC Controller App\" dir=in action=allow program=\"{0}\" enable=yes profile=any & " +
                     "netsh advfirewall firewall delete rule name=\"PC Controller Ports\" >nul 2>&1 & " +
-                    "netsh advfirewall firewall add rule name=\"PC Controller Ports\" dir=in action=allow protocol=TCP localport={1} enable=yes profile=any & " +
+                    "netsh advfirewall firewall delete rule name=\"PC Controller TCP\" >nul 2>&1 & " +
+                    "netsh advfirewall firewall delete rule name=\"PC Controller UDP\" >nul 2>&1 & " +
+                    "netsh advfirewall firewall add rule name=\"PC Controller App\" dir=in action=allow program=\"{0}\" enable=yes profile=any & " +
+                    "netsh advfirewall firewall add rule name=\"PC Controller TCP\" dir=in action=allow protocol=TCP localport={1} enable=yes profile=any & " +
                     "netsh advfirewall firewall add rule name=\"PC Controller UDP\" dir=in action=allow protocol=UDP localport={2} enable=yes profile=any",
                     exe, tcpPort, udpPort);
 
@@ -417,6 +438,30 @@ namespace PCControllerApp
                 }
             }
             catch { }
+        }
+
+        public static bool IsWin11ShareInstalled()
+        {
+            try
+            {
+                const string pkgKey = @"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\Repository\Packages";
+                using (RegistryKey key = Registry.CurrentUser.OpenSubKey(pkgKey, false))
+                {
+                    if (key != null)
+                    {
+                        string[] names = key.GetSubKeyNames();
+                        for (int i = 0; i < names.Length; i++)
+                        {
+                            if (names[i].StartsWith("Ayoubvvch.PCControllerShare_", StringComparison.OrdinalIgnoreCase))
+                            {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+            catch { }
+            return false;
         }
 
         public static string FindWin11SharePackageDir()
@@ -961,18 +1006,22 @@ namespace PCControllerApp
 
         public static Dictionary<string, object> WaitAndGetState(int clientVersion, int waitSec)
         {
+            int ver;
+            string txt;
             lock (CondLock)
             {
                 if (clientVersion >= _version && waitSec > 0)
                 {
                     Monitor.Wait(CondLock, Math.Min(30, waitSec) * 1000);
                 }
-                Dictionary<string, object> d = new Dictionary<string, object>();
-                d["version"] = _version;
-                d["text"] = _currentText;
-                d["has_image"] = HasImage();
-                return d;
+                ver = _version;
+                txt = _currentText;
             }
+            Dictionary<string, object> d = new Dictionary<string, object>();
+            d["version"] = ver;
+            d["text"] = txt;
+            d["has_image"] = HasImage();
+            return d;
         }
 
         public static List<Dictionary<string, object>> GetHistoryCopy()
@@ -1309,8 +1358,10 @@ namespace PCControllerApp
                 int rem = (int)(Convert.ToDouble(_activeDetails["target_epoch"]) - nowEpoch);
                 if (rem <= 0) return null;
                 Dictionary<string, object> copy = new Dictionary<string, object>(_activeDetails);
+                copy["active"] = true;
                 copy["remaining_seconds"] = rem;
                 copy["remaining_human"] = FormatDuration(rem);
+                copy["target_time"] = DateTime.Now.AddSeconds(rem).ToString("hh:mm tt");
                 return copy;
             }
         }
@@ -1355,9 +1406,9 @@ namespace PCControllerApp
                 double val = 15;
                 double.TryParse(m.Groups[1].Value, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out val);
                 string u = m.Groups[2].Value.ToLower();
-                if (u.StartsWith("h") || u.StartsWith("س")) return (int)(val * 3600);
-                if (u.StartsWith("s") || u.StartsWith("ث")) return (int)val;
-                return (int)(val * 60);
+                if (u.StartsWith("h") || u.StartsWith("س")) return Math.Max(1, (int)(val * 3600));
+                if (u.StartsWith("s") || u.StartsWith("ث")) return Math.Max(1, (int)val);
+                return Math.Max(1, (int)(val * 60));
             }
             return defaultSec;
         }

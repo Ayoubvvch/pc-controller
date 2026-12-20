@@ -154,6 +154,17 @@ namespace PCControllerApp
             lock (LockObj) { return new List<TransferJob>(Jobs); }
         }
 
+        public static int ClearCompleted()
+        {
+            int removed;
+            lock (LockObj)
+            {
+                removed = Jobs.RemoveAll(delegate(TransferJob j) { return j.status != "running"; });
+            }
+            if (removed > 0) RaiseChanged();
+            return removed;
+        }
+
         private static TransferJob FindLocked(string jobId)
         {
             for (int i = 0; i < Jobs.Count; i++) if (Jobs[i].job_id == jobId) return Jobs[i];
@@ -294,8 +305,8 @@ namespace PCControllerApp
                     try
                     {
                         Dictionary<string, object> info = FileBrowserEngine.CheckFolderSizeSafe(full);
-                        if (info.ContainsKey("total_bytes")) sz = Convert.ToInt64(info["total_bytes"]);
-                        if (info.ContainsKey("total_size_str") && info["total_size_str"] != null) sizeStr = info["total_size_str"].ToString();
+                        if (info.ContainsKey("size_bytes")) sz = Convert.ToInt64(info["size_bytes"]);
+                        if (info.ContainsKey("size_str") && info["size_str"] != null) sizeStr = info["size_str"].ToString();
                         if (string.IsNullOrEmpty(sizeStr)) sizeStr = "Folder";
                     }
                     catch { sizeStr = "Folder"; }
@@ -1072,6 +1083,31 @@ namespace PCControllerApp
                 return MakeMsg("success", "☀️ Monitors woken up!");
             }
 
+            if (cmd == "dnd" || cmd == "focus" || cmd == "quiet")
+            {
+                bool next = !(Program.Settings != null && Program.Settings.silent_mode);
+                Program.SetDndMode(next, "Phone command");
+                Dictionary<string, object> r = MakeMsg("success", next
+                    ? "🌙 Focus Mode (DND) ON — all PC sounds & popups silenced."
+                    : "🔔 Focus Mode (DND) OFF — PC notifications resumed.");
+                r["dnd"] = next;
+                return r;
+            }
+            if (cmd == "dnd on" || cmd == "focus on" || cmd == "quiet on" || cmd == "do not disturb on")
+            {
+                Program.SetDndMode(true, "Phone command");
+                Dictionary<string, object> r = MakeMsg("success", "🌙 Focus Mode (DND) ON — all PC sounds & popups silenced.");
+                r["dnd"] = true;
+                return r;
+            }
+            if (cmd == "dnd off" || cmd == "focus off" || cmd == "quiet off" || cmd == "do not disturb off")
+            {
+                Program.SetDndMode(false, "Phone command");
+                Dictionary<string, object> r = MakeMsg("success", "🔔 Focus Mode (DND) OFF — PC notifications resumed.");
+                r["dnd"] = false;
+                return r;
+            }
+
             if (cmd == "mute" || cmd == "صامت" || cmd == "كتم")
             {
                 int v; bool m; AudioEngine.ToggleMute(out v, out m);
@@ -1409,7 +1445,12 @@ namespace PCControllerApp
                             break;
                         }
 
-                        byte[] bodyBytes = new byte[Math.Min(contentLen, 16 * 1024 * 1024)];
+                        if (contentLen > 16 * 1024 * 1024)
+                        {
+                            SendJson(ns, 413, MakeStatus("error", "Payload too large for JSON endpoint"), new JavaScriptSerializer());
+                            break;
+                        }
+                        byte[] bodyBytes = new byte[contentLen];
                         int copied = Math.Min(alreadyBytes, bodyBytes.Length);
                         if (copied > 0) Buffer.BlockCopy(headerBuf, bodyStart, bodyBytes, 0, copied);
                         if (alreadyBytes > bodyBytes.Length)
@@ -1608,6 +1649,18 @@ namespace PCControllerApp
                     if (png != null) SendResponseBytes(ns, 200, "image/png", png, null);
                     else SendJson(ns, 404, MakeStatus("empty", "No image in clipboard"), ser);
                 }
+                else if (path == "/api/dnd")
+                {
+                    Dictionary<string, object> r = new Dictionary<string, object>();
+                    bool on = Program.Settings != null && Program.Settings.silent_mode;
+                    r["status"] = "success";
+                    r["enabled"] = on;
+                    r["dnd"] = on;
+                    r["silent_mode"] = on;
+                    r["allow_errors"] = Program.Settings != null && Program.Settings.dnd_allow_errors;
+                    r["suppressed_count"] = ToastManager.SuppressedCount;
+                    SendJson(ns, 200, r, ser);
+                }
                 else if (path == "/api/volume" || path == "/volume")
                 {
                     int vol; bool mut; AudioEngine.GetState(out vol, out mut);
@@ -1740,16 +1793,49 @@ namespace PCControllerApp
                     PowerManager.TurnMonitorsOn();
                     SendJson(ns, 200, MakeStatus("success", "☀️ Monitors woken up!"), ser);
                 }
+                else if (path == "/api/dnd")
+                {
+                    bool next;
+                    if (p.ContainsKey("enabled")) next = Convert.ToBoolean(p["enabled"]);
+                    else if (p.ContainsKey("dnd")) next = Convert.ToBoolean(p["dnd"]);
+                    else if (p.ContainsKey("silent_mode")) next = Convert.ToBoolean(p["silent_mode"]);
+                    else next = !(Program.Settings != null && Program.Settings.silent_mode);
+                    if (p.ContainsKey("allow_errors") && Program.Settings != null)
+                    {
+                        Program.Settings.dnd_allow_errors = Convert.ToBoolean(p["allow_errors"]);
+                        Program.Settings.Save();
+                    }
+                    Program.SetDndMode(next, "Android app");
+                    Dictionary<string, object> r = new Dictionary<string, object>();
+                    r["status"] = "success";
+                    r["enabled"] = next;
+                    r["dnd"] = next;
+                    r["silent_mode"] = next;
+                    r["message"] = next ? "PC Focus Mode (DND) ON" : "PC Focus Mode (DND) OFF";
+                    SendJson(ns, 200, r, ser);
+                }
                 else if (path == "/api/notify/test")
                 {
-                    ToastManager.ShowOrUpdate(new ToastPayload
+                    bool inDnd = Program.Settings != null && Program.Settings.silent_mode;
+                    if (inDnd)
                     {
-                        id = "test_" + Environment.TickCount, kind = "success",
-                        title = "PC Controller v" + AppPaths.Version + " Connected",
-                        subtitle = "Smooth Windows glass notifications & studio chimes active!",
-                        badge = "100%", progress = 100, duration_ms = 4000, sound = "done"
-                    });
-                    SendJson(ns, 200, MakeStatus("success", "✨ Notification displayed on PC!"), ser);
+                        Dictionary<string, object> r = MakeStatus("success", "🌙 PC is in Focus Mode (DND) — popup silenced.");
+                        r["suppressed"] = true;
+                        SendJson(ns, 200, r, ser);
+                    }
+                    else
+                    {
+                        ToastManager.ShowOrUpdate(new ToastPayload
+                        {
+                            id = "test_" + Environment.TickCount, kind = "success",
+                            title = "PC Controller v" + AppPaths.Version + " Connected",
+                            subtitle = "Smooth Windows glass notifications & studio chimes active!",
+                            badge = "100%", progress = 100, duration_ms = 4000, sound = "done"
+                        });
+                        Dictionary<string, object> r = MakeStatus("success", "✨ Notification displayed on PC!");
+                        r["suppressed"] = false;
+                        SendJson(ns, 200, r, ser);
+                    }
                 }
                 else if (path == "/api/transfers/cancel")
                 {
@@ -1764,9 +1850,21 @@ namespace PCControllerApp
                     string title = GetStr(p, "title", "Transferring to Phone");
                     string sub = GetStr(p, "subtitle", "");
                     int pct = p.ContainsKey("progress") ? Convert.ToInt32(p["progress"]) : 0;
-                    if (st == "done") ToastManager.ShowOrUpdate(new ToastPayload { id = tid, kind = "success", title = title, subtitle = sub, progress = 100, badge = "100%", duration_ms = 4200, sound = "done" });
-                    else if (st == "error") ToastManager.ShowOrUpdate(new ToastPayload { id = tid, kind = "error", title = title, subtitle = sub, progress = -1, badge = "Failed", duration_ms = 4500, sound = "error" });
-                    else ToastManager.ShowOrUpdate(new ToastPayload { id = tid, kind = "transfer_out", title = title, subtitle = sub, progress = pct, badge = pct + "%", duration_ms = 0, sound = st == "start" ? "start" : "" });
+                    if (st == "done")
+                    {
+                        AppLogger.Info("TRANSFER", "Folder sent: " + sub);
+                        ToastManager.ShowOrUpdate(new ToastPayload { id = tid, kind = "success", title = title, subtitle = sub, progress = 100, badge = "100%", duration_ms = 4200, sound = "done" });
+                    }
+                    else if (st == "error")
+                    {
+                        AppLogger.Info("TRANSFER", "Folder transfer error: " + sub);
+                        ToastManager.ShowOrUpdate(new ToastPayload { id = tid, kind = "error", title = title, subtitle = sub, progress = -1, badge = "Failed", duration_ms = 4500, sound = "error" });
+                    }
+                    else
+                    {
+                        if (st == "start") AppLogger.Info("TRANSFER", title + " (" + sub + ")");
+                        ToastManager.ShowOrUpdate(new ToastPayload { id = tid, kind = "transfer_out", title = title, subtitle = sub, progress = pct, badge = pct + "%", duration_ms = 0, sound = st == "start" ? "start" : "" });
+                    }
                     SendJson(ns, 200, MakeStatus("ok", ""), ser);
                 }
                 else if (path == "/api/outbox/ack")
@@ -1863,14 +1961,15 @@ namespace PCControllerApp
             FileInfo fi = new FileInfo(filePath);
             long fileSize = fi.Length, start = 0, end = fileSize - 1;
             bool isPartial = false;
-            if (headers.ContainsKey("Range") && headers["Range"].StartsWith("bytes="))
+            if (fileSize > 0 && headers.ContainsKey("Range") && headers["Range"].StartsWith("bytes="))
             {
                 try
                 {
                     string[] sp = headers["Range"].Substring(6).Split('-');
                     if (!string.IsNullOrEmpty(sp[0])) start = long.Parse(sp[0]);
                     if (sp.Length > 1 && !string.IsNullOrEmpty(sp[1])) end = Math.Min(fileSize - 1, long.Parse(sp[1]));
-                    if (start <= end && end < fileSize) isPartial = true;
+                    if (start >= 0 && start <= end && end < fileSize) isPartial = true;
+                    else { start = 0; end = fileSize - 1; }
                 }
                 catch { start = 0; end = fileSize - 1; }
             }
@@ -1890,35 +1989,46 @@ namespace PCControllerApp
             bool notify = showToast && !isPartial && fileSize >= 512 * 1024;
             string tid = "http_dl_" + Guid.NewGuid().ToString("N").Substring(0, 8);
             if (notify)
+            {
+                AppLogger.Info("TRANSFER", string.Format("Sending '{0}' ({1}) via HTTP", fi.Name, FileBrowserEngine.FormatSize(fileSize)));
                 ToastManager.ShowOrUpdate(new ToastPayload { id = tid, kind = "transfer_out", title = "Sending " + fi.Name, subtitle = FileBrowserEngine.FormatSize(fileSize) + " • HTTP Direct", progress = 0, badge = "0%", duration_ms = 0, sound = "start" });
+            }
 
             long sent = 0;
             long t0 = DateTime.UtcNow.Ticks;
             long lastUi = 0;
-            using (FileStream fs = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+            try
             {
-                fs.Seek(start, SeekOrigin.Begin);
-                byte[] buf = new byte[262144];
-                long rem = sendLen;
-                while (rem > 0)
+                using (FileStream fs = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
                 {
-                    int n = fs.Read(buf, 0, (int)Math.Min(buf.Length, rem));
-                    if (n <= 0) break;
-                    ns.Write(buf, 0, n);
-                    sent += n; rem -= n;
-                    long nowMs = (DateTime.UtcNow.Ticks - t0) / TimeSpan.TicksPerMillisecond;
-                    if (notify && (nowMs - lastUi >= 120 || rem == 0))
+                    if (start > 0) fs.Seek(start, SeekOrigin.Begin);
+                    byte[] buf = new byte[262144];
+                    long rem = sendLen;
+                    while (rem > 0)
                     {
-                        lastUi = nowMs;
-                        int pct = sendLen > 0 ? (int)((sent * 100L) / sendLen) : 100;
-                        double sec = Math.Max(0.05, nowMs / 1000.0);
-                        string spd = FileBrowserEngine.FormatSize((long)(sent / sec)) + "/s";
-                        ToastManager.ShowOrUpdate(new ToastPayload { id = tid, kind = "transfer_out", title = "Sending " + fi.Name, subtitle = FileBrowserEngine.FormatSize(sent) + " / " + FileBrowserEngine.FormatSize(sendLen) + " • " + spd, progress = pct, badge = pct + "%", duration_ms = 0 });
+                        int n = fs.Read(buf, 0, (int)Math.Min(buf.Length, rem));
+                        if (n <= 0) break;
+                        ns.Write(buf, 0, n);
+                        sent += n; rem -= n;
+                        long nowMs = (DateTime.UtcNow.Ticks - t0) / TimeSpan.TicksPerMillisecond;
+                        if (notify && (nowMs - lastUi >= 120 || rem == 0))
+                        {
+                            lastUi = nowMs;
+                            int pct = sendLen > 0 ? (int)((sent * 100L) / sendLen) : 100;
+                            double sec = Math.Max(0.05, nowMs / 1000.0);
+                            string spd = FileBrowserEngine.FormatSize((long)(sent / sec)) + "/s";
+                            ToastManager.ShowOrUpdate(new ToastPayload { id = tid, kind = "transfer_out", title = "Sending " + fi.Name, subtitle = FileBrowserEngine.FormatSize(sent) + " / " + FileBrowserEngine.FormatSize(sendLen) + " • " + spd, progress = pct, badge = pct + "%", duration_ms = 0 });
+                        }
                     }
                 }
+                if (notify)
+                    ToastManager.ShowOrUpdate(new ToastPayload { id = tid, kind = "success", title = "Sent to Phone", subtitle = fi.Name + " (" + FileBrowserEngine.FormatSize(sendLen) + ")", progress = 100, badge = "100%", duration_ms = 4000, sound = "done" });
             }
-            if (notify)
-                ToastManager.ShowOrUpdate(new ToastPayload { id = tid, kind = "success", title = "Sent to Phone", subtitle = fi.Name + " (" + FileBrowserEngine.FormatSize(sendLen) + ")", progress = 100, badge = "100%", duration_ms = 4000, sound = "done" });
+            catch
+            {
+                if (notify)
+                    ToastManager.ShowOrUpdate(new ToastPayload { id = tid, kind = "warning", title = "Transfer Interrupted", subtitle = fi.Name + " (connection closed)", progress = -1, badge = "STOPPED", duration_ms = 3200 });
+            }
         }
 
         private static void HandleVaultStreamingUpload(NetworkStream ns, Dictionary<string, string> headers, byte[] initialBuf,
@@ -2037,6 +2147,11 @@ namespace PCControllerApp
         private static void HandleStreamingUpload(NetworkStream ns, Dictionary<string, string> headers, byte[] initialBuf,
             int bodyStart, int alreadyBytes, long contentLen, string remoteIp)
         {
+            if (headers.ContainsKey("Transfer-Encoding") && headers["Transfer-Encoding"].IndexOf("chunked", StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                SendJson(ns, 411, MakeStatus("error", "Content-Length header is required for uploads"), new JavaScriptSerializer());
+                return;
+            }
             string uploadDir = Program.Settings.GetEffectiveUploadDir();
             string rawName = "";
             if (headers.ContainsKey("X-Filename-B64"))
@@ -2107,6 +2222,11 @@ namespace PCControllerApp
                     }
                 }
 
+                if (contentLen > 0 && received < contentLen)
+                {
+                    throw new IOException(string.Format("Upload incomplete ({0} / {1})", FileBrowserEngine.FormatSize(received), totalStr));
+                }
+
                 string sizeStr = FileBrowserEngine.FormatSize(received);
                 TransferRegistry.Update(jid, "completed", 100, received, "", "", "Saved to " + uploadDir);
                 AppLogger.Info("UPLOAD", string.Format("Received '{0}' ({1}) from {2}", safeName, sizeStr, remoteIp));
@@ -2154,7 +2274,7 @@ namespace PCControllerApp
 
         private static void SendResponseBytes(NetworkStream ns, int code, string contentType, byte[] body, Dictionary<string, string> extraHeaders)
         {
-            string reason = code == 200 ? "OK" : (code == 204 ? "No Content" : (code == 401 ? "Unauthorized" : (code == 404 ? "Not Found" : "Error")));
+            string reason = code == 200 ? "OK" : (code == 204 ? "No Content" : (code == 401 ? "Unauthorized" : (code == 404 ? "Not Found" : (code == 411 ? "Length Required" : (code == 413 ? "Payload Too Large" : "Error")))));
             StringBuilder sb = new StringBuilder();
             sb.AppendFormat("HTTP/1.1 {0} {1}\r\n", code, reason);
             sb.Append("Access-Control-Allow-Origin: *\r\n");

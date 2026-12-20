@@ -61,8 +61,13 @@ namespace PCControllerApp
 
         public static void Play(string kind)
         {
+            Play(kind, false);
+        }
+
+        public static void Play(string kind, bool force)
+        {
             if (string.IsNullOrEmpty(kind) || kind == "none") return;
-            if (Program.Settings == null || !Program.Settings.sounds_enabled || Program.Settings.silent_mode) return;
+            if (!force && (Program.Settings == null || !Program.Settings.sounds_enabled || Program.Settings.silent_mode)) return;
 
             byte[] wav;
             if (!Cache.TryGetValue(kind.ToLower(), out wav))
@@ -164,6 +169,7 @@ namespace PCControllerApp
         public string folder_path = "";
         public int duration_ms = 4200;
         public string sound = "";
+        public bool force_show = false;    // true ONLY for explicit user-clicked preview/status buttons
         public Action onActionClick = null;
         public string actionLabel = "";
     }
@@ -171,17 +177,109 @@ namespace PCControllerApp
     internal static class ToastManager
     {
         private static readonly List<GlassToastForm> Active = new List<GlassToastForm>();
+        private static readonly HashSet<string> SuppressedIds = new HashSet<string>();
+        private static int _suppressedUnnamed = 0;
+        private static readonly object _suppressedLock = new object();
+
+        public static event Action OnSuppressedCountChanged;
+
+        public static int SuppressedCount
+        {
+            get
+            {
+                lock (_suppressedLock) { return SuppressedIds.Count + _suppressedUnnamed; }
+            }
+        }
+
+        public static void ResetSuppressedCount()
+        {
+            bool changed;
+            lock (_suppressedLock)
+            {
+                changed = (SuppressedIds.Count > 0 || _suppressedUnnamed > 0);
+                SuppressedIds.Clear();
+                _suppressedUnnamed = 0;
+            }
+            if (changed) RaiseSuppressedChanged();
+        }
+
+        private static void RecordSuppressed(ToastPayload payload)
+        {
+            bool changed = false;
+            lock (_suppressedLock)
+            {
+                if (!string.IsNullOrEmpty(payload.id))
+                {
+                    if (SuppressedIds.Add(payload.id)) changed = true;
+                }
+                else
+                {
+                    _suppressedUnnamed++;
+                    changed = true;
+                }
+            }
+            if (changed) RaiseSuppressedChanged();
+        }
+
+        private static void RaiseSuppressedChanged()
+        {
+            Action cb = OnSuppressedCountChanged;
+            if (cb != null) { try { cb(); } catch { } }
+        }
+
+        public static void DismissAll()
+        {
+            if (Program.UiHost == null || Program.UiHost.IsDisposed) return;
+            Action act = delegate
+            {
+                GlassToastForm[] snapshot = Active.ToArray();
+                Active.Clear();
+                for (int i = 0; i < snapshot.Length; i++)
+                {
+                    try { snapshot[i].DismissImmediate(); } catch { }
+                }
+            };
+            try
+            {
+                if (Program.UiHost.InvokeRequired) Program.UiHost.BeginInvoke((MethodInvoker)delegate { act(); });
+                else act();
+            }
+            catch { }
+        }
+
+        public static int ActiveCount
+        {
+            get { return Active.Count; }
+        }
 
         public static void ShowOrUpdate(ToastPayload payload)
         {
+            if (payload == null) return;
+
+            bool dndOn = Program.Settings != null && Program.Settings.silent_mode;
+            bool allowErrors = Program.Settings != null && Program.Settings.dnd_allow_errors;
+            bool isAllowedError = allowErrors && string.Equals(payload.kind, "error", StringComparison.OrdinalIgnoreCase);
+
+            // TRUE Focus / DND Mode: suppress ALL popups (including sync/transfer_out/transfer_in/clipboard/info/warnings)
+            // and ALL sounds unless explicitly requested by user button (force_show) or optional error override.
+            if (dndOn && !payload.force_show && !isAllowedError)
+            {
+                RecordSuppressed(payload);
+                return;
+            }
+
             if (Program.UiHost == null || Program.UiHost.IsDisposed) return;
             try
             {
                 Program.UiHost.BeginInvoke((MethodInvoker)delegate
                 {
-                    if (Program.Settings != null && Program.Settings.silent_mode &&
-                        payload.kind != "error" && payload.kind != "transfer_out" && payload.kind != "transfer_in")
+                    // Re-check inside UI thread in case DND toggled between enqueue and invoke
+                    bool nowDnd = Program.Settings != null && Program.Settings.silent_mode;
+                    bool nowAllowErr = Program.Settings != null && Program.Settings.dnd_allow_errors &&
+                        string.Equals(payload.kind, "error", StringComparison.OrdinalIgnoreCase);
+                    if (nowDnd && !payload.force_show && !nowAllowErr)
                     {
+                        RecordSuppressed(payload);
                         return;
                     }
 
@@ -219,7 +317,7 @@ namespace PCControllerApp
 
                     if (!string.IsNullOrEmpty(payload.sound))
                     {
-                        SoundEngine.Play(payload.sound);
+                        SoundEngine.Play(payload.sound, payload.force_show && Program.Settings != null && Program.Settings.sounds_enabled);
                     }
                 });
             }
@@ -234,7 +332,8 @@ namespace PCControllerApp
 
         public static void RepositionAll()
         {
-            Rectangle wa = Screen.PrimaryScreen.WorkingArea;
+            Screen primary = Screen.PrimaryScreen;
+            Rectangle wa = primary != null ? primary.WorkingArea : new Rectangle(0, 0, 1280, 720);
             float scale = GetDpiScale();
             int marginRight = (int)(18 * scale);
             int marginBottom = (int)(18 * scale);
@@ -257,7 +356,7 @@ namespace PCControllerApp
             {
                 using (Graphics g = Graphics.FromHwnd(IntPtr.Zero))
                 {
-                    return Math.Max(1.0f, g.DpiX / 96.0f);
+                    return Math.Max(1.0f, Math.Min(2.5f, g.DpiX / 96.0f));
                 }
             }
             catch { return 1.0f; }
@@ -315,7 +414,7 @@ namespace PCControllerApp
         private Rectangle _rectOpenFile = Rectangle.Empty;
         private Rectangle _rectOpenFolder = Rectangle.Empty;
         private Rectangle _rectCustomAction = Rectangle.Empty;
-        private readonly System.Windows.Forms.Timer _animTimer;
+        private System.Windows.Forms.Timer _animTimer;
 
         private static long NowMs() { return DateTime.UtcNow.Ticks / TimeSpan.TicksPerMillisecond; }
 
@@ -326,6 +425,7 @@ namespace PCControllerApp
             get
             {
                 CreateParams cp = base.CreateParams;
+                // WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST
                 cp.ExStyle |= 0x80000 | 0x80 | 0x08000000 | 0x00000008;
                 return cp;
             }
@@ -336,7 +436,7 @@ namespace PCControllerApp
             _payload = payload;
             ToastId = payload.id ?? "";
             _scale = ToastManager.GetDpiScale();
-            _shadowPad = (int)(12 * _scale);
+            _shadowPad = (int)(14 * _scale);
             ComputeCardSize();
 
             FormBorderStyle = FormBorderStyle.None;
@@ -351,6 +451,16 @@ namespace PCControllerApp
             ResetDismissTimer();
         }
 
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing && _animTimer != null)
+            {
+                try { _animTimer.Stop(); _animTimer.Dispose(); } catch { }
+                _animTimer = null;
+            }
+            base.Dispose(disposing);
+        }
+
         private void ComputeCardSize()
         {
             bool hasProgress = _payload.progress >= 0 || _payload.progress == -2;
@@ -358,11 +468,11 @@ namespace PCControllerApp
                               !string.IsNullOrEmpty(_payload.folder_path) || !string.IsNullOrEmpty(_payload.actionLabel);
             bool hasMeta = !string.IsNullOrEmpty(_payload.meta);
 
-            int innerW = (int)(386 * _scale);
-            int innerH = (int)(82 * _scale);
+            int innerW = (int)(394 * _scale);
+            int innerH = (int)(78 * _scale);
             if (hasProgress) innerH += (int)(22 * _scale);
-            if (hasMeta && !hasProgress) innerH += (int)(16 * _scale);
-            if (hasActions) innerH += (int)(34 * _scale);
+            if (hasMeta) innerH += (int)(18 * _scale);
+            if (hasActions) innerH += (int)(36 * _scale);
 
             CardWidth = innerW + _shadowPad * 2;
             CardHeight = innerH + _shadowPad * 2;
@@ -374,7 +484,7 @@ namespace PCControllerApp
             _targetY = y;
             if (_entering && _animStep <= 0.01)
             {
-                _currentX = x + (int)(44 * _scale);
+                _currentX = x + (int)(48 * _scale);
                 _currentY = y;
                 Location = new Point((int)_currentX, (int)_currentY);
             }
@@ -385,7 +495,7 @@ namespace PCControllerApp
             _entering = true;
             _exiting = false;
             _animStep = 0.0;
-            _animTimer.Start();
+            if (_animTimer != null) _animTimer.Start();
             RenderFrame();
         }
 
@@ -404,7 +514,8 @@ namespace PCControllerApp
                 _exiting = false;
                 IsClosingOut = false;
                 _entering = true;
-                _animStep = 0.3;
+                _animStep = 0.35;
+                if (_animTimer != null) _animTimer.Start();
             }
             ResetDismissTimer();
             RenderFrame();
@@ -417,7 +528,7 @@ namespace PCControllerApp
 
         public void DismissImmediate()
         {
-            _animTimer.Stop();
+            if (_animTimer != null) _animTimer.Stop();
             IsClosingOut = true;
             try { Close(); } catch { }
         }
@@ -429,7 +540,7 @@ namespace PCControllerApp
             _entering = false;
             IsClosingOut = true;
             _animStep = 0.0;
-            _animTimer.Start();
+            if (_animTimer != null) _animTimer.Start();
         }
 
         private void OnAnimTick(object sender, EventArgs e)
@@ -437,10 +548,10 @@ namespace PCControllerApp
             bool needRedraw = false;
             if (_entering)
             {
-                _animStep = Math.Min(1.0, _animStep + 0.085);
+                _animStep = Math.Min(1.0, _animStep + 0.09);
                 double ease = 1.0 - Math.Pow(1.0 - _animStep, 3.0);
                 _opacity = ease;
-                _currentX = (_targetX + (44 * _scale)) * (1.0 - ease) + _targetX * ease;
+                _currentX = (_targetX + (48 * _scale)) * (1.0 - ease) + _targetX * ease;
                 _currentY = _currentY + (_targetY - _currentY) * 0.28;
                 needRedraw = true;
                 if (_animStep >= 1.0)
@@ -451,14 +562,14 @@ namespace PCControllerApp
             }
             else if (_exiting)
             {
-                _animStep = Math.Min(1.0, _animStep + 0.11);
+                _animStep = Math.Min(1.0, _animStep + 0.12);
                 double ease = _animStep * _animStep;
                 _opacity = 1.0 - ease;
-                _currentX = _targetX + (38 * _scale) * ease;
+                _currentX = _targetX + (42 * _scale) * ease;
                 needRedraw = true;
                 if (_animStep >= 1.0)
                 {
-                    _animTimer.Stop();
+                    if (_animTimer != null) _animTimer.Stop();
                     ToastManager.RemoveToast(this);
                     try { Close(); } catch { }
                     return;
@@ -468,8 +579,8 @@ namespace PCControllerApp
             {
                 if (Math.Abs(_currentY - _targetY) > 0.6 || Math.Abs(_currentX - _targetX) > 0.6)
                 {
-                    _currentX += (_targetX - _currentX) * 0.25;
-                    _currentY += (_targetY - _currentY) * 0.25;
+                    _currentX += (_targetX - _currentX) * 0.26;
+                    _currentY += (_targetY - _currentY) * 0.26;
                     needRedraw = true;
                 }
                 if (_payload.progress == -2 || (_payload.progress >= 0 && _payload.progress < 100))
@@ -553,12 +664,12 @@ namespace PCControllerApp
         {
             string k = (_payload.kind ?? "info").ToLower();
             if (k == "success" || k == "done") return Color.FromArgb(16, 185, 129);
-            if (k == "transfer_in") return Color.FromArgb(20, 184, 166);
-            if (k == "transfer_out") return Color.FromArgb(56, 189, 248);
+            if (k == "transfer_in") return Color.FromArgb(34, 211, 238);
+            if (k == "transfer_out") return Color.FromArgb(59, 130, 246);
             if (k == "clipboard") return Color.FromArgb(139, 92, 246);
             if (k == "warning") return Color.FromArgb(245, 158, 11);
             if (k == "error") return Color.FromArgb(244, 63, 94);
-            return Color.FromArgb(56, 189, 248);
+            return Color.FromArgb(59, 130, 246);
         }
 
         private void RenderFrame()
@@ -583,108 +694,131 @@ namespace PCControllerApp
                         int radius = (int)(16 * _scale);
                         Color accent = GetAccentColor();
 
-                        for (int s = 5; s >= 1; s--)
+                        // Layered soft ambient shadow
+                        for (int s = 6; s >= 1; s--)
                         {
-                            int pad = (int)(s * 1.6f * _scale);
-                            Rectangle sr = new Rectangle(x - pad / 2, y + (int)(2 * _scale) - pad / 4, w + pad, h + pad);
+                            int pad = (int)(s * 1.7f * _scale);
+                            Rectangle sr = new Rectangle(x - pad / 2, y + (int)(3 * _scale) - pad / 3, w + pad, h + pad);
                             using (GraphicsPath sp = CreateRoundedPath(sr, radius + pad / 2))
-                            using (SolidBrush sb = new SolidBrush(Color.FromArgb(14 - s * 2, 0, 0, 0)))
+                            using (SolidBrush sb = new SolidBrush(Color.FromArgb(16 - s * 2, 0, 0, 0)))
                                 g.FillPath(sb, sp);
                         }
 
+                        // Frosted Obsidian Acrylic surface
                         Rectangle cardRect = new Rectangle(x, y, w, h);
                         using (GraphicsPath cardPath = CreateRoundedPath(cardRect, radius))
                         {
                             using (LinearGradientBrush bgBrush = new LinearGradientBrush(cardRect,
-                                Color.FromArgb(246, 17, 24, 39), Color.FromArgb(244, 11, 16, 28), 90f))
+                                Color.FromArgb(248, 19, 27, 42), Color.FromArgb(248, 10, 14, 23), 90f))
                                 g.FillPath(bgBrush, cardPath);
 
-                            Rectangle sheenRect = new Rectangle(x, y, w, h / 2);
+                            g.SetClip(cardPath);
+                            // Soft top specular highlight
+                            Rectangle sheenRect = new Rectangle(x, y, w, (int)(34 * _scale));
                             using (LinearGradientBrush sheen = new LinearGradientBrush(sheenRect,
-                                Color.FromArgb(18, 255, 255, 255), Color.FromArgb(0, 255, 255, 255), 90f))
-                            {
-                                g.SetClip(cardPath);
+                                Color.FromArgb(20, 255, 255, 255), Color.FromArgb(0, 255, 255, 255), 90f))
                                 g.FillRectangle(sheen, sheenRect);
-                                g.ResetClip();
-                            }
 
-                            using (Pen borderPen = new Pen(Color.FromArgb(115, accent.R, accent.G, accent.B), 1.3f * _scale))
+                            // Subtle left accent rail
+                            using (SolidBrush rail = new SolidBrush(Color.FromArgb(215, accent.R, accent.G, accent.B)))
+                                g.FillRectangle(rail, x, y + (int)(14 * _scale), (int)(3.5f * _scale), h - (int)(28 * _scale));
+                            g.ResetClip();
+
+                            // Crisp thin border
+                            using (Pen borderPen = new Pen(Color.FromArgb(95, accent.R, accent.G, accent.B), 1.15f * _scale))
                                 g.DrawPath(borderPen, cardPath);
                         }
 
-                        int badgeSize = (int)(38 * _scale);
-                        int padSide = (int)(14 * _scale);
-                        int padTop = (int)(14 * _scale);
-                        Rectangle iconRect = new Rectangle(x + padSide, y + padTop, badgeSize, badgeSize);
-                        using (SolidBrush iconBg = new SolidBrush(Color.FromArgb(38, accent.R, accent.G, accent.B)))
-                        using (Pen iconBorder = new Pen(Color.FromArgb(110, accent.R, accent.G, accent.B), 1.0f * _scale))
+                        // Rounded square icon container
+                        int padSide = (int)(16 * _scale);
+                        int padTop = (int)(15 * _scale);
+                        int iconSize = (int)(38 * _scale);
+                        Rectangle iconRect = new Rectangle(x + padSide, y + padTop, iconSize, iconSize);
+                        using (GraphicsPath iconPath = CreateRoundedPath(iconRect, (int)(11 * _scale)))
+                        using (SolidBrush iconBg = new SolidBrush(Color.FromArgb(34, accent.R, accent.G, accent.B)))
+                        using (Pen iconBorder = new Pen(Color.FromArgb(95, accent.R, accent.G, accent.B), 1.0f * _scale))
                         {
-                            g.FillEllipse(iconBg, iconRect);
-                            g.DrawEllipse(iconBorder, iconRect);
+                            g.FillPath(iconBg, iconPath);
+                            g.DrawPath(iconBorder, iconPath);
                         }
                         DrawVectorGlyph(g, iconRect, _payload.kind, accent);
 
+                        // Close button
                         int closeSize = (int)(22 * _scale);
-                        _rectClose = new Rectangle(x + w - padSide - closeSize, y + (int)(11 * _scale), closeSize, closeSize);
+                        _rectClose = new Rectangle(x + w - padSide + (int)(2 * _scale) - closeSize, y + (int)(12 * _scale), closeSize, closeSize);
                         if (_hoverBtn == 1)
                         {
-                            using (SolidBrush hb = new SolidBrush(Color.FromArgb(55, 255, 255, 255)))
+                            using (SolidBrush hb = new SolidBrush(Color.FromArgb(48, 255, 255, 255)))
                                 g.FillEllipse(hb, _rectClose);
                         }
-                        using (Pen cp = new Pen(_hoverBtn == 1 ? Color.White : Color.FromArgb(160, 148, 163, 184), 1.6f * _scale))
+                        using (Pen cp = new Pen(_hoverBtn == 1 ? Color.White : Color.FromArgb(170, 148, 163, 184), 1.5f * _scale))
                         {
-                            int m = (int)(6 * _scale);
+                            int m = (int)(6.5f * _scale);
                             g.DrawLine(cp, _rectClose.Left + m, _rectClose.Top + m, _rectClose.Right - m, _rectClose.Bottom - m);
                             g.DrawLine(cp, _rectClose.Right - m, _rectClose.Top + m, _rectClose.Left + m, _rectClose.Bottom - m);
                         }
 
-                        int textX = iconRect.Right + (int)(12 * _scale);
-                        int badgeReserve = !string.IsNullOrEmpty(_payload.badge) ? (int)(78 * _scale) : (int)(28 * _scale);
-                        int textW = w - (textX - x) - padSide - badgeReserve;
-                        using (Font titleFont = new Font("Segoe UI", 13.5f * _scale, FontStyle.Bold, GraphicsUnit.Pixel))
+                        using (Font titleFont = new Font("Segoe UI", 13.0f * _scale, FontStyle.Bold, GraphicsUnit.Pixel))
                         using (Font subFont = new Font("Segoe UI", 11.5f * _scale, FontStyle.Regular, GraphicsUnit.Pixel))
-                        using (Font badgeFont = new Font("Segoe UI", 11.5f * _scale, FontStyle.Bold, GraphicsUnit.Pixel))
-                        using (SolidBrush titleBrush = new SolidBrush(Color.FromArgb(248, 250, 252)))
+                        using (Font metaFont = new Font("Segoe UI", 10.5f * _scale, FontStyle.Regular, GraphicsUnit.Pixel))
+                        using (Font badgeFont = new Font("Segoe UI", 9.8f * _scale, FontStyle.Bold, GraphicsUnit.Pixel))
+                        using (SolidBrush titleBrush = new SolidBrush(Color.FromArgb(241, 245, 249)))
                         using (SolidBrush subBrush = new SolidBrush(Color.FromArgb(148, 163, 184)))
-                        using (SolidBrush accentBrush = new SolidBrush(accent))
+                        using (SolidBrush metaBrush = new SolidBrush(Color.FromArgb(100, 116, 139)))
                         using (StringFormat sf = new StringFormat())
-                        using (StringFormat rsf = new StringFormat())
                         {
                             sf.Trimming = StringTrimming.EllipsisCharacter;
                             sf.FormatFlags = StringFormatFlags.NoWrap;
-                            rsf.Alignment = StringAlignment.Far;
 
-                            RectangleF titleR = new RectangleF(textX, y + padTop - (int)(1 * _scale), Math.Max(40, textW), (int)(20 * _scale));
-                            g.DrawString(_payload.title ?? "PC Controller", titleFont, titleBrush, titleR, sf);
+                            int textX = iconRect.Right + (int)(12 * _scale);
+                            int rightEdge = _rectClose.Left - (int)(8 * _scale);
 
+                            // Dynamic badge pill
                             if (!string.IsNullOrEmpty(_payload.badge))
                             {
-                                RectangleF br = new RectangleF(_rectClose.Left - (int)(78 * _scale), y + padTop, (int)(72 * _scale), (int)(18 * _scale));
-                                g.DrawString(_payload.badge, badgeFont, accentBrush, br, rsf);
+                                SizeF bsz = g.MeasureString(_payload.badge, badgeFont);
+                                int bw = Math.Min((int)(108 * _scale), (int)Math.Ceiling(bsz.Width) + (int)(14 * _scale));
+                                int bh = (int)(20 * _scale);
+                                Rectangle br = new Rectangle(rightEdge - bw, y + padTop, bw, bh);
+                                using (GraphicsPath bp = CreateRoundedPath(br, bh / 2))
+                                using (SolidBrush bFill = new SolidBrush(Color.FromArgb(30, accent.R, accent.G, accent.B)))
+                                using (Pen bPen = new Pen(Color.FromArgb(85, accent.R, accent.G, accent.B), 1f))
+                                using (SolidBrush bTxt = new SolidBrush(accent))
+                                using (StringFormat csf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center, FormatFlags = StringFormatFlags.NoWrap, Trimming = StringTrimming.EllipsisCharacter })
+                                {
+                                    g.FillPath(bFill, bp);
+                                    g.DrawPath(bPen, bp);
+                                    g.DrawString(_payload.badge, badgeFont, bTxt, br, csf);
+                                }
+                                rightEdge = br.Left - (int)(8 * _scale);
                             }
 
-                            RectangleF subR = new RectangleF(textX, y + padTop + (int)(21 * _scale), w - (textX - x) - padSide, (int)(18 * _scale));
+                            int titleW = Math.Max(48, rightEdge - textX);
+                            RectangleF titleR = new RectangleF(textX, y + padTop, titleW, (int)(20 * _scale));
+                            g.DrawString(_payload.title ?? "PC Controller", titleFont, titleBrush, titleR, sf);
+
+                            RectangleF subR = new RectangleF(textX, y + padTop + (int)(21 * _scale), (x + w - padSide) - textX, (int)(18 * _scale));
                             g.DrawString(_payload.subtitle ?? "", subFont, subBrush, subR, sf);
 
-                            int nextY = y + padTop + (int)(44 * _scale);
+                            int nextY = y + padTop + (int)(45 * _scale);
 
                             if (_payload.progress >= 0 || _payload.progress == -2)
                             {
-                                int barH = (int)(7 * _scale);
+                                int barH = (int)(6 * _scale);
                                 int barW = w - padSide * 2;
-                                Rectangle barRect = new Rectangle(x + padSide, nextY + (int)(2 * _scale), barW, barH);
+                                Rectangle barRect = new Rectangle(x + padSide, nextY + (int)(3 * _scale), barW, barH);
                                 using (GraphicsPath trackPath = CreateRoundedPath(barRect, barH / 2))
-                                using (SolidBrush trackBrush = new SolidBrush(Color.FromArgb(45, 51, 65, 85)))
+                                using (SolidBrush trackBrush = new SolidBrush(Color.FromArgb(200, 30, 41, 59)))
                                     g.FillPath(trackBrush, trackPath);
 
                                 if (_payload.progress == -2)
                                 {
-                                    int segW = Math.Max((int)(60 * _scale), barW / 3);
+                                    int segW = Math.Max((int)(64 * _scale), barW / 3);
                                     double frac = (_shimmerTick % 80) / 80.0;
                                     int segX = x + padSide + (int)((barW - segW) * frac);
                                     Rectangle segRect = new Rectangle(segX, barRect.Y, segW, barH);
                                     using (GraphicsPath segPath = CreateRoundedPath(segRect, barH / 2))
-                                    using (LinearGradientBrush segBrush = new LinearGradientBrush(segRect, accent, Color.FromArgb(13, 148, 136), 0f))
+                                    using (LinearGradientBrush segBrush = new LinearGradientBrush(segRect, accent, Color.FromArgb(34, 211, 238), 0f))
                                         g.FillPath(segBrush, segPath);
                                 }
                                 else if (_payload.progress > 0)
@@ -695,14 +829,13 @@ namespace PCControllerApp
                                     using (LinearGradientBrush fillBrush = new LinearGradientBrush(fillRect, accent, Color.FromArgb(16, 185, 129), 0f))
                                         g.FillPath(fillBrush, fillPath);
                                 }
-                                nextY += (int)(16 * _scale);
+                                nextY += (int)(17 * _scale);
                             }
 
                             if (!string.IsNullOrEmpty(_payload.meta))
                             {
-                                RectangleF metaR = new RectangleF(x + padSide, nextY, w - padSide * 2, (int)(16 * _scale));
-                                using (Font metaFont = new Font("Segoe UI", 10.5f * _scale, FontStyle.Regular, GraphicsUnit.Pixel))
-                                    g.DrawString(_payload.meta, metaFont, subBrush, metaR, sf);
+                                RectangleF metaR = new RectangleF(x + padSide, nextY, w - padSide * 2, (int)(17 * _scale));
+                                g.DrawString(_payload.meta, metaFont, metaBrush, metaR, sf);
                             }
 
                             _rectCancel = Rectangle.Empty;
@@ -710,37 +843,40 @@ namespace PCControllerApp
                             _rectOpenFolder = Rectangle.Empty;
                             _rectCustomAction = Rectangle.Empty;
 
-                            int btnY = y + h - (int)(34 * _scale);
-                            int btnH = (int)(24 * _scale);
+                            int btnY = y + h - (int)(36 * _scale);
+                            int btnH = (int)(25 * _scale);
                             int btnRight = x + w - padSide;
 
-                            if (_payload.can_cancel)
+                            using (Font pillFont = new Font("Segoe UI", 11.0f * _scale, FontStyle.Bold, GraphicsUnit.Pixel))
                             {
-                                int bw = (int)(78 * _scale);
-                                _rectCancel = new Rectangle(btnRight - bw, btnY, bw, btnH);
-                                DrawPillButton(g, _rectCancel, "Cancel", Color.FromArgb(244, 63, 94), _hoverBtn == 2);
-                            }
-                            else
-                            {
-                                if (!string.IsNullOrEmpty(_payload.actionLabel) && _payload.onActionClick != null)
+                                if (_payload.can_cancel)
                                 {
-                                    int bw = (int)(108 * _scale);
-                                    _rectCustomAction = new Rectangle(btnRight - bw, btnY, bw, btnH);
-                                    DrawPillButton(g, _rectCustomAction, _payload.actionLabel, accent, _hoverBtn == 5);
-                                    btnRight = _rectCustomAction.Left - (int)(8 * _scale);
+                                    int bw = MeasurePillWidth(g, "Cancel", pillFont);
+                                    _rectCancel = new Rectangle(btnRight - bw, btnY, bw, btnH);
+                                    DrawPillButton(g, _rectCancel, "Cancel", pillFont, Color.FromArgb(244, 63, 94), _hoverBtn == 2);
                                 }
-                                if (!string.IsNullOrEmpty(_payload.folder_path) || !string.IsNullOrEmpty(_payload.file_path))
+                                else
                                 {
-                                    int bw = (int)(92 * _scale);
-                                    _rectOpenFolder = new Rectangle(btnRight - bw, btnY, bw, btnH);
-                                    DrawPillButton(g, _rectOpenFolder, "Open Folder", Color.FromArgb(148, 163, 184), _hoverBtn == 4);
-                                    btnRight = _rectOpenFolder.Left - (int)(8 * _scale);
-                                }
-                                if (!string.IsNullOrEmpty(_payload.file_path) && File.Exists(_payload.file_path))
-                                {
-                                    int bw = (int)(82 * _scale);
-                                    _rectOpenFile = new Rectangle(btnRight - bw, btnY, bw, btnH);
-                                    DrawPillButton(g, _rectOpenFile, "Open File", accent, _hoverBtn == 3);
+                                    if (!string.IsNullOrEmpty(_payload.actionLabel) && _payload.onActionClick != null)
+                                    {
+                                        int bw = MeasurePillWidth(g, _payload.actionLabel, pillFont);
+                                        _rectCustomAction = new Rectangle(btnRight - bw, btnY, bw, btnH);
+                                        DrawPillButton(g, _rectCustomAction, _payload.actionLabel, pillFont, accent, _hoverBtn == 5);
+                                        btnRight = _rectCustomAction.Left - (int)(8 * _scale);
+                                    }
+                                    if (!string.IsNullOrEmpty(_payload.folder_path) || !string.IsNullOrEmpty(_payload.file_path))
+                                    {
+                                        int bw = MeasurePillWidth(g, "Open Folder", pillFont);
+                                        _rectOpenFolder = new Rectangle(btnRight - bw, btnY, bw, btnH);
+                                        DrawPillButton(g, _rectOpenFolder, "Open Folder", pillFont, Color.FromArgb(148, 163, 184), _hoverBtn == 4);
+                                        btnRight = _rectOpenFolder.Left - (int)(8 * _scale);
+                                    }
+                                    if (!string.IsNullOrEmpty(_payload.file_path) && File.Exists(_payload.file_path))
+                                    {
+                                        int bw = MeasurePillWidth(g, "Open File", pillFont);
+                                        _rectOpenFile = new Rectangle(btnRight - bw, btnY, bw, btnH);
+                                        DrawPillButton(g, _rectOpenFile, "Open File", pillFont, accent, _hoverBtn == 3);
+                                    }
                                 }
                             }
                         }
@@ -751,27 +887,30 @@ namespace PCControllerApp
             catch { }
         }
 
-        private void DrawPillButton(Graphics g, Rectangle rect, string text, Color tint, bool hovered)
+        private int MeasurePillWidth(Graphics g, string text, Font font)
+        {
+            SizeF sz = g.MeasureString(text, font);
+            return Math.Max((int)(68 * _scale), (int)Math.Ceiling(sz.Width) + (int)(22 * _scale));
+        }
+
+        private void DrawPillButton(Graphics g, Rectangle rect, string text, Font font, Color tint, bool hovered)
         {
             using (GraphicsPath p = CreateRoundedPath(rect, rect.Height / 2))
-            using (SolidBrush bg = new SolidBrush(Color.FromArgb(hovered ? 75 : 35, tint.R, tint.G, tint.B)))
-            using (Pen border = new Pen(Color.FromArgb(hovered ? 210 : 120, tint.R, tint.G, tint.B), 1.0f * _scale))
-            using (Font f = new Font("Segoe UI", 11.0f * _scale, FontStyle.Bold, GraphicsUnit.Pixel))
-            using (SolidBrush tb = new SolidBrush(hovered ? Color.White : Color.FromArgb(240, tint.R, tint.G, tint.B)))
-            using (StringFormat sf = new StringFormat())
+            using (SolidBrush bg = new SolidBrush(Color.FromArgb(hovered ? 78 : 34, tint.R, tint.G, tint.B)))
+            using (Pen border = new Pen(Color.FromArgb(hovered ? 210 : 115, tint.R, tint.G, tint.B), 1.0f * _scale))
+            using (SolidBrush tb = new SolidBrush(hovered ? Color.White : Color.FromArgb(242, tint.R, tint.G, tint.B)))
+            using (StringFormat sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center, FormatFlags = StringFormatFlags.NoWrap })
             {
                 g.FillPath(bg, p);
                 g.DrawPath(border, p);
-                sf.Alignment = StringAlignment.Center;
-                sf.LineAlignment = StringAlignment.Center;
-                g.DrawString(text, f, tb, rect, sf);
+                g.DrawString(text, font, tb, rect, sf);
             }
         }
 
         private void DrawVectorGlyph(Graphics g, Rectangle r, string kind, Color c)
         {
             string k = (kind ?? "info").ToLower();
-            using (Pen pen = new Pen(c, 2.2f * _scale))
+            using (Pen pen = new Pen(c, 2.1f * _scale))
             {
                 pen.StartCap = LineCap.Round;
                 pen.EndCap = LineCap.Round;
@@ -796,19 +935,22 @@ namespace PCControllerApp
                 }
                 else if (k == "clipboard")
                 {
-                    Rectangle cr = new Rectangle(cx - u + 1, cy - u + 2, u * 2 - 2, u * 2 - 2);
-                    g.DrawRectangle(pen, cr);
-                    g.DrawLine(pen, cx - u / 2, cy - u + 2, cx + u / 2, cy - u + 2);
+                    Rectangle cr = new Rectangle(cx - u + 2, cy - u + 3, u * 2 - 4, u * 2 - 3);
+                    using (GraphicsPath cp = CreateRoundedPath(cr, (int)(2 * _scale)))
+                        g.DrawPath(pen, cp);
+                    g.DrawLine(pen, cx - u / 2 + 1, cy - u + 2, cx + u / 2 - 1, cy - u + 2);
                 }
                 else if (k == "error" || k == "warning")
                 {
                     g.DrawLine(pen, cx, cy - u, cx, cy + u / 3);
-                    g.DrawLine(pen, cx, cy + u - 1, cx, cy + u);
+                    using (SolidBrush dot = new SolidBrush(c))
+                        g.FillEllipse(dot, cx - 1.5f * _scale, cy + u - 2.5f * _scale, 3f * _scale, 3f * _scale);
                 }
                 else
                 {
-                    g.DrawLine(pen, cx, cy - u / 3, cx, cy + u);
-                    g.DrawLine(pen, cx, cy - u, cx, cy - u + 1);
+                    g.DrawLine(pen, cx, cy - u / 3 + 1, cx, cy + u);
+                    using (SolidBrush dot = new SolidBrush(c))
+                        g.FillEllipse(dot, cx - 1.5f * _scale, cy - u, 3f * _scale, 3f * _scale);
                 }
             }
         }
@@ -816,7 +958,7 @@ namespace PCControllerApp
         private static GraphicsPath CreateRoundedPath(Rectangle bounds, int radius)
         {
             GraphicsPath path = new GraphicsPath();
-            int d = Math.Max(2, radius * 2);
+            int d = Math.Max(2, Math.Min(radius * 2, Math.Min(bounds.Width, bounds.Height)));
             Rectangle arc = new Rectangle(bounds.Location, new Size(d, d));
             path.AddArc(arc, 180, 90);
             arc.X = bounds.Right - d;
@@ -862,97 +1004,145 @@ namespace PCControllerApp
 
     internal class PairingDialogForm : Form
     {
+        [DllImport("dwmapi.dll")]
+        private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);
+        [DllImport("user32.dll")]
+        private static extern bool ReleaseCapture();
+        [DllImport("user32.dll")]
+        private static extern IntPtr SendMessage(IntPtr hWnd, int msg, int wParam, int lParam);
+
         private readonly string _deviceId;
-        private readonly System.Windows.Forms.Timer _countdown;
+        private readonly float _s;
+        private System.Windows.Forms.Timer _countdown;
         private int _secondsLeft = 60;
         private Label _lblTimer;
-        private ProgressBar _pb;
+        private ProgressStrip _bar;
         private bool _decided = false;
+
+        private int S(int px) { return (int)Math.Round(px * _s); }
 
         public PairingDialogForm(string deviceId, string deviceName, string clientIp)
         {
             _deviceId = deviceId;
+            _s = ToastManager.GetDpiScale();
             Text = "PC Controller — Device Pairing Request";
             FormBorderStyle = FormBorderStyle.None;
             StartPosition = FormStartPosition.CenterScreen;
             TopMost = true;
             ShowInTaskbar = true;
-            BackColor = Color.FromArgb(15, 23, 42);
-            Size = new Size(430, 276);
+            DoubleBuffered = true;
+            AutoScaleMode = AutoScaleMode.None;
+            BackColor = Color.FromArgb(13, 19, 32);
+            Size = new Size(S(468), S(308));
+
+            CreateHandle();
+            try
+            {
+                int pref = 2; // DWMWCP_ROUND on Windows 11
+                DwmSetWindowAttribute(Handle, 33, ref pref, sizeof(int));
+            }
+            catch { }
+
+            // Fallback rounded Region for Windows 10
+            using (GraphicsPath rp = GdiHelpers.CreateRoundedRect(new Rectangle(0, 0, Width, Height), S(14)))
+            {
+                Region = new Region(rp);
+            }
 
             Paint += delegate(object s, PaintEventArgs e)
             {
-                using (Pen p = new Pen(Color.FromArgb(56, 189, 248), 2))
-                    e.Graphics.DrawRectangle(p, 1, 1, Width - 3, Height - 3);
+                e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+                using (GraphicsPath p = GdiHelpers.CreateRoundedRect(new Rectangle(0, 0, Width - 1, Height - 1), S(14)))
+                using (Pen border = new Pen(Color.FromArgb(56, 189, 248), Math.Max(1.5f, 1.5f * _s)))
+                {
+                    e.Graphics.DrawPath(border, p);
+                }
+                // Icon badge
+                Rectangle iconBox = new Rectangle(S(24), S(24), S(42), S(42));
+                using (GraphicsPath ip = GdiHelpers.CreateRoundedRect(iconBox, S(12)))
+                using (SolidBrush ib = new SolidBrush(Color.FromArgb(32, 56, 189, 248)))
+                using (Pen ipen = new Pen(Color.FromArgb(100, 56, 189, 248), 1f))
+                {
+                    e.Graphics.FillPath(ib, ip);
+                    e.Graphics.DrawPath(ipen, ip);
+                }
+                VectorIcons.DrawShield(e.Graphics, new Rectangle(iconBox.X + S(10), iconBox.Y + S(10), S(22), S(22)), Color.FromArgb(56, 189, 248));
+            };
+
+            MouseDown += delegate(object s, MouseEventArgs e)
+            {
+                if (e.Button == MouseButtons.Left) { ReleaseCapture(); SendMessage(Handle, 0xA1, 0x2, 0); }
             };
 
             Label lblTitle = new Label();
             lblTitle.Text = "Device Pairing Request";
             lblTitle.Font = new Font("Segoe UI", 13.5f, FontStyle.Bold);
-            lblTitle.ForeColor = Color.FromArgb(248, 250, 252);
-            lblTitle.Location = new Point(22, 18);
-            lblTitle.AutoSize = true;
+            lblTitle.ForeColor = Color.FromArgb(241, 245, 249);
+            lblTitle.Location = new Point(S(78), S(22));
+            lblTitle.Size = new Size(S(360), S(26));
+            lblTitle.BackColor = Color.Transparent;
             Controls.Add(lblTitle);
 
             Label lblSub = new Label();
-            lblSub.Text = "A mobile device is requesting permission to control this PC:";
-            lblSub.Font = new Font("Segoe UI", 9.5f);
+            lblSub.Text = "Allow this mobile device to connect and control your PC?";
+            lblSub.Font = new Font("Segoe UI", 9.0f);
             lblSub.ForeColor = Color.FromArgb(148, 163, 184);
-            lblSub.Location = new Point(22, 48);
-            lblSub.AutoSize = true;
+            lblSub.Location = new Point(S(78), S(48));
+            lblSub.Size = new Size(S(364), S(20));
+            lblSub.BackColor = Color.Transparent;
             Controls.Add(lblSub);
 
-            Panel card = new Panel();
-            card.BackColor = Color.FromArgb(26, 36, 56);
-            card.Location = new Point(22, 78);
-            card.Size = new Size(386, 88);
+            ObsidianCard card = new ObsidianCard();
+            card.BackColor = BackColor;
+            card.CardFill = Color.FromArgb(19, 27, 42);
+            card.BorderColor = Color.FromArgb(35, 50, 76);
+            card.CornerRadius = S(10);
+            card.Location = new Point(S(24), S(84));
+            card.Size = new Size(Width - S(48), S(104));
             Controls.Add(card);
 
-            Label lblInfo = new Label();
-            string shortId = deviceId.Length > 10 ? deviceId.Substring(0, 10) + "..." : deviceId;
-            lblInfo.Text = string.Format("Device:  {0}\r\nIP Addr: {1}\r\nID:      {2}", deviceName, clientIp, shortId);
-            lblInfo.Font = new Font("Consolas", 9.5f);
-            lblInfo.ForeColor = Color.FromArgb(226, 232, 240);
-            lblInfo.Location = new Point(14, 14);
-            lblInfo.Size = new Size(358, 62);
-            card.Controls.Add(lblInfo);
+            string shortId = deviceId.Length > 16 ? deviceId.Substring(0, 16) + "..." : deviceId;
+            AddInfoRow(card, "DEVICE", deviceName, S(16));
+            AddInfoRow(card, "IP ADDRESS", clientIp, S(44));
+            AddInfoRow(card, "DEVICE ID", shortId, S(72));
 
             _lblTimer = new Label();
-            _lblTimer.Text = "Expires in 60s";
-            _lblTimer.Font = new Font("Segoe UI", 8.5f);
+            _lblTimer.Text = "Request expires in 60s";
+            _lblTimer.Font = new Font("Segoe UI", 8.5f, FontStyle.Bold);
             _lblTimer.ForeColor = Color.FromArgb(148, 163, 184);
-            _lblTimer.Location = new Point(22, 176);
-            _lblTimer.AutoSize = true;
+            _lblTimer.Location = new Point(S(24), S(204));
+            _lblTimer.Size = new Size(Width - S(48), S(18));
             Controls.Add(_lblTimer);
 
-            _pb = new ProgressBar();
-            _pb.Location = new Point(22, 198);
-            _pb.Size = new Size(386, 6);
-            _pb.Maximum = 60;
-            _pb.Value = 60;
-            Controls.Add(_pb);
+            _bar = new ProgressStrip();
+            _bar.Location = new Point(S(24), S(226));
+            _bar.Size = new Size(Width - S(48), S(6));
+            _bar.FillColor = Color.FromArgb(56, 189, 248);
+            _bar.Value = 100;
+            Controls.Add(_bar);
 
-            Button btnDeny = new Button();
+            AccentButton btnDeny = new AccentButton();
             btnDeny.Text = "Block";
-            btnDeny.FlatStyle = FlatStyle.Flat;
-            btnDeny.FlatAppearance.BorderColor = Color.FromArgb(244, 63, 94);
-            btnDeny.BackColor = Color.FromArgb(45, 22, 34);
-            btnDeny.ForeColor = Color.FromArgb(251, 113, 133);
+            btnDeny.NormalColor = Color.FromArgb(44, 22, 34);
+            btnDeny.HoverColor = Color.FromArgb(66, 26, 42);
+            btnDeny.BorderColor = Color.FromArgb(244, 63, 94);
+            btnDeny.TextColor = Color.FromArgb(253, 164, 175);
+            btnDeny.CornerRadius = S(9);
             btnDeny.Font = new Font("Segoe UI", 9.5f, FontStyle.Bold);
-            btnDeny.Location = new Point(164, 220);
-            btnDeny.Size = new Size(110, 36);
+            btnDeny.Location = new Point(Width - S(24) - S(136) - S(10) - S(110), S(248));
+            btnDeny.Size = new Size(S(110), S(38));
             btnDeny.Click += delegate { Decide(false); };
             Controls.Add(btnDeny);
 
-            Button btnAllow = new Button();
+            AccentButton btnAllow = new AccentButton();
             btnAllow.Text = "Allow Device";
-            btnAllow.FlatStyle = FlatStyle.Flat;
-            btnAllow.FlatAppearance.BorderSize = 0;
-            btnAllow.BackColor = Color.FromArgb(13, 148, 136);
-            btnAllow.ForeColor = Color.White;
+            btnAllow.NormalColor = Color.FromArgb(16, 185, 129);
+            btnAllow.HoverColor = Color.FromArgb(5, 150, 105);
+            btnAllow.TextColor = Color.White;
+            btnAllow.CornerRadius = S(9);
             btnAllow.Font = new Font("Segoe UI", 9.5f, FontStyle.Bold);
-            btnAllow.Location = new Point(284, 220);
-            btnAllow.Size = new Size(124, 36);
+            btnAllow.Location = new Point(Width - S(24) - S(136), S(248));
+            btnAllow.Size = new Size(S(136), S(38));
             btnAllow.Click += delegate { Decide(true); };
             Controls.Add(btnAllow);
 
@@ -961,20 +1151,61 @@ namespace PCControllerApp
             _countdown.Tick += delegate
             {
                 _secondsLeft--;
-                if (_secondsLeft <= 0) Decide(false);
-                else { _lblTimer.Text = "Expires in " + _secondsLeft + "s"; _pb.Value = Math.Max(0, _secondsLeft); }
+                if (_secondsLeft <= 0)
+                {
+                    Decide(false);
+                }
+                else
+                {
+                    _lblTimer.Text = "Request expires in " + _secondsLeft + "s";
+                    _bar.Value = Math.Max(0, (_secondsLeft * 100) / 60);
+                    if (_secondsLeft <= 12) _bar.FillColor = Color.FromArgb(244, 63, 94);
+                }
             };
             _countdown.Start();
-            SoundEngine.Play("pair");
+            // Always alert on explicit new device pairing security prompt
+            SoundEngine.Play("pair", Program.Settings != null && Program.Settings.sounds_enabled && !Program.Settings.silent_mode);
+        }
+
+        private void AddInfoRow(Control parent, string label, string value, int y)
+        {
+            Label lk = new Label();
+            lk.Text = label;
+            lk.Font = new Font("Segoe UI", 7.8f, FontStyle.Bold);
+            lk.ForeColor = Color.FromArgb(100, 116, 139);
+            lk.Location = new Point(S(16), y);
+            lk.Size = new Size(S(92), S(20));
+            lk.TextAlign = ContentAlignment.MiddleLeft;
+            parent.Controls.Add(lk);
+
+            Label lv = new Label();
+            lv.Text = value;
+            lv.Font = new Font("Consolas", 9.5f, FontStyle.Bold);
+            lv.ForeColor = Color.FromArgb(226, 232, 240);
+            lv.Location = new Point(S(110), y - S(1));
+            lv.Size = new Size(parent.Width - S(126), S(20));
+            lv.AutoEllipsis = true;
+            lv.TextAlign = ContentAlignment.MiddleLeft;
+            parent.Controls.Add(lv);
         }
 
         private void Decide(bool approved)
         {
             if (_decided) return;
             _decided = true;
-            _countdown.Stop();
+            if (_countdown != null) _countdown.Stop();
             AuthManager.ApplyPairDecision(_deviceId, approved);
             Close();
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing && _countdown != null)
+            {
+                try { _countdown.Stop(); _countdown.Dispose(); } catch { }
+                _countdown = null;
+            }
+            base.Dispose(disposing);
         }
     }
 }

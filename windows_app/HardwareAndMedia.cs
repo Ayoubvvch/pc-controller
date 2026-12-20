@@ -54,73 +54,86 @@ namespace PCControllerApp
             try { int v; bool m; GetState(out v, out m); } catch { }
         }
 
-        private static IAudioEndpointVolume GetEndpoint()
+        private static bool WithEndpoint(Action<IAudioEndpointVolume> action)
         {
-            IMMDeviceEnumerator enumerator = (IMMDeviceEnumerator)(new MMDeviceEnumeratorComObject());
-            IMMDevice dev;
-            enumerator.GetDefaultAudioEndpoint(0, 1, out dev);
-            Guid iid = typeof(IAudioEndpointVolume).GUID;
-            object obj;
-            dev.Activate(ref iid, 23, IntPtr.Zero, out obj);
-            return (IAudioEndpointVolume)obj;
+            IMMDeviceEnumerator enumerator = null;
+            IMMDevice dev = null;
+            object obj = null;
+            try
+            {
+                enumerator = (IMMDeviceEnumerator)(new MMDeviceEnumeratorComObject());
+                int hr = enumerator.GetDefaultAudioEndpoint(0, 1, out dev);
+                if (hr != 0 || dev == null) return false;
+                Guid iid = typeof(IAudioEndpointVolume).GUID;
+                hr = dev.Activate(ref iid, 23, IntPtr.Zero, out obj);
+                if (hr != 0 || obj == null) return false;
+                action((IAudioEndpointVolume)obj);
+                return true;
+            }
+            catch { return false; }
+            finally
+            {
+                try { if (obj != null) Marshal.ReleaseComObject(obj); } catch { }
+                try { if (dev != null) Marshal.ReleaseComObject(dev); } catch { }
+                try { if (enumerator != null) Marshal.ReleaseComObject(enumerator); } catch { }
+            }
         }
 
         public static bool GetState(out int volume, out bool muted)
         {
-            volume = 50;
-            muted = false;
+            int v = 50;
+            bool m = false;
+            bool ok;
             lock (AudioLock)
             {
-                try
+                ok = WithEndpoint(delegate(IAudioEndpointVolume epv)
                 {
-                    IAudioEndpointVolume epv = GetEndpoint();
                     float level;
                     epv.GetMasterVolumeLevelScalar(out level);
-                    epv.GetMute(out muted);
-                    volume = (int)Math.Round(level * 100.0f);
-                    return true;
-                }
-                catch { return false; }
+                    epv.GetMute(out m);
+                    v = (int)Math.Round(level * 100.0f);
+                });
             }
+            volume = v;
+            muted = m;
+            return ok;
         }
 
         public static bool SetVolume(int level)
         {
             lock (AudioLock)
             {
-                try
+                return WithEndpoint(delegate(IAudioEndpointVolume epv)
                 {
-                    IAudioEndpointVolume epv = GetEndpoint();
                     float scalar = Math.Max(0.0f, Math.Min(1.0f, level / 100.0f));
                     Guid ctx = Guid.Empty;
                     epv.SetMasterVolumeLevelScalar(scalar, ref ctx);
                     epv.SetMute(false, ref ctx);
-                    return true;
-                }
-                catch { return false; }
+                });
             }
         }
 
         public static bool ToggleMute(out int volume, out bool muted)
         {
-            volume = 50;
-            muted = false;
+            int v = 50;
+            bool m = false;
+            bool ok;
             lock (AudioLock)
             {
-                try
+                ok = WithEndpoint(delegate(IAudioEndpointVolume epv)
                 {
-                    IAudioEndpointVolume epv = GetEndpoint();
-                    epv.GetMute(out muted);
+                    epv.GetMute(out m);
                     Guid ctx = Guid.Empty;
-                    muted = !muted;
-                    epv.SetMute(muted, ref ctx);
+                    m = !m;
+                    epv.SetMute(m, ref ctx);
                     float level;
                     epv.GetMasterVolumeLevelScalar(out level);
-                    volume = (int)Math.Round(level * 100.0f);
-                    return true;
-                }
-                catch { return false; }
+                    v = (int)Math.Round(level * 100.0f);
+                });
             }
+            volume = v;
+            muted = m;
+            return ok;
         }
     }
 
@@ -296,6 +309,12 @@ namespace PCControllerApp
         private static extern IntPtr OpenInputDesktop(uint dwFlags, bool fInherit, uint dwDesiredAccess);
 
         [DllImport("user32.dll", SetLastError = true)]
+        private static extern IntPtr GetThreadDesktop(uint dwThreadId);
+
+        [DllImport("kernel32.dll")]
+        private static extern uint GetCurrentThreadId();
+
+        [DllImport("user32.dll", SetLastError = true)]
         private static extern bool SetThreadDesktop(IntPtr hDesktop);
 
         [DllImport("user32.dll", SetLastError = true)]
@@ -333,10 +352,12 @@ namespace PCControllerApp
             bounds = null;
             cursor = null;
             IntPtr hInput = IntPtr.Zero;
+            IntPtr hPrevDesktop = IntPtr.Zero;
             try
             {
                 try
                 {
+                    hPrevDesktop = GetThreadDesktop(GetCurrentThreadId());
                     hInput = OpenInputDesktop(0, false, 0x01FF);
                     if (hInput != IntPtr.Zero) SetThreadDesktop(hInput);
                 }
@@ -381,6 +402,7 @@ namespace PCControllerApp
             catch { return null; }
             finally
             {
+                if (hPrevDesktop != IntPtr.Zero) try { SetThreadDesktop(hPrevDesktop); } catch { }
                 if (hInput != IntPtr.Zero) try { CloseDesktop(hInput); } catch { }
             }
         }
@@ -430,9 +452,33 @@ namespace PCControllerApp
         private static volatile bool _running = false;
         private static readonly AutoResetEvent _wakeSignal = new AutoResetEvent(false);
         private static readonly object _sampleLock = new object();
+        private static readonly object _historyLock = new object();
+        private static readonly List<float> _cpuHistory = new List<float>();
+        private static readonly List<float> _ramHistory = new List<float>();
         private static long _lastRequestUtcTicks = 0;
         private static long _lastSampleUtcTicks = 0;
         private static ulong _prevI = 0, _prevK = 0, _prevU = 0;
+
+        public static float[] GetCpuHistory()
+        {
+            lock (_historyLock) { return _cpuHistory.ToArray(); }
+        }
+
+        public static float[] GetRamHistory()
+        {
+            lock (_historyLock) { return _ramHistory.ToArray(); }
+        }
+
+        private static void RecordHistory(float cpu, float ram)
+        {
+            lock (_historyLock)
+            {
+                _cpuHistory.Add(cpu);
+                _ramHistory.Add(ram);
+                if (_cpuHistory.Count > 40) _cpuHistory.RemoveAt(0);
+                if (_ramHistory.Count > 40) _ramHistory.RemoveAt(0);
+            }
+        }
 
         public static void Start()
         {
@@ -476,14 +522,14 @@ namespace PCControllerApp
             }
         }
 
-        private static void EnsureFreshCpuOnDemand()
+        private static void EnsureFreshCpuOnDemand(bool allowSleep)
         {
             long nowTicks = DateTime.UtcNow.Ticks;
             Interlocked.Exchange(ref _lastRequestUtcTicks, nowTicks);
             long lastSample = Interlocked.Read(ref _lastSampleUtcTicks);
-            if (lastSample == 0 || (nowTicks - lastSample) > TimeSpan.FromSeconds(5).Ticks)
+            if (allowSleep && (lastSample == 0 || (nowTicks - lastSample) > TimeSpan.FromSeconds(5).Ticks))
             {
-                // Cold wake after idle: baseline + brief 120ms sample once so initial readout is live
+                // Cold wake after idle: baseline + brief 120ms sample once on HTTP thread so initial readout is live
                 lock (_sampleLock) { _prevK = 0; }
                 SampleCpuOnce();
                 Thread.Sleep(120);
@@ -505,7 +551,15 @@ namespace PCControllerApp
                     {
                         break;
                     }
-                    try { SampleCpuOnce(); } catch { }
+                    try
+                    {
+                        SampleCpuOnce();
+                        MEMORYSTATUSEX ms = new MEMORYSTATUSEX();
+                        ms.dwLength = (uint)Marshal.SizeOf(typeof(MEMORYSTATUSEX));
+                        float ramLoad = GlobalMemoryStatusEx(ref ms) ? (float)ms.dwMemoryLoad : 0f;
+                        RecordHistory((float)CpuPercent, ramLoad);
+                    }
+                    catch { }
                     Thread.Sleep(1500);
                 }
             }
@@ -526,7 +580,17 @@ namespace PCControllerApp
 
         public static Dictionary<string, object> GetStats()
         {
-            EnsureFreshCpuOnDemand();
+            return GetStatsInternal(true);
+        }
+
+        public static Dictionary<string, object> GetStatsNonBlocking()
+        {
+            return GetStatsInternal(false);
+        }
+
+        private static Dictionary<string, object> GetStatsInternal(bool allowSleep)
+        {
+            EnsureFreshCpuOnDemand(allowSleep);
             double ramTot = 0, ramUsed = 0;
             int ramPct = 0;
             try
@@ -602,6 +666,9 @@ namespace PCControllerApp
             d["power_timer"] = PowerManager.GetActiveStatus();
             d["active_transfers"] = TransferRegistry.GetActiveCount();
             d["outbox_pending"] = OutboxManager.GetPendingCount();
+            d["silent_mode"] = Program.Settings != null && Program.Settings.silent_mode;
+            d["dnd"] = Program.Settings != null && Program.Settings.silent_mode;
+            d["dnd_allow_errors"] = Program.Settings != null && Program.Settings.dnd_allow_errors;
             return d;
         }
     }

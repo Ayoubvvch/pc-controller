@@ -13,8 +13,10 @@ import androidx.appcompat.widget.SwitchCompat
 import com.google.android.material.bottomsheet.BottomSheetDialog
 import okhttp3.Call
 import okhttp3.Callback
+import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import org.json.JSONObject
 import java.io.IOException
@@ -50,6 +52,46 @@ class DashboardSheet(
         val tvVaultStatus = view.findViewById<TextView>(R.id.tvDashVaultStatus)
         val swVaultSync = view.findViewById<SwitchCompat>(R.id.swDashVaultSync)
         val btnVaultSyncNow = view.findViewById<View>(R.id.btnDashVaultSyncNow)
+        val btnDndToggle = view.findViewById<TextView>(R.id.btnDashDndToggle)
+
+        var currentDnd = false
+        fun renderDndButton(on: Boolean) {
+            currentDnd = on
+            btnDndToggle?.text = if (on) "🌙 PC Focus Mode (DND): ON — Zero Popups" else "🌙 PC Focus Mode (DND): OFF"
+            btnDndToggle?.setTextColor(
+                android.graphics.Color.parseColor(if (on) "#DDD6FE" else "#94A3B8")
+            )
+            if (on) {
+                val density = context.resources.displayMetrics.density
+                val bg = android.graphics.drawable.GradientDrawable().apply {
+                    shape = android.graphics.drawable.GradientDrawable.RECTANGLE
+                    cornerRadius = 20f * density
+                    setColor(android.graphics.Color.parseColor("#2E1065"))
+                    setStroke((1f * density).toInt().coerceAtLeast(1), android.graphics.Color.parseColor("#8B5CF6"))
+                }
+                btnDndToggle?.background = bg
+            } else {
+                btnDndToggle?.setBackgroundResource(R.drawable.bg_chip)
+            }
+        }
+
+        btnDndToggle?.setOnClickListener {
+            val next = !currentDnd
+            val body = JSONObject().put("enabled", next).toString().toRequestBody("application/json".toMediaType())
+            val req = Request.Builder().url("${getBaseUrl()}/api/dnd").post(body).build()
+            client.newCall(req).enqueue(object : Callback {
+                override fun onFailure(call: Call, e: IOException) {}
+                override fun onResponse(call: Call, response: Response) {
+                    val respText = response.body?.string() ?: ""
+                    response.close()
+                    try {
+                        val j = JSONObject(respText)
+                        val state = j.optBoolean("enabled", next)
+                        handler.post { if (isOpen) renderDndButton(state) }
+                    } catch (_: Exception) {}
+                }
+            })
+        }
 
         val cachedLetter = PhotoVaultSyncEngine.getCachedDriveLetter(context)
         tvVaultTitle?.text = "📸 Photo Vault (Drive $cachedLetter:)"
@@ -134,9 +176,11 @@ class DashboardSheet(
                             val win = j.optString("active_window", "")
                             val batObj = j.optJSONObject("battery")
                             val timerObj = j.optJSONObject("power_timer")
+                            val dndOn = j.optBoolean("dnd", j.optBoolean("silent_mode", false))
 
                             handler.post {
                                 if (!isOpen) return@post
+                                renderDndButton(dndOn)
                                 tvTitle.text = "📊 $host"
                                 tvSub.text = "$os • $ip"
                                 tvCpu.text = "${cpu}%"
