@@ -419,15 +419,14 @@ object BluetoothTunnelManager {
                 return
             }
 
-            muxStream = try {
+            val stream: BtMuxStream = try {
                 session.openStream()
             } catch (_: Exception) {
                 disconnect()
                 val retrySession = ensureConnectedSync(appCtx, forceRetry = true)
                 retrySession.openStream()
             }
-
-            val stream = muxStream
+            muxStream = stream
             val localIn = localSock.getInputStream()
             val localOut = localSock.getOutputStream()
 
