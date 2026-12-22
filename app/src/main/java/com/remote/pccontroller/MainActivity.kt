@@ -134,6 +134,7 @@ class MainActivity : AppCompatActivity() {
     private var isPcConnected: Boolean = false
     private var isCheckingConnection: Boolean = false
     private var connectedHostname: String = "PC"
+    private val connectionGeneration = java.util.concurrent.atomic.AtomicInteger(0)
     private val pendingConnectionActions = Collections.synchronizedList(mutableListOf<() -> Unit>())
     private val connectionHandler = Handler(Looper.getMainLooper())
     private val connectionTimeoutRunnable = Runnable { handleConnectionTimeout() }
@@ -530,12 +531,15 @@ class MainActivity : AppCompatActivity() {
     // Header Telemetry
     // ==========================================
     private fun fetchHeaderTelemetry() {
+        val reqTransport = PcOutboxSyncEngine.getActiveTransport()
+        val reqGen = connectionGeneration.get()
         val req = Request.Builder().url("${getBaseUrl()}/api/system/stats").get().build()
         client.newCall(req).enqueue(object : Callback {
             override fun onFailure(call: Call, e: IOException) {}
             override fun onResponse(call: Call, response: Response) {
                 val body = response.body?.string() ?: ""
                 response.close()
+                if (reqGen != connectionGeneration.get() || reqTransport != PcOutboxSyncEngine.getActiveTransport()) return
                 try {
                     val j = JSONObject(body)
                     if (j.optString("status") == "success") {
@@ -554,6 +558,7 @@ class MainActivity : AppCompatActivity() {
                         val outboxPending = j.optInt("outbox_pending", 0)
 
                         runOnUiThread {
+                            if (reqGen != connectionGeneration.get()) return@runOnUiThread
                             layoutTelemetryStrip.visibility = View.VISIBLE
                             tvTelemetrySummary.text = summary
                             if (isPcConnected) {
@@ -972,10 +977,11 @@ class MainActivity : AppCompatActivity() {
             }
 
             runOnUiThread {
-                if (foundIp != null) {
+                val modeNow = PcOutboxSyncEngine.getConnectionMode(this@MainActivity)
+                if (foundIp != null && modeNow != PcOutboxSyncEngine.MODE_BLUETOOTH) {
                     prefs.edit().putString("pc_ip", foundIp).apply()
                     PcOutboxSyncEngine.setActiveTransport(PcOutboxSyncEngine.TRANSPORT_WIFI)
-                    if (BluetoothTunnelManager.isConnected() && PcOutboxSyncEngine.getConnectionMode(this@MainActivity) == PcOutboxSyncEngine.MODE_AUTO) {
+                    if (BluetoothTunnelManager.isConnected() && modeNow == PcOutboxSyncEngine.MODE_AUTO) {
                         BluetoothTunnelManager.disconnect()
                     }
                     val newBaseUrl = "http://$foundIp:$port"
@@ -1215,6 +1221,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun checkConnection(autoDiscoverOnFail: Boolean = true) {
+        val myGen = connectionGeneration.incrementAndGet()
         val mode = PcOutboxSyncEngine.getConnectionMode(this)
         val authToken = prefs.getString("auth_token", null)
         isCheckingConnection = true
@@ -1249,6 +1256,7 @@ class MainActivity : AppCompatActivity() {
             tvConnectionStatus.setTextColor(Color.parseColor("#38BDF8"))
             attemptBluetoothPing(
                 onSuccess = { btUrl ->
+                    if (myGen != connectionGeneration.get()) return@attemptBluetoothPing
                     if (authToken.isNullOrEmpty()) {
                         isCheckingConnection = false
                         isPcConnected = false
@@ -1256,10 +1264,11 @@ class MainActivity : AppCompatActivity() {
                         tvConnectionStatus.setTextColor(Color.parseColor("#F59E0B"))
                         startDevicePairingFlow()
                     } else {
-                        verifyAuthentication(btUrl)
+                        verifyAuthentication(btUrl, myGen)
                     }
                 },
                 onFailed = { err ->
+                    if (myGen != connectionGeneration.get()) return@attemptBluetoothPing
                     markDisconnected("Bluetooth", "🔴 $err")
                 }
             )
@@ -1274,10 +1283,13 @@ class MainActivity : AppCompatActivity() {
         pingClient.newCall(req).enqueue(object : Callback {
             override fun onFailure(call: Call, e: IOException) {
                 runOnUiThread {
+                    if (myGen != connectionGeneration.get()) return@runOnUiThread
+                    if (PcOutboxSyncEngine.getConnectionMode(this@MainActivity) == PcOutboxSyncEngine.MODE_BLUETOOTH) return@runOnUiThread
                     if (autoDiscoverOnFail) {
                         PcOutboxSyncEngine.setActiveTransport(PcOutboxSyncEngine.TRANSPORT_WIFI)
                         tryFallbackOrDiscover(
                             onSuccess = {
+                                if (myGen != connectionGeneration.get()) return@tryFallbackOrDiscover
                                 if (PcOutboxSyncEngine.getActiveTransport() == PcOutboxSyncEngine.TRANSPORT_BLUETOOTH) {
                                     val btUrl = getBaseUrl()
                                     if (authToken.isNullOrEmpty()) {
@@ -1287,13 +1299,16 @@ class MainActivity : AppCompatActivity() {
                                         tvConnectionStatus.setTextColor(Color.parseColor("#F59E0B"))
                                         startDevicePairingFlow()
                                     } else {
-                                        verifyAuthentication(btUrl)
+                                        verifyAuthentication(btUrl, myGen)
                                     }
                                 } else {
                                     checkConnection(autoDiscoverOnFail = false)
                                 }
                             },
-                            onFailed = { markDisconnected(wifiBaseUrl) }
+                            onFailed = {
+                                if (myGen != connectionGeneration.get()) return@tryFallbackOrDiscover
+                                markDisconnected(wifiBaseUrl)
+                            }
                         )
                     } else {
                         markDisconnected(wifiBaseUrl)
@@ -1304,11 +1319,14 @@ class MainActivity : AppCompatActivity() {
                 val ok = response.isSuccessful
                 val body = response.body?.string() ?: ""
                 response.close()
+                if (myGen != connectionGeneration.get()) return
                 try {
                     val j = JSONObject(body)
                     if (j.has("hostname")) connectedHostname = j.optString("hostname", "PC")
                 } catch (_: Exception) {}
                 runOnUiThread {
+                    if (myGen != connectionGeneration.get()) return@runOnUiThread
+                    if (PcOutboxSyncEngine.getConnectionMode(this@MainActivity) == PcOutboxSyncEngine.MODE_BLUETOOTH) return@runOnUiThread
                     if (ok) {
                         PcOutboxSyncEngine.setActiveTransport(PcOutboxSyncEngine.TRANSPORT_WIFI)
                         if (mode == PcOutboxSyncEngine.MODE_AUTO && BluetoothTunnelManager.isConnected()) {
@@ -1321,7 +1339,7 @@ class MainActivity : AppCompatActivity() {
                             tvConnectionStatus.setTextColor(Color.parseColor("#F59E0B"))
                             startDevicePairingFlow()
                         } else {
-                            verifyAuthentication(wifiBaseUrl)
+                            verifyAuthentication(wifiBaseUrl, myGen)
                         }
                     } else {
                         markDisconnected(wifiBaseUrl, "🔴 Response Error ($wifiBaseUrl)")
@@ -1331,14 +1349,20 @@ class MainActivity : AppCompatActivity() {
         })
     }
 
-    private fun verifyAuthentication(baseUrl: String) {
+    private fun verifyAuthentication(baseUrl: String, expectedGen: Int = connectionGeneration.get()) {
         val req = Request.Builder().url("$baseUrl/api/volume").get().build()
         pingClient.newCall(req).enqueue(object : Callback {
-            override fun onFailure(call: Call, e: IOException) { runOnUiThread { markConnected(baseUrl) } }
+            override fun onFailure(call: Call, e: IOException) {
+                runOnUiThread {
+                    if (expectedGen != connectionGeneration.get()) return@runOnUiThread
+                    markConnected(baseUrl)
+                }
+            }
             override fun onResponse(call: Call, response: Response) {
                 val code = response.code
                 response.close()
                 runOnUiThread {
+                    if (expectedGen != connectionGeneration.get()) return@runOnUiThread
                     if (code == 401) {
                         isCheckingConnection = false
                         isPcConnected = false
@@ -2465,13 +2489,29 @@ class MainActivity : AppCompatActivity() {
         }
         renderModeUi()
 
-        btnModeAuto?.setOnClickListener { selectedMode = PcOutboxSyncEngine.MODE_AUTO; renderModeUi() }
-        btnModeWifi?.setOnClickListener { selectedMode = PcOutboxSyncEngine.MODE_WIFI; renderModeUi() }
-        btnModeBluetooth?.setOnClickListener {
-            selectedMode = PcOutboxSyncEngine.MODE_BLUETOOTH
+        fun applyModeImmediately(newMode: String) {
+            selectedMode = newMode
+            PcOutboxSyncEngine.setConnectionMode(this, newMode)
+            PcBackgroundService.onConnectionModeChanged()
             renderModeUi()
+            val label = when (newMode) {
+                PcOutboxSyncEngine.MODE_BLUETOOTH -> "ᛒ Bluetooth Only enabled"
+                PcOutboxSyncEngine.MODE_WIFI -> "📶 Wi-Fi Only enabled"
+                else -> "⚡ Auto mode enabled (Wi-Fi ⇄ BT)"
+            }
+            Toast.makeText(this, label, Toast.LENGTH_SHORT).show()
+            checkConnection(autoDiscoverOnFail = true)
+        }
+
+        btnModeAuto?.setOnClickListener { applyModeImmediately(PcOutboxSyncEngine.MODE_AUTO) }
+        btnModeWifi?.setOnClickListener { applyModeImmediately(PcOutboxSyncEngine.MODE_WIFI) }
+        btnModeBluetooth?.setOnClickListener {
+            applyModeImmediately(PcOutboxSyncEngine.MODE_BLUETOOTH)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && !BluetoothTunnelManager.hasConnectPermission(this)) {
-                pendingBtPermissionAction = { renderModeUi() }
+                pendingBtPermissionAction = {
+                    renderModeUi()
+                    checkConnection(autoDiscoverOnFail = false)
+                }
                 requestBluetoothPermissionLauncher.launch(android.Manifest.permission.BLUETOOTH_CONNECT)
             }
         }

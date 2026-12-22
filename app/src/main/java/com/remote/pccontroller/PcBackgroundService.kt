@@ -60,6 +60,12 @@ class PcBackgroundService : Service() {
         fun nudge() {
             activeInstance?.wakeSyncLoop(resetBackoff = true)
         }
+
+        fun onConnectionModeChanged() {
+            val svc = activeInstance ?: return
+            svc.cancelActiveCall()
+            svc.wakeSyncLoop(resetBackoff = true)
+        }
     }
 
     private val running = AtomicBoolean(false)
@@ -262,12 +268,18 @@ class PcBackgroundService : Service() {
                     }
 
                     val body = resp.body?.string() ?: ""
+                    val latestMode = PcOutboxSyncEngine.getConnectionMode(this)
+                    // If user switched connection mode while this long-poll was open, ignore stale result
+                    if ((latestMode == PcOutboxSyncEngine.MODE_BLUETOOTH && chosenTransport != PcOutboxSyncEngine.TRANSPORT_BLUETOOTH) ||
+                        (latestMode == PcOutboxSyncEngine.MODE_WIFI && chosenTransport != PcOutboxSyncEngine.TRANSPORT_WIFI)) {
+                        return@use
+                    }
                     consecutiveFailures = 0
                     PcOutboxSyncEngine.setActiveTransport(chosenTransport)
                     if (chosenTransport == PcOutboxSyncEngine.TRANSPORT_WIFI) {
                         wifiCooldownUntilMs = 0L
                         // Free Bluetooth radio when Wi-Fi is healthy in Auto mode
-                        if (mode == PcOutboxSyncEngine.MODE_AUTO && BluetoothTunnelManager.isConnected()) {
+                        if (latestMode == PcOutboxSyncEngine.MODE_AUTO && BluetoothTunnelManager.isConnected()) {
                             BluetoothTunnelManager.disconnect()
                         }
                         updateSubtitleIfChanged("Connected • Wi-Fi instant receive")

@@ -61,6 +61,8 @@ object PcOutboxSyncEngine {
 
     @Volatile
     private var activeTransport: String = TRANSPORT_WIFI
+    @Volatile
+    private var cachedMode: String = ""
 
     interface UiHooks {
         fun onTransferCardAdded(card: ChatMessage)
@@ -105,10 +107,12 @@ object PcOutboxSyncEngine {
 
     fun getConnectionMode(context: Context): String {
         val raw = prefs(context).getString(KEY_CONNECTION_MODE, MODE_AUTO) ?: MODE_AUTO
-        return when (raw) {
+        val clean = when (raw) {
             MODE_WIFI, MODE_BLUETOOTH, MODE_AUTO -> raw
             else -> MODE_AUTO
         }
+        cachedMode = clean
+        return clean
     }
 
     fun setConnectionMode(context: Context, mode: String) {
@@ -116,7 +120,8 @@ object PcOutboxSyncEngine {
             MODE_WIFI, MODE_BLUETOOTH, MODE_AUTO -> mode
             else -> MODE_AUTO
         }
-        prefs(context).edit().putString(KEY_CONNECTION_MODE, clean).apply()
+        cachedMode = clean
+        prefs(context).edit().putString(KEY_CONNECTION_MODE, clean).commit()
         when (clean) {
             MODE_WIFI -> {
                 activeTransport = TRANSPORT_WIFI
@@ -131,6 +136,9 @@ object PcOutboxSyncEngine {
     fun getActiveTransport(): String = activeTransport
 
     fun setActiveTransport(transport: String) {
+        val mode = cachedMode
+        if (mode == MODE_BLUETOOTH && transport != TRANSPORT_BLUETOOTH) return
+        if (mode == MODE_WIFI && transport != TRANSPORT_WIFI) return
         if (transport == TRANSPORT_WIFI || transport == TRANSPORT_BLUETOOTH) {
             activeTransport = transport
         }
@@ -155,7 +163,8 @@ object PcOutboxSyncEngine {
     }
 
     fun getTransportDisplayBadge(context: Context): String {
-        return if (activeTransport == TRANSPORT_BLUETOOTH && getConnectionMode(context) != MODE_WIFI) {
+        val mode = getConnectionMode(context)
+        return if (mode == MODE_BLUETOOTH || (activeTransport == TRANSPORT_BLUETOOTH && mode != MODE_WIFI)) {
             val btName = BluetoothTunnelManager.getSavedName(context).ifEmpty { BluetoothTunnelManager.getSavedMac(context) }
             if (btName.isNotEmpty()) "Bluetooth ($btName)" else "Bluetooth"
         } else {

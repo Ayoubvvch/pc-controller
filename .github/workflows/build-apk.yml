@@ -83,7 +83,7 @@ jobs:
             $iscc = @("C:\Program Files (x86)\Inno Setup 6\ISCC.exe", "C:\Program Files\Inno Setup 6\ISCC.exe") | Where-Object { Test-Path $_ } | Select-Object -First 1
           }
           if (-not $iscc) { throw "ISCC.exe not found!" }
-          & $iscc "/DAppVersion=4.10.0" "windows_app\installer.iss"
+          & $iscc "/DAppVersion=4.10.1" "windows_app\installer.iss"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Get-Item "windows_app\dist\PCControllerSetup.exe" | Format-List Name, Length
 
@@ -98,7 +98,7 @@ jobs:
           Copy-Item "windows_app\PCController.exe" -Destination $portableStage -Force
           Copy-Item "windows_app\win11_share\*" -Destination $shareDst -Force
           $readmeLines = @(
-            "PC Controller Portable v4.10.0",
+            "PC Controller Portable v4.10.1",
             "==============================",
             "1. Double-click PCController.exe to start immediately (zero installation needed).",
             "2. Windows 11 native Share menu (optional):",
@@ -143,16 +143,16 @@ jobs:
         run: ./gradlew assembleDebug --stacktrace
 
       - name: Rename APK for Release
-        run: cp app/build/outputs/apk/debug/app-debug.apk PCRemote-v4.10.0.apk
+        run: cp app/build/outputs/apk/debug/app-debug.apk PCRemote-v4.10.1.apk
 
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
           name: PCRemote-APK
-          path: PCRemote-v4.10.0.apk
+          path: PCRemote-v4.10.1.apk
 
   release:
-    name: Publish GitHub Release v4.10.0
+    name: Publish GitHub Release v4.10.1
     needs: [ build-windows, build-android ]
     runs-on: ubuntu-latest
     if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master'
@@ -178,29 +178,22 @@ jobs:
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v4.10.0
-          name: "PC Controller v4.10.0 — Bluetooth Direct Mode (Router-Free)"
+          tag_name: v4.10.1
+          name: "PC Controller v4.10.1 — Fix BT ONLY Persistence & Refresh Race"
           body: |
-            ### ᛒ PC Controller v4.10.0 — Bluetooth Direct RFCOMM Transport (Full Wi-Fi Alternative)
+            ### ᛒ PC Controller v4.10.1 — Fix `BT ONLY` Persistence & Refresh Race
 
-            #### ✨ Works 100% Without Wi-Fi or a Router
-            * **Full-Duplex Multiplexed Bluetooth RFCOMM Tunnel:** Single Classic Bluetooth SPP/RFCOMM socket (`e7b4c2d0-8f3a-4b1e-9a5d-0c6f2e8b4d71`) with credit-based stream flow control (`64 KB` window, `8 KB` chunks), carrying **every** PC Controller feature concurrently: commands, clipboard, Win+V history, live screen clicker, trackpad, telemetry, file uploads/downloads, and background outbox `/api/outbox/wait` long-poll — zero head-of-line blocking!
-            * **Zero Dependencies / Zero Admin / Zero Firewall Rules on Windows:** Built in pure C# 5.0 via Win32 Winsock `AF_BTH` (`BTHPROTO_RFCOMM`) + `WSASetServiceW` SDP registration + `bthprops.cpl`.
-            * **3 Seamless Modes on Android (`Settings → Connection Mode & Bluetooth`):**
-              * **`⚡ Auto` (Default):** Prefers Wi-Fi (keeps PhotoVault `P:` backups strictly on Wi-Fi!) and automatically fails over to Bluetooth when the router or Wi-Fi is down.
-              * **`📶 Wi-Fi`:** Classic Wi-Fi-only behavior (zero Bluetooth usage).
-              * **`ᛒ Bluetooth`:** 100% direct PC ↔ Phone link with Wi-Fi completely OFF.
-            * **Windows Control Center & Tray Integration:** Live Bluetooth status badge (`BT READY` / `BT CONNECTED` / `NO BT RADIO` / `BT OFF`), PC Bluetooth MAC display, Settings toggle, Tray toggle, and `[BT]` log filtering.
-            * **Quick Clipboard Notification Actions** (`Send Clip` / `Get PC Clip`) also support Bluetooth mode & Auto fallback.
-            * **Security:** Same cryptographic `X-Auth-Token` pairing over Bluetooth; local-only `P:\Gallery.html` endpoints (`/api/vault/local/*`) stay strictly blocked for `bt://` clients.
+            * **Instant Mode Persistence:** Tapping **`⚡ Auto`**, **`📶 Wi-Fi`**, or **`ᛒ Bluetooth`** in Settings now saves (`commit()`) and applies immediately — no longer reverted to `auto` if you swipe down/dismiss Settings or tap Refresh without clicking *Save*.
+            * **Stale Wi-Fi Callback Protection:** Added `connectionGeneration` guards across `checkConnection`, `verifyAuthentication`, `discoverPcServer`, `fetchHeaderTelemetry`, and `PcBackgroundService` + enforced strict mode locking inside `PcOutboxSyncEngine.setActiveTransport(...)` so an older in-flight Wi-Fi response can never hijack `BT ONLY` (or vice versa).
+            * **Instant Long-Poll Switch:** Switching mode immediately cancels any active 90s `/api/outbox/wait` socket and reconnects on the newly selected transport in < 100 ms.
 
             #### 📦 Downloads (3 Clean Assets Only)
             1. **`PCControllerSetup.exe`** — All-in-One Windows Installer.
             2. **`PCController-Portable.zip`** — Portable ZIP bundle.
-            3. **`PCRemote-v4.10.0.apk`** — Android app (`versionCode 55`).
+            3. **`PCRemote-v4.10.1.apk`** — Android app (`versionCode 56`).
           files: |
             PCControllerSetup.exe
             PCController-Portable.zip
-            PCRemote-v4.10.0.apk
+            PCRemote-v4.10.1.apk
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
