@@ -568,6 +568,7 @@ namespace PCControllerApp
             try { ClipboardManagerService.Stop(); } catch { }
             try { TelemetryEngine.Stop(); } catch { }
             try { UdpDiscoveryEngine.Stop(); } catch { }
+            try { BluetoothSpeakerEngine.Shutdown(); } catch { }
             try { BluetoothServerEngine.Stop(); } catch { }
             try { HttpServerEngine.Stop(); } catch { }
             try { if (Tray != null) Tray.Dispose(); } catch { }

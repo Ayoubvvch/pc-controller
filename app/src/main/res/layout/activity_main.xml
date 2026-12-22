@@ -187,6 +187,19 @@
                 android:textStyle="bold" />
 
             <TextView
+                android:id="@+id/chipBtSpeaker"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginEnd="8dp"
+                android:background="@drawable/bg_chip"
+                android:clickable="true"
+                android:focusable="true"
+                android:text="🔊 BT Speaker"
+                android:textColor="@color/text_primary"
+                android:textSize="13sp"
+                android:textStyle="bold" />
+
+            <TextView
                 android:id="@+id/chipTrackpad"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"

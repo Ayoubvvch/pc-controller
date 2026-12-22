@@ -283,6 +283,11 @@ class MainActivity : AppCompatActivity() {
     }
 
     private var cachedPcVolume: Int = 50
+    @Volatile
+    private var isBtSpeakerActive: Boolean = false
+    @Volatile
+    private var isBtSpeakerBusy: Boolean = false
+    private var chipBtSpeaker: TextView? = null
     private var activeDashboardSheet: DashboardSheet? = null
     private val hudHandler = Handler(Looper.getMainLooper())
     private var hideHudRunnable: Runnable? = null
@@ -483,7 +488,8 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
-        if (prefs.getBoolean("hw_volume_control", true)) {
+        // When Phone BT Speaker Mode is active, let hardware volume buttons control phone Bluetooth media volume directly (0-100%)
+        if (prefs.getBoolean("hw_volume_control", true) && !isBtSpeakerActive) {
             when (keyCode) {
                 KeyEvent.KEYCODE_VOLUME_UP -> { adjustPcVolumeDelta(+5); return true }
                 KeyEvent.KEYCODE_VOLUME_DOWN -> { adjustPcVolumeDelta(-5); return true }
@@ -493,7 +499,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onKeyUp(keyCode: Int, event: KeyEvent?): Boolean {
-        if (prefs.getBoolean("hw_volume_control", true) &&
+        if (prefs.getBoolean("hw_volume_control", true) && !isBtSpeakerActive &&
             (keyCode == KeyEvent.KEYCODE_VOLUME_UP || keyCode == KeyEvent.KEYCODE_VOLUME_DOWN)) {
             return true
         }
@@ -636,6 +642,9 @@ class MainActivity : AppCompatActivity() {
 
     private fun setupQuickChips() {
         findViewById<TextView>(R.id.chipScreenControl)?.setOnClickListener { openScreenControlDialog() }
+        chipBtSpeaker = findViewById(R.id.chipBtSpeaker)
+        chipBtSpeaker?.setOnClickListener { toggleBtSpeakerMode() }
+        renderBtSpeakerChip()
         findViewById<TextView>(R.id.chipTrackpad)?.setOnClickListener { openTrackpadDialog() }
         findViewById<TextView>(R.id.chipBrowseFiles)?.setOnClickListener { showFileBrowserDialog() }
         findViewById<TextView>(R.id.chipClipboardHistory)?.setOnClickListener { showClipboardHistoryDialog() }
@@ -672,12 +681,99 @@ class MainActivity : AppCompatActivity() {
         ).show()
     }
 
+    private fun renderBtSpeakerChip() {
+        val chip = chipBtSpeaker ?: return
+        if (isBtSpeakerActive) {
+            chip.text = "🔊 BT Speaker ON"
+            chip.setTextColor(Color.parseColor("#CFFAFE"))
+            val density = resources.displayMetrics.density
+            val bg = android.graphics.drawable.GradientDrawable().apply {
+                shape = android.graphics.drawable.GradientDrawable.RECTANGLE
+                cornerRadius = 20f * density
+                setColor(Color.parseColor("#083344"))
+                setStroke((1.5f * density).toInt().coerceAtLeast(1), Color.parseColor("#38BDF8"))
+            }
+            chip.background = bg
+        } else {
+            chip.text = "🔊 BT Speaker"
+            chip.setTextColor(resources.getColor(R.color.text_primary, null))
+            chip.setBackgroundResource(R.drawable.bg_chip)
+        }
+    }
+
+    private fun fetchBtSpeakerState() {
+        val req = Request.Builder().url("${getBaseUrl()}/api/bt_speaker").get().build()
+        client.newCall(req).enqueue(object : Callback {
+            override fun onFailure(call: Call, e: IOException) {}
+            override fun onResponse(call: Call, response: Response) {
+                val body = response.body?.string() ?: ""
+                response.close()
+                try {
+                    val on = JSONObject(body).optBoolean("enabled", false)
+                    isBtSpeakerActive = on
+                    runOnUiThread { renderBtSpeakerChip() }
+                } catch (_: Exception) {}
+            }
+        })
+    }
+
+    private fun toggleBtSpeakerMode() {
+        if (isBtSpeakerBusy) return
+        val want = !isBtSpeakerActive
+        if (want && !BluetoothTunnelManager.isAdapterEnabled(this)) {
+            Toast.makeText(this, "ᛒ Turn phone Bluetooth ON first", Toast.LENGTH_SHORT).show()
+            return
+        }
+        runWhenConnected(description = if (want) "enable PC BT Speaker" else "disable PC BT Speaker") {
+            isBtSpeakerBusy = true
+            chipBtSpeaker?.text = if (want) "⏳ Connecting..." else "⏳ Stopping..."
+            val payload = JSONObject().apply {
+                put("enabled", want)
+                val mac = BluetoothTunnelManager.getSavedMac(this@MainActivity)
+                if (mac.isNotEmpty()) put("bt_mac", mac)
+                put("device_name", getDeviceName())
+            }.toString().toRequestBody("application/json; charset=utf-8".toMediaType())
+            val req = Request.Builder().url("${getBaseUrl()}/api/bt_speaker").post(payload).build()
+            client.newCall(req).enqueue(object : Callback {
+                override fun onFailure(call: Call, e: IOException) {
+                    isBtSpeakerBusy = false
+                    runOnUiThread {
+                        renderBtSpeakerChip()
+                        Toast.makeText(this@MainActivity, "❌ BT Speaker error: ${e.message}", Toast.LENGTH_LONG).show()
+                    }
+                }
+                override fun onResponse(call: Call, response: Response) {
+                    isBtSpeakerBusy = false
+                    val body = response.body?.string() ?: ""
+                    val ok = response.isSuccessful
+                    response.close()
+                    var msg = if (ok) "Updated" else "BT Speaker failed (${response.code})"
+                    try {
+                        val j = JSONObject(body)
+                        isBtSpeakerActive = j.optBoolean("enabled", false)
+                        msg = j.optString("message", msg)
+                    } catch (_: Exception) {}
+                    runOnUiThread {
+                        renderBtSpeakerChip()
+                        addPcMessage(msg)
+                        Toast.makeText(this@MainActivity, msg, Toast.LENGTH_LONG).show()
+                        fetchCurrentPcVolume()
+                    }
+                }
+            })
+        }
+    }
+
     private fun openDashboardSheet() {
         val sheet = DashboardSheet(
             this,
             client,
             { getBaseUrl() },
-            { forceNow -> handleVaultSyncRequest(forceNow) }
+            { forceNow -> handleVaultSyncRequest(forceNow) },
+            { active ->
+                isBtSpeakerActive = active
+                runOnUiThread { renderBtSpeakerChip() }
+            }
         ) { cmd -> sendCommand(cmd) }
         activeDashboardSheet = sheet
         sheet.show()
@@ -801,6 +897,7 @@ class MainActivity : AppCompatActivity() {
             try { action.invoke() } catch (e: Exception) { e.printStackTrace() }
         }
         fetchHeaderTelemetry()
+        fetchBtSpeakerState()
         PcBackgroundService.nudge()
     }
 

@@ -71,7 +71,7 @@ jobs:
         shell: cmd
         run: |
           set CSC=C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe
-          "%CSC%" /nologo /target:winexe /optimize+ /platform:anycpu /win32icon:windows_app\app.ico /out:windows_app\PCController.exe /r:System.Core.dll /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:System.Web.Extensions.dll windows_app\Core.cs windows_app\HardwareAndMedia.cs windows_app\GlassOverlay.cs windows_app\PhotoVault.cs windows_app\BluetoothServer.cs windows_app\TransferAndServer.cs windows_app\DashboardAndUpdater.cs windows_app\Program.cs
+          "%CSC%" /nologo /target:winexe /optimize+ /platform:anycpu /win32icon:windows_app\app.ico /out:windows_app\PCController.exe /r:System.Core.dll /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:System.Web.Extensions.dll windows_app\Core.cs windows_app\HardwareAndMedia.cs windows_app\GlassOverlay.cs windows_app\PhotoVault.cs windows_app\BluetoothServer.cs windows_app\BluetoothSpeaker.cs windows_app\TransferAndServer.cs windows_app\DashboardAndUpdater.cs windows_app\Program.cs
 
       - name: Build All-in-One Windows Setup Wizard (Inno Setup 6)
         shell: pwsh
@@ -83,7 +83,7 @@ jobs:
             $iscc = @("C:\Program Files (x86)\Inno Setup 6\ISCC.exe", "C:\Program Files\Inno Setup 6\ISCC.exe") | Where-Object { Test-Path $_ } | Select-Object -First 1
           }
           if (-not $iscc) { throw "ISCC.exe not found!" }
-          & $iscc "/DAppVersion=4.10.1" "windows_app\installer.iss"
+          & $iscc "/DAppVersion=4.11.0" "windows_app\installer.iss"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Get-Item "windows_app\dist\PCControllerSetup.exe" | Format-List Name, Length
 
@@ -98,7 +98,7 @@ jobs:
           Copy-Item "windows_app\PCController.exe" -Destination $portableStage -Force
           Copy-Item "windows_app\win11_share\*" -Destination $shareDst -Force
           $readmeLines = @(
-            "PC Controller Portable v4.10.1",
+            "PC Controller Portable v4.11.0",
             "==============================",
             "1. Double-click PCController.exe to start immediately (zero installation needed).",
             "2. Windows 11 native Share menu (optional):",
@@ -143,16 +143,16 @@ jobs:
         run: ./gradlew assembleDebug --stacktrace
 
       - name: Rename APK for Release
-        run: cp app/build/outputs/apk/debug/app-debug.apk PCRemote-v4.10.1.apk
+        run: cp app/build/outputs/apk/debug/app-debug.apk PCRemote-v4.11.0.apk
 
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
           name: PCRemote-APK
-          path: PCRemote-v4.10.1.apk
+          path: PCRemote-v4.11.0.apk
 
   release:
-    name: Publish GitHub Release v4.10.1
+    name: Publish GitHub Release v4.11.0
     needs: [ build-windows, build-android ]
     runs-on: ubuntu-latest
     if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master'
@@ -178,22 +178,23 @@ jobs:
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v4.10.1
-          name: "PC Controller v4.10.1 — Fix BT ONLY Persistence & Refresh Race"
+          tag_name: v4.11.0
+          name: "PC Controller v4.11.0 — 1-Tap Bluetooth Speaker Mode (A2DP Sink)"
           body: |
-            ### ᛒ PC Controller v4.10.1 — Fix `BT ONLY` Persistence & Refresh Race
+            ### 🔊 PC Controller v4.11.0 — 1-Tap Bluetooth Speaker Mode (Windows A2DP Sink)
 
-            * **Instant Mode Persistence:** Tapping **`⚡ Auto`**, **`📶 Wi-Fi`**, or **`ᛒ Bluetooth`** in Settings now saves (`commit()`) and applies immediately — no longer reverted to `auto` if you swipe down/dismiss Settings or tap Refresh without clicking *Save*.
-            * **Stale Wi-Fi Callback Protection:** Added `connectionGeneration` guards across `checkConnection`, `verifyAuthentication`, `discoverPcServer`, `fetchHeaderTelemetry`, and `PcBackgroundService` + enforced strict mode locking inside `PcOutboxSyncEngine.setActiveTransport(...)` so an older in-flight Wi-Fi response can never hijack `BT ONLY` (or vice versa).
-            * **Instant Long-Poll Switch:** Switching mode immediately cancels any active 90s `/api/outbox/wait` socket and reconnects on the newly selected transport in < 100 ms.
+            * **Turn Your PC Into a Bluetooth Speaker in 1 Tap:** New **`🔊 BT Speaker`** quick chip on the home bar AND toggle button inside **Dashboard** (plus **System Tray → Phone BT Speaker** on Windows).
+            * **Native Windows 11/10 WinRT `AudioPlaybackConnection`:** Zero extra `.exe`, zero third-party apps, zero `.winmd` compile dependencies — works directly from `PCController.exe` over Bluetooth alongside RFCOMM & Wi-Fi!
+            * **Single Phone Volume (`0–100%`):** Saves your previous PC Master Volume & Mute state, sets PC Master Volume to `100%` so your phone's volume slider controls true `0–100%` loudness (hardware volume buttons on Android automatically switch to phone media volume while Speaker Mode is ON), and **automatically restores** your exact previous PC volume & mute state when turned OFF, when the phone disconnects, or when PC Controller closes.
+            * *(Note: Per-app PC volume attenuation / Inverted Mixer is intentionally deferred for a future version.)*
 
             #### 📦 Downloads (3 Clean Assets Only)
             1. **`PCControllerSetup.exe`** — All-in-One Windows Installer.
             2. **`PCController-Portable.zip`** — Portable ZIP bundle.
-            3. **`PCRemote-v4.10.1.apk`** — Android app (`versionCode 56`).
+            3. **`PCRemote-v4.11.0.apk`** — Android app (`versionCode 57`).
           files: |
             PCControllerSetup.exe
             PCController-Portable.zip
-            PCRemote-v4.10.1.apk
+            PCRemote-v4.11.0.apk
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

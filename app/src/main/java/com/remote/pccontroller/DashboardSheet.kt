@@ -26,6 +26,7 @@ class DashboardSheet(
     private val client: OkHttpClient,
     private val getBaseUrl: () -> String,
     private val onRequestVaultSync: (Boolean) -> Unit,
+    private val onBtSpeakerChanged: (Boolean) -> Unit = {},
     private val onSendCommand: (String) -> Unit
 ) {
     private val handler = Handler(Looper.getMainLooper())
@@ -64,6 +65,98 @@ class DashboardSheet(
         val swVaultSync = view.findViewById<SwitchCompat>(R.id.swDashVaultSync)
         val btnVaultSyncNow = view.findViewById<View>(R.id.btnDashVaultSyncNow)
         val btnDndToggle = view.findViewById<TextView>(R.id.btnDashDndToggle)
+        val btnBtSpeaker = view.findViewById<TextView>(R.id.btnDashBtSpeaker)
+
+        var currentBtSpeaker = false
+        var btSpeakerBusy = false
+        fun renderBtSpeakerButton(on: Boolean, savedVol: Int = -1) {
+            currentBtSpeaker = on
+            btnBtSpeaker?.text = if (on) {
+                if (savedVol >= 0) "🔊 Phone BT Speaker: ON (PC 100%, saved $savedVol%)"
+                else "🔊 Phone BT Speaker: ON (PC 100%)"
+            } else {
+                "🔊 Phone Bluetooth Speaker: OFF"
+            }
+            btnBtSpeaker?.setTextColor(
+                android.graphics.Color.parseColor(if (on) "#CFFAFE" else "#94A3B8")
+            )
+            if (on) {
+                val density = context.resources.displayMetrics.density
+                val bg = android.graphics.drawable.GradientDrawable().apply {
+                    shape = android.graphics.drawable.GradientDrawable.RECTANGLE
+                    cornerRadius = 20f * density
+                    setColor(android.graphics.Color.parseColor("#083344"))
+                    setStroke((1f * density).toInt().coerceAtLeast(1), android.graphics.Color.parseColor("#38BDF8"))
+                }
+                btnBtSpeaker?.background = bg
+            } else {
+                btnBtSpeaker?.setBackgroundResource(R.drawable.bg_chip)
+            }
+        }
+
+        fun fetchBtSpeakerState() {
+            val req = Request.Builder().url("${getBaseUrl()}/api/bt_speaker").get().build()
+            client.newCall(req).enqueue(object : Callback {
+                override fun onFailure(call: Call, e: IOException) {}
+                override fun onResponse(call: Call, response: Response) {
+                    val text = response.body?.string() ?: ""
+                    response.close()
+                    try {
+                        val j = JSONObject(text)
+                        val on = j.optBoolean("enabled", false)
+                        val saved = if (j.optBoolean("has_saved_volume", false)) j.optInt("saved_prev_volume", -1) else -1
+                        onBtSpeakerChanged(on)
+                        handler.post { if (isOpen) renderBtSpeakerButton(on, saved) }
+                    } catch (_: Exception) {}
+                }
+            })
+        }
+
+        btnBtSpeaker?.setOnClickListener {
+            if (btSpeakerBusy) return@setOnClickListener
+            val want = !currentBtSpeaker
+            if (want && !BluetoothTunnelManager.isAdapterEnabled(context)) {
+                android.widget.Toast.makeText(context, "ᛒ Turn phone Bluetooth ON first", android.widget.Toast.LENGTH_SHORT).show()
+                return@setOnClickListener
+            }
+            btSpeakerBusy = true
+            btnBtSpeaker.text = if (want) "⏳ Connecting PC BT Speaker..." else "⏳ Disconnecting..."
+            val payload = JSONObject().apply {
+                put("enabled", want)
+                val mac = BluetoothTunnelManager.getSavedMac(context)
+                if (mac.isNotEmpty()) put("bt_mac", mac)
+                put("device_name", android.os.Build.MODEL ?: "")
+            }.toString().toRequestBody("application/json".toMediaType())
+            val req = Request.Builder().url("${getBaseUrl()}/api/bt_speaker").post(payload).build()
+            client.newCall(req).enqueue(object : Callback {
+                override fun onFailure(call: Call, e: IOException) {
+                    btSpeakerBusy = false
+                    handler.post {
+                        if (isOpen) renderBtSpeakerButton(currentBtSpeaker)
+                        android.widget.Toast.makeText(context, "❌ BT Speaker error: ${e.message}", android.widget.Toast.LENGTH_LONG).show()
+                    }
+                }
+                override fun onResponse(call: Call, response: Response) {
+                    btSpeakerBusy = false
+                    val respText = response.body?.string() ?: ""
+                    val ok = response.isSuccessful
+                    response.close()
+                    try {
+                        val j = JSONObject(respText)
+                        val on = j.optBoolean("enabled", false)
+                        val saved = if (j.optBoolean("has_saved_volume", false)) j.optInt("saved_prev_volume", -1) else -1
+                        val msg = j.optString("message", if (ok) "Updated" else "BT Speaker failed")
+                        onBtSpeakerChanged(on)
+                        handler.post {
+                            if (isOpen) renderBtSpeakerButton(on, saved)
+                            android.widget.Toast.makeText(context, msg, android.widget.Toast.LENGTH_LONG).show()
+                        }
+                    } catch (_: Exception) {
+                        handler.post { if (isOpen) renderBtSpeakerButton(currentBtSpeaker) }
+                    }
+                }
+            })
+        }
 
         var currentDnd = false
         fun renderDndButton(on: Boolean) {
@@ -246,6 +339,7 @@ class DashboardSheet(
             handler.removeCallbacks(poller)
         }
         dialog.show()
+        fetchBtSpeakerState()
         if (!isHostPaused) handler.post(poller)
     }
 

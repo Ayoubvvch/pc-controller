@@ -1691,6 +1691,7 @@ namespace PCControllerApp
         private ToolStripMenuItem _miDnd;
         private ToolStripMenuItem _miAutoUpdate;
         private ToolStripMenuItem _miBluetooth;
+        private ToolStripMenuItem _miBtSpeaker;
         private ToolStripMenuItem _miDismiss;
         private DashboardWindow _dashboard;
 
@@ -1774,6 +1775,16 @@ namespace PCControllerApp
                 Program.SetBluetoothEnabled(!Program.Settings.bluetooth_enabled, "Tray menu");
             };
 
+            _miBtSpeaker = new ToolStripMenuItem("Phone BT Speaker (OFF)");
+            _miBtSpeaker.CheckOnClick = false;
+            _miBtSpeaker.Click += delegate
+            {
+                ThreadPool.QueueUserWorkItem(delegate
+                {
+                    BluetoothSpeakerEngine.Toggle("", "");
+                });
+            };
+
             _miAutoUpdate = new ToolStripMenuItem("Auto-Update (100% Automatic)");
             _miAutoUpdate.CheckOnClick = false;
             _miAutoUpdate.Click += delegate
@@ -1806,6 +1817,7 @@ namespace PCControllerApp
             _menu.Items.Add(new ToolStripSeparator());
             _menu.Items.Add(miRestart);
             _menu.Items.Add(_miBluetooth);
+            _menu.Items.Add(_miBtSpeaker);
             _menu.Items.Add(_miAutoUpdate);
             _menu.Items.Add(miUpdate);
             _menu.Items.Add(new ToolStripSeparator());
@@ -1828,6 +1840,12 @@ namespace PCControllerApp
             {
                 _miBluetooth.Checked = Program.Settings.bluetooth_enabled;
                 _miBluetooth.Text = "Bluetooth Direct (" + BluetoothServerEngine.GetShortSummary() + ")";
+            }
+            if (_miBtSpeaker != null)
+            {
+                bool spk = BluetoothSpeakerEngine.IsActive;
+                _miBtSpeaker.Checked = spk;
+                _miBtSpeaker.Text = "Phone BT Speaker (" + BluetoothSpeakerEngine.GetShortSummary() + ")";
             }
             if (_miAutoUpdate != null) _miAutoUpdate.Checked = Program.Settings.auto_update;
             if (_miDnd != null)
@@ -2068,6 +2086,7 @@ namespace PCControllerApp
             TransferRegistry.OnChanged += HandleTransfersChanged;
             HttpServerEngine.OnServerStateChanged += HandleServerStateChanged;
             BluetoothServerEngine.OnStateChanged += HandleBluetoothStateChanged;
+            BluetoothSpeakerEngine.OnStateChanged += HandleBluetoothStateChanged;
             PhotoVaultEngine.OnVaultChanged += HandleVaultChanged;
             Program.OnDndChanged += HandleDndStateChanged;
             Program.OnAutoUpdateChanged += HandleAutoUpdateStateChanged;
@@ -2159,6 +2178,7 @@ namespace PCControllerApp
             TransferRegistry.OnChanged -= HandleTransfersChanged;
             HttpServerEngine.OnServerStateChanged -= HandleServerStateChanged;
             BluetoothServerEngine.OnStateChanged -= HandleBluetoothStateChanged;
+            BluetoothSpeakerEngine.OnStateChanged -= HandleBluetoothStateChanged;
             PhotoVaultEngine.OnVaultChanged -= HandleVaultChanged;
             Program.OnDndChanged -= HandleDndStateChanged;
             Program.OnAutoUpdateChanged -= HandleAutoUpdateStateChanged;
@@ -4802,14 +4822,14 @@ namespace PCControllerApp
         {
             if (_logFilter == "ALL") return true;
             if (_logFilter == "TRANSFER") return line.Contains("[TRANSFER]") || line.Contains("[Outbox]") || line.Contains("[UPLOAD]") || line.Contains("[SSH]") || line.Contains("[Vault]");
-            if (_logFilter == "SYSTEM") return line.Contains("[Boot]") || line.Contains("[HTTP]") || line.Contains("[BT]") || line.Contains("[Server]") || line.Contains("[Updater]") || line.Contains("[Clipboard]") || line.Contains("[Storage]");
+            if (_logFilter == "SYSTEM") return line.Contains("[Boot]") || line.Contains("[HTTP]") || line.Contains("[BT]") || line.Contains("[BTSPK]") || line.Contains("[Server]") || line.Contains("[Updater]") || line.Contains("[Clipboard]") || line.Contains("[Storage]");
             return line.IndexOf("[" + _logFilter + "]", StringComparison.OrdinalIgnoreCase) >= 0;
         }
 
         private Color ColorForLogLine(string line)
         {
             if (line.Contains("[DND]")) return Color.FromArgb(196, 181, 253);
-            if (line.Contains("[BT]")) return Color.FromArgb(56, 189, 248);
+            if (line.Contains("[BT]") || line.Contains("[BTSPK]")) return Color.FromArgb(56, 189, 248);
             if (line.Contains("[Vault]")) return Color.FromArgb(103, 232, 249);
             if (line.Contains("[AUTH]")) return Color.FromArgb(110, 231, 183);
             if (line.Contains("[TRANSFER]") || line.Contains("[UPLOAD]") || line.Contains("[Outbox]") || line.Contains("[SSH]")) return Color.FromArgb(125, 211, 252);

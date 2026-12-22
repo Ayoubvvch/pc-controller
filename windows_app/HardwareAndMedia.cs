@@ -113,6 +113,18 @@ namespace PCControllerApp
             }
         }
 
+        public static bool SetMute(bool muted)
+        {
+            lock (AudioLock)
+            {
+                return WithEndpoint(delegate(IAudioEndpointVolume epv)
+                {
+                    Guid ctx = Guid.Empty;
+                    epv.SetMute(muted, ref ctx);
+                });
+            }
+        }
+
         public static bool ToggleMute(out int volume, out bool muted)
         {
             int v = 50;

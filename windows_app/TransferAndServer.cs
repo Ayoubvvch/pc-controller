@@ -1893,6 +1893,10 @@ namespace PCControllerApp
                     r["suppressed_count"] = ToastManager.SuppressedCount;
                     SendJson(ns, 200, r, ser);
                 }
+                else if (path == "/api/bt_speaker")
+                {
+                    SendJson(ns, 200, BluetoothSpeakerEngine.GetStatusDict(), ser);
+                }
                 else if (path == "/api/volume" || path == "/volume")
                 {
                     int vol; bool mut; AudioEngine.GetState(out vol, out mut);
@@ -2045,6 +2049,27 @@ namespace PCControllerApp
                     r["silent_mode"] = next;
                     r["message"] = next ? "PC Focus Mode (DND) ON" : "PC Focus Mode (DND) OFF";
                     SendJson(ns, 200, r, ser);
+                }
+                else if (path == "/api/bt_speaker")
+                {
+                    string btMac = GetStr(p, "bt_mac", "");
+                    if (string.IsNullOrEmpty(btMac) && !string.IsNullOrEmpty(remoteIp) && remoteIp.StartsWith("bt://"))
+                    {
+                        btMac = remoteIp.Substring(5);
+                    }
+                    string devName = GetStr(p, "device_name", "");
+                    Dictionary<string, object> r;
+                    if (p.ContainsKey("enabled"))
+                    {
+                        bool want = Convert.ToBoolean(p["enabled"]);
+                        r = want ? BluetoothSpeakerEngine.Enable(btMac, devName) : BluetoothSpeakerEngine.Disable("Android app");
+                    }
+                    else
+                    {
+                        r = BluetoothSpeakerEngine.Toggle(btMac, devName);
+                    }
+                    int code = r.ContainsKey("status") && r["status"] != null && r["status"].ToString() == "error" ? 500 : 200;
+                    SendJson(ns, code, r, ser);
                 }
                 else if (path == "/api/notify/test")
                 {
