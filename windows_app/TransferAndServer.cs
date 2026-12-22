@@ -335,7 +335,7 @@ namespace PCControllerApp
                     }
                     if (!dup)
                     {
-                        jobId = TransferRegistry.Create("pc_to_phone", name, sizeStr, "Android Phone (Wi-Fi)", sz, isDir, full);
+                        jobId = TransferRegistry.Create("pc_to_phone", name, sizeStr, "Android Phone (Wi-Fi / BT)", sz, isDir, full);
                         TransferRegistry.Update(jobId, "running", 0, 0, "", "", "Waiting for phone to receive...");
                         OutboxItem it = new OutboxItem();
                         it.id = jobId; it.job_id = jobId; it.name = name; it.path = full;
@@ -364,7 +364,7 @@ namespace PCControllerApp
                     kind = "transfer_out",
                     title = added == 1 ? ("Sending to Phone: " + firstName) : string.Format("Sending to Phone: {0} items", added),
                     subtitle = added == 1 ? firstSize : ("Starting with " + firstName),
-                    meta = "Delivering automatically over Wi-Fi (background link active)",
+                    meta = "Delivering automatically over Wi-Fi / Bluetooth",
                     badge = "OUTBOX",
                     progress = -2,
                     can_cancel = added == 1,
@@ -1457,6 +1457,16 @@ namespace PCControllerApp
                     client.SendTimeout = 135000;
                     NetworkStream ns = client.GetStream();
                     string remoteIp = ((IPEndPoint)client.Client.RemoteEndPoint).Address.ToString();
+                    HandleClientStream(ns, remoteIp);
+                }
+                catch { }
+            }
+        }
+
+        public static void HandleClientStream(Stream ns, string remoteIp)
+        {
+            try
+            {
                     byte[] carry = new byte[0];
 
                     while (_running)
@@ -1567,9 +1577,8 @@ namespace PCControllerApp
 
                         if (closeConn) break;
                     }
-                }
-                catch { }
             }
+            catch { }
         }
 
         private static Dictionary<string, string> ParseQuery(string qs)
@@ -1613,7 +1622,7 @@ namespace PCControllerApp
             return string.Equals(provided, expected, StringComparison.Ordinal);
         }
 
-        private static void ProcessStandardRequest(NetworkStream ns, string method, string path, string queryStr,
+        private static void ProcessStandardRequest(Stream ns, string method, string path, string queryStr,
             Dictionary<string, string> headers, string bodyText, string remoteIp)
         {
             JavaScriptSerializer ser = new JavaScriptSerializer();
@@ -1624,6 +1633,9 @@ namespace PCControllerApp
             {
                 Dictionary<string, object> r = new Dictionary<string, object>();
                 r["status"] = "success"; r["message"] = "pong"; r["version"] = AppPaths.Version; r["hostname"] = Environment.MachineName;
+                r["bluetooth_listening"] = BluetoothServerEngine.IsListening;
+                r["bluetooth_uuid"] = BluetoothServerEngine.ServiceUuidString;
+                r["transport"] = (!string.IsNullOrEmpty(remoteIp) && remoteIp.StartsWith("bt://")) ? "bluetooth" : "wifi";
                 SendJson(ns, 200, r, ser);
                 return;
             }
@@ -2168,7 +2180,7 @@ namespace PCControllerApp
             }
         }
 
-        private static void ServeScreenFrame(NetworkStream ns, string screenTarget, int quality)
+        private static void ServeScreenFrame(Stream ns, string screenTarget, int quality)
         {
             int[] bounds, cursor;
             byte[] jpg = ScreenCaptureEngine.CaptureJpegBytes(screenTarget, quality, out bounds, out cursor);
@@ -2181,7 +2193,7 @@ namespace PCControllerApp
             SendResponseBytes(ns, 200, "image/jpeg", jpg, extra);
         }
 
-        private static void ServeFileDownload(NetworkStream ns, Dictionary<string, string> headers, Dictionary<string, string> q)
+        private static void ServeFileDownload(Stream ns, Dictionary<string, string> headers, Dictionary<string, string> q)
         {
             string filePath = q.ContainsKey("path") ? q["path"] : (q.ContainsKey("file") ? q["file"] : "");
             bool showToast = !(q.ContainsKey("toast") && q["toast"] == "0");
@@ -2260,7 +2272,7 @@ namespace PCControllerApp
             }
         }
 
-        private static void HandleVaultLocalStreamingUpload(NetworkStream ns, Dictionary<string, string> headers, byte[] initialBuf,
+        private static void HandleVaultLocalStreamingUpload(Stream ns, Dictionary<string, string> headers, byte[] initialBuf,
             int bodyStart, int alreadyBytes, long contentLen, string remoteIp)
         {
             if (contentLen <= 0)
@@ -2342,7 +2354,7 @@ namespace PCControllerApp
             }
         }
 
-        private static void HandleVaultStreamingUpload(NetworkStream ns, Dictionary<string, string> headers, byte[] initialBuf,
+        private static void HandleVaultStreamingUpload(Stream ns, Dictionary<string, string> headers, byte[] initialBuf,
             int bodyStart, int alreadyBytes, long contentLen, string remoteIp)
         {
             if (contentLen <= 0)
@@ -2455,7 +2467,7 @@ namespace PCControllerApp
             }
         }
 
-        private static void HandleStreamingUpload(NetworkStream ns, Dictionary<string, string> headers, byte[] initialBuf,
+        private static void HandleStreamingUpload(Stream ns, Dictionary<string, string> headers, byte[] initialBuf,
             int bodyStart, int alreadyBytes, long contentLen, string remoteIp)
         {
             if (headers.ContainsKey("Transfer-Encoding") && headers["Transfer-Encoding"].IndexOf("chunked", StringComparison.OrdinalIgnoreCase) >= 0)
@@ -2572,18 +2584,18 @@ namespace PCControllerApp
             }
         }
 
-        private static void SendUnauthorized(NetworkStream ns)
+        private static void SendUnauthorized(Stream ns)
         {
             SendJson(ns, 401, MakeStatus("error", "🔒 Unauthorized. Please pair device first."), new JavaScriptSerializer());
         }
 
-        private static void SendJson(NetworkStream ns, int code, object obj, JavaScriptSerializer ser)
+        private static void SendJson(Stream ns, int code, object obj, JavaScriptSerializer ser)
         {
             byte[] bytes = Encoding.UTF8.GetBytes(ser.Serialize(obj));
             SendResponseBytes(ns, code, "application/json; charset=utf-8", bytes, null);
         }
 
-        private static void SendResponseBytes(NetworkStream ns, int code, string contentType, byte[] body, Dictionary<string, string> extraHeaders)
+        private static void SendResponseBytes(Stream ns, int code, string contentType, byte[] body, Dictionary<string, string> extraHeaders)
         {
             string reason = code == 200 ? "OK" : (code == 204 ? "No Content" : (code == 401 ? "Unauthorized" : (code == 404 ? "Not Found" : (code == 411 ? "Length Required" : (code == 413 ? "Payload Too Large" : "Error")))));
             StringBuilder sb = new StringBuilder();

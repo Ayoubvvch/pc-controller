@@ -1,6 +1,6 @@
-# 🎮 PC Controller (v4.9.0 — 100% Auto-Update + Live 2-Way `P:\Gallery.html` Sync)
+# 🎮 PC Controller (v4.10.0 — Bluetooth Direct Mode + 100% Auto-Update)
 
-> Ultra-lightweight, zero-dependency command center to remotely control, monitor, and share files & links seamlessly between your Windows PC and Android phone over Wi-Fi.
+> Ultra-lightweight, zero-dependency command center to remotely control, monitor, and share files & links seamlessly between your Windows PC and Android phone over **Wi-Fi OR Direct Bluetooth RFCOMM (100% router-free)**.
 
 [![Build & Release](https://github.com/Ayoubvvch/pc-controller/actions/workflows/build-apk.yml/badge.svg)](https://github.com/Ayoubvvch/pc-controller/actions/workflows/build-apk.yml)
 [![Latest Release](https://img.shields.io/github/v/release/Ayoubvvch/pc-controller?color=blue&label=Release)](https://github.com/Ayoubvvch/pc-controller/releases)
@@ -20,22 +20,22 @@ Every release ships **only 3 clean packages**:
 2. **`PCController-Portable.zip`** — **Extract & Run Anywhere (~235 KB):**
    * Unzip and run `PCController.exe` directly — zero installation required!
    * Includes optional `Win11-Share\Install-Win11-Share.cmd` (or 1-click **"Enable Win11 Share"** inside the app Control Center) plus **100% automatic in-place updates** (`Auto-Update` toggle inside Settings & Tray).
-3. **`PCRemote-v4.9.0.apk`** — **Android App:**
-   * Material 3 UI, Live Screen Clicker (`2.6x` Magnifier Loupe + Auto-Refresh), Wireless Trackpad, Win+V Pin/Delete & Image Clipboard Sync, **Smart Wi-Fi Photo Vault Auto-Backup to Drive `P:`**, **PC Focus Mode (DND) toggle**, and **true background PC ➔ Phone delivery** (via `/api/outbox/wait` long-poll inside `PcBackgroundService`).
+3. **`PCRemote-v4.10.0.apk`** — **Android App:**
+   * Material 3 UI, Live Screen Clicker (`2.6x` Magnifier Loupe + Auto-Refresh), Wireless Trackpad, Win+V Pin/Delete & Image Clipboard Sync, **Smart Wi-Fi ⇄ Bluetooth Auto-Failover & Bluetooth-Only Mode (Zero Router Needed!)**, **Smart Wi-Fi Photo Vault Auto-Backup to Drive `P:`**, **PC Focus Mode (DND) toggle**, and **true background PC ➔ Phone delivery** (via `/api/outbox/wait` long-poll inside `PcBackgroundService`).
 
 ---
 
-## 🏗️ Architecture (v4.9.0)
+## 🏗️ Architecture (v4.10.0)
 
 ```
-┌────────────────────────────────────────┐                     Wi-Fi / LAN                     ┌────────────────────────────────────────┐
+┌────────────────────────────────────────┐               Wi-Fi / LAN OR Bluetooth RFCOMM         ┌────────────────────────────────────────┐
 │           Android Mobile App           │ ──────────────────────────────────────────────────> │     Windows Native Desktop App         │
-│  • Material 3 Midnight Cyber UI        │                 HTTP/1.1 API (Port 5050)            │  • Tiny PCController.exe (~225 KB)     │
-│  • Live Screen Clicker (2.6x Loupe)    │ <────────────────────────────────────────────────── │  • Native C++/WinRT Win11 Share (~115KB│
-│  • Wireless Trackpad & Unicode Input   │                UDP Discovery (Port 5051)            │  • Dark Obsidian Control Center GUI    │
-│  • Live CPU / RAM / Disk / Battery HUD │                                                     │  • Zero-CMD Glass Toast HUD + Chimes   │
-│  • Background Outbox (/api/outbox/wait)│ <══════════════════════════════════════════════════ │  • 1-Click Auto-Updater (Setup & Zip)  │
-│  • Win+V Pin/Delete & Image Clipboard  │              ConPTY SSH + HTTP Streams              │  • Zero-Wakeup Idle Architecture (0% CPU│
+│  • Material 3 Midnight Cyber UI        │          HTTP/1.1 API (Port 5050 / BT Mux)          │  • Tiny PCController.exe (zero-dep)    │
+│  • Auto / Wi-Fi / Bluetooth Modes      │ <────────────────────────────────────────────────── │  • Win32 AF_BTH RFCOMM + SDP Server    │
+│  • Live Screen Clicker (2.6x Loupe)    │                UDP Discovery (Port 5051)            │  • Native C++/WinRT Win11 Share (~115KB│
+│  • Wireless Trackpad & Unicode Input   │                                                     │  • Dark Obsidian Control Center GUI    │
+│  • Background Outbox (/api/outbox/wait)│ <══════════════════════════════════════════════════ │  • Zero-CMD Glass Toast HUD + Chimes   │
+│  • Win+V Pin/Delete & Image Clipboard  │              ConPTY SSH + HTTP Streams              │  • 1-Click Auto-Updater (Setup & Zip)  │
 └────────────────────────────────────────┘                                                     └────────────────────────────────────────┘
 ```
 
@@ -55,4 +55,4 @@ Every release ships **only 3 clean packages**:
 * **Portable:** Download **`PCController-Portable.zip`**, extract anywhere, and double-click **`PCController.exe`**.
 
 ### 📱 Android Phone
-Download and install **`PCRemote-v4.9.0.apk`** from [**GitHub Releases**](https://github.com/Ayoubvvch/pc-controller/releases) (upgrades seamlessly in-place with preserved signing key).
+Download and install **`PCRemote-v4.10.0.apk`** from [**GitHub Releases**](https://github.com/Ayoubvvch/pc-controller/releases) (upgrades seamlessly in-place with preserved signing key).

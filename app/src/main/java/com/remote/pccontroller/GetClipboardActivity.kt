@@ -80,15 +80,32 @@ class GetClipboardActivity : AppCompatActivity() {
 
         Thread {
             try {
-                var text = getClipboardText(ip, port, token)
-                if (text == null) {
-                    // Try UDP auto-discovery fallback
-                    val discoveredIp = discoverPcIp()
-                    if (discoveredIp != null) {
-                        ip = discoveredIp
-                        prefs.edit().putString("pc_ip", discoveredIp).apply()
-                        text = getClipboardText(discoveredIp, port, token)
+                val mode = PcOutboxSyncEngine.getConnectionMode(this)
+                var text: String? = null
+                var usedLabel = "$ip:$port"
+
+                if (mode != PcOutboxSyncEngine.MODE_BLUETOOTH && PcOutboxSyncEngine.isLocalNetworkAvailable(this)) {
+                    text = getClipboardTextUrl("http://$ip:$port", token)
+                    if (text == null) {
+                        val discoveredIp = discoverPcIp()
+                        if (discoveredIp != null) {
+                            ip = discoveredIp
+                            usedLabel = "$ip:$port"
+                            prefs.edit().putString("pc_ip", discoveredIp).apply()
+                            text = getClipboardTextUrl("http://$discoveredIp:$port", token)
+                        }
                     }
+                    if (text != null) PcOutboxSyncEngine.setActiveTransport(PcOutboxSyncEngine.TRANSPORT_WIFI)
+                }
+
+                if (text == null && mode != PcOutboxSyncEngine.MODE_WIFI && BluetoothTunnelManager.isReadyToAttempt(this)) {
+                    usedLabel = "Bluetooth"
+                    try {
+                        BluetoothTunnelManager.ensureConnectedSync(this)
+                        val btBase = BluetoothTunnelManager.getProxyBaseUrl(this)
+                        text = getClipboardTextUrl(btBase, token)
+                        if (text != null) PcOutboxSyncEngine.setActiveTransport(PcOutboxSyncEngine.TRANSPORT_BLUETOOTH)
+                    } catch (_: Exception) {}
                 }
 
                 mainHandler.post {
@@ -101,10 +118,11 @@ class GetClipboardActivity : AppCompatActivity() {
                             clipboardManager?.setPrimaryClip(clip)
 
                             val preview = if (text.length > 35) text.take(35).replace("\n", " ") + "..." else text.replace("\n", " ")
-                            Toast.makeText(applicationContext, "📥 Copied from PC: \"$preview\"", Toast.LENGTH_LONG).show()
+                            val suffix = if (usedLabel == "Bluetooth") " (BT)" else ""
+                            Toast.makeText(applicationContext, "📥 Copied from PC$suffix: \"$preview\"", Toast.LENGTH_LONG).show()
                         }
                     } else {
-                        Toast.makeText(applicationContext, "❌ Failed to connect to PC ($ip:$port)", Toast.LENGTH_SHORT).show()
+                        Toast.makeText(applicationContext, "❌ Failed to connect to PC ($usedLabel)", Toast.LENGTH_SHORT).show()
                     }
                 }
             } catch (e: Exception) {
@@ -118,10 +136,10 @@ class GetClipboardActivity : AppCompatActivity() {
         overridePendingTransition(0, 0)
     }
 
-    private fun getClipboardText(ip: String, port: String, token: String?): String? {
+    private fun getClipboardTextUrl(baseUrl: String, token: String?): String? {
         return try {
             val builder = Request.Builder()
-                .url("http://$ip:$port/api/clipboard")
+                .url("$baseUrl/api/clipboard")
                 .get()
             if (!token.isNullOrEmpty()) {
                 builder.header("X-Auth-Token", token)

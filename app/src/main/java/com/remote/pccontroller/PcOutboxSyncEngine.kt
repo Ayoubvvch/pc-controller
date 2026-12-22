@@ -49,9 +49,18 @@ import java.util.concurrent.atomic.AtomicInteger
 object PcOutboxSyncEngine {
 
     const val PREFS_NAME = "pc_remote_prefs"
+    const val KEY_CONNECTION_MODE = "connection_mode"
+    const val MODE_AUTO = "auto"
+    const val MODE_WIFI = "wifi"
+    const val MODE_BLUETOOTH = "bluetooth"
+    const val TRANSPORT_WIFI = "wifi"
+    const val TRANSPORT_BLUETOOTH = "bluetooth"
     const val CHANNEL_PROGRESS_ID = "pc_remote_transfers_progress"
     const val CHANNEL_DONE_ID = "pc_remote_transfers_done"
     private const val CHAT_HISTORY_KEY = "chat_history_v3"
+
+    @Volatile
+    private var activeTransport: String = TRANSPORT_WIFI
 
     interface UiHooks {
         fun onTransferCardAdded(card: ChatMessage)
@@ -94,11 +103,67 @@ object PcOutboxSyncEngine {
     fun prefs(context: Context): SharedPreferences =
         context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
-    fun getBaseUrl(context: Context): String {
+    fun getConnectionMode(context: Context): String {
+        val raw = prefs(context).getString(KEY_CONNECTION_MODE, MODE_AUTO) ?: MODE_AUTO
+        return when (raw) {
+            MODE_WIFI, MODE_BLUETOOTH, MODE_AUTO -> raw
+            else -> MODE_AUTO
+        }
+    }
+
+    fun setConnectionMode(context: Context, mode: String) {
+        val clean = when (mode) {
+            MODE_WIFI, MODE_BLUETOOTH, MODE_AUTO -> mode
+            else -> MODE_AUTO
+        }
+        prefs(context).edit().putString(KEY_CONNECTION_MODE, clean).apply()
+        when (clean) {
+            MODE_WIFI -> {
+                activeTransport = TRANSPORT_WIFI
+                BluetoothTunnelManager.disconnect()
+            }
+            MODE_BLUETOOTH -> {
+                activeTransport = TRANSPORT_BLUETOOTH
+            }
+        }
+    }
+
+    fun getActiveTransport(): String = activeTransport
+
+    fun setActiveTransport(transport: String) {
+        if (transport == TRANSPORT_WIFI || transport == TRANSPORT_BLUETOOTH) {
+            activeTransport = transport
+        }
+    }
+
+    fun getWifiBaseUrl(context: Context): String {
         val p = prefs(context)
         val ip = p.getString("pc_ip", "192.168.11.110") ?: "192.168.11.110"
         val port = p.getString("pc_port", "5050") ?: "5050"
         return "http://$ip:$port"
+    }
+
+    fun getBaseUrl(context: Context): String {
+        val mode = getConnectionMode(context)
+        if (mode == MODE_BLUETOOTH) {
+            return BluetoothTunnelManager.getProxyBaseUrl(context)
+        }
+        if (mode == MODE_AUTO && activeTransport == TRANSPORT_BLUETOOTH && BluetoothTunnelManager.isConfigured(context)) {
+            return BluetoothTunnelManager.getProxyBaseUrl(context)
+        }
+        return getWifiBaseUrl(context)
+    }
+
+    fun getTransportDisplayBadge(context: Context): String {
+        return if (activeTransport == TRANSPORT_BLUETOOTH && getConnectionMode(context) != MODE_WIFI) {
+            val btName = BluetoothTunnelManager.getSavedName(context).ifEmpty { BluetoothTunnelManager.getSavedMac(context) }
+            if (btName.isNotEmpty()) "Bluetooth ($btName)" else "Bluetooth"
+        } else {
+            val p = prefs(context)
+            val ip = p.getString("pc_ip", "192.168.11.110") ?: "192.168.11.110"
+            val port = p.getString("pc_port", "5050") ?: "5050"
+            "Wi-Fi ($ip:$port)"
+        }
     }
 
     fun getAuthToken(context: Context): String? = prefs(context).getString("auth_token", null)
@@ -352,7 +417,7 @@ object PcOutboxSyncEngine {
                 isTransferCard = true,
                 transferJobId = cardId,
                 transferTitle = "⬇️ Receiving ${item.name}",
-                transferDetail = "Connecting via Wi-Fi...",
+                transferDetail = if (activeTransport == TRANSPORT_BLUETOOTH) "Connecting via Bluetooth..." else "Connecting via Wi-Fi...",
                 transferProgress = 0,
                 transferBadge = "0%",
                 transferCanCancel = true,

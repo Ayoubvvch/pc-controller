@@ -96,6 +96,16 @@ class PcBackgroundService : Service() {
         createNotificationChannel()
         registerWifiCallback()
         registerPowerReceiver()
+        BluetoothTunnelManager.registerStateReceiver(this) { isReadyEvent ->
+            val mode = PcOutboxSyncEngine.getConnectionMode(this)
+            if (mode == PcOutboxSyncEngine.MODE_WIFI) return@registerStateReceiver
+            if (!isReadyEvent) {
+                if (PcOutboxSyncEngine.getActiveTransport() == PcOutboxSyncEngine.TRANSPORT_BLUETOOTH) {
+                    cancelActiveCall()
+                }
+            }
+            wakeSyncLoop(resetBackoff = isReadyEvent)
+        }
         PhotoVaultSyncEngine.registerMediaObserver(this)
         startSyncWorker()
     }
@@ -119,6 +129,8 @@ class PcBackgroundService : Service() {
         wakeSyncLoop(resetBackoff = false)
         unregisterWifiCallback()
         unregisterPowerReceiver()
+        BluetoothTunnelManager.unregisterStateReceiver()
+        BluetoothTunnelManager.disconnect()
         PhotoVaultSyncEngine.unregisterMediaObserver(this)
         try { syncThread?.interrupt() } catch (_: Exception) {}
         super.onDestroy()
@@ -166,11 +178,14 @@ class PcBackgroundService : Service() {
         var lastVaultOpsVer = 0L
         var consecutiveFailures = 0
         var didVaultSyncOnThisConnect = false
+        var wifiCooldownUntilMs = 0L
+        var activeLoopTransport = ""
 
         while (running.get()) {
             try {
                 if (resetBackoffFlag.getAndSet(false)) {
                     consecutiveFailures = 0
+                    wifiCooldownUntilMs = 0L
                 }
 
                 // TRUE ZERO-WAKEUP PARK: wait indefinitely until paired (MainActivity calls nudge())
@@ -183,17 +198,52 @@ class PcBackgroundService : Service() {
                     continue
                 }
 
-                // TRUE ZERO-WAKEUP PARK: wait indefinitely until Wi-Fi / Ethernet returns (NetworkCallback wakes)
-                if (!PcOutboxSyncEngine.isLocalNetworkAvailable(this)) {
+                val mode = PcOutboxSyncEngine.getConnectionMode(this)
+                val wifiReady = (mode != PcOutboxSyncEngine.MODE_BLUETOOTH) && PcOutboxSyncEngine.isLocalNetworkAvailable(this)
+                val btReady = (mode != PcOutboxSyncEngine.MODE_WIFI) && BluetoothTunnelManager.isReadyToAttempt(this)
+
+                if (!wifiReady && !btReady) {
                     didVaultSyncOnThisConnect = false
                     lastVaultOpsVer = 0L
-                    updateSubtitleIfChanged("Waiting for Wi-Fi connection...")
+                    activeLoopTransport = ""
+                    val msg = when {
+                        mode == PcOutboxSyncEngine.MODE_BLUETOOTH && !BluetoothTunnelManager.isConfigured(this) ->
+                            "Select paired PC in Bluetooth settings"
+                        mode == PcOutboxSyncEngine.MODE_BLUETOOTH ->
+                            "Waiting for phone Bluetooth..."
+                        BluetoothTunnelManager.isConfigured(this) ->
+                            "Waiting for Wi-Fi or Bluetooth..."
+                        else -> "Waiting for Wi-Fi connection..."
+                    }
+                    updateSubtitleIfChanged(msg)
                     sleepIndefinitely()
                     continue
                 }
 
-                lastAttemptMs.set(System.currentTimeMillis())
-                val url = "${PcOutboxSyncEngine.getBaseUrl(this)}/api/outbox/wait?version=$lastVersion&vault_ops_ver=$lastVaultOpsVer&wait=$LONG_POLL_WAIT_SEC"
+                val nowMs = System.currentTimeMillis()
+                val chosenTransport = when (mode) {
+                    PcOutboxSyncEngine.MODE_BLUETOOTH -> PcOutboxSyncEngine.TRANSPORT_BLUETOOTH
+                    PcOutboxSyncEngine.MODE_WIFI -> PcOutboxSyncEngine.TRANSPORT_WIFI
+                    else -> {
+                        if (wifiReady && (nowMs >= wifiCooldownUntilMs || !btReady)) {
+                            PcOutboxSyncEngine.TRANSPORT_WIFI
+                        } else {
+                            PcOutboxSyncEngine.TRANSPORT_BLUETOOTH
+                        }
+                    }
+                }
+                activeLoopTransport = chosenTransport
+                lastAttemptMs.set(nowMs)
+
+                val baseUrl = if (chosenTransport == PcOutboxSyncEngine.TRANSPORT_BLUETOOTH) {
+                    // Establish RFCOMM cleanly before issuing HTTP long-poll
+                    BluetoothTunnelManager.ensureConnectedSync(this)
+                    BluetoothTunnelManager.getProxyBaseUrl(this)
+                } else {
+                    PcOutboxSyncEngine.getWifiBaseUrl(this)
+                }
+
+                val url = "$baseUrl/api/outbox/wait?version=$lastVersion&vault_ops_ver=$lastVaultOpsVer&wait=$LONG_POLL_WAIT_SEC"
                 val req = Request.Builder().url(url).get().build()
                 val call = longPollClient.newCall(req)
                 activeCall = call
@@ -213,12 +263,21 @@ class PcBackgroundService : Service() {
 
                     val body = resp.body?.string() ?: ""
                     consecutiveFailures = 0
-                    updateSubtitleIfChanged("Connected • Low-power instant receive")
-
-                    // Check PhotoVault only once per connect session (normal triggers use ContentObserver / charging)
-                    if (!didVaultSyncOnThisConnect) {
-                        didVaultSyncOnThisConnect = true
-                        PhotoVaultSyncEngine.maybeTriggerAutoSync(this, force = false)
+                    PcOutboxSyncEngine.setActiveTransport(chosenTransport)
+                    if (chosenTransport == PcOutboxSyncEngine.TRANSPORT_WIFI) {
+                        wifiCooldownUntilMs = 0L
+                        // Free Bluetooth radio when Wi-Fi is healthy in Auto mode
+                        if (mode == PcOutboxSyncEngine.MODE_AUTO && BluetoothTunnelManager.isConnected()) {
+                            BluetoothTunnelManager.disconnect()
+                        }
+                        updateSubtitleIfChanged("Connected • Wi-Fi instant receive")
+                        // Check PhotoVault only over Wi-Fi once per connect session
+                        if (!didVaultSyncOnThisConnect) {
+                            didVaultSyncOnThisConnect = true
+                            PhotoVaultSyncEngine.maybeTriggerAutoSync(this, force = false)
+                        }
+                    } else {
+                        updateSubtitleIfChanged("Connected • Bluetooth instant receive")
                     }
 
                     if (body.isNotEmpty()) {
@@ -233,7 +292,8 @@ class PcBackgroundService : Service() {
                         if (items != null && items.length() > 0) {
                             PcOutboxSyncEngine.processOutboxJsonArray(this, items)
                         }
-                        if (vaultOpsPending > 0 && opsChanged) {
+                        // PhotoVault 2-way sync runs over Wi-Fi only
+                        if (chosenTransport == PcOutboxSyncEngine.TRANSPORT_WIFI && vaultOpsPending > 0 && opsChanged) {
                             PhotoVaultSyncEngine.processPendingPcOpsAsync(this)
                         }
                     }
@@ -242,33 +302,55 @@ class PcBackgroundService : Service() {
                 if (!running.get()) break
             } catch (_: Exception) {
                 if (!running.get()) break
-                if (!PcOutboxSyncEngine.isLocalNetworkAvailable(this)) {
+                val mode = PcOutboxSyncEngine.getConnectionMode(this)
+                val wifiReady = (mode != PcOutboxSyncEngine.MODE_BLUETOOTH) && PcOutboxSyncEngine.isLocalNetworkAvailable(this)
+                val btReady = (mode != PcOutboxSyncEngine.MODE_WIFI) && BluetoothTunnelManager.isReadyToAttempt(this)
+
+                if (!wifiReady && !btReady) {
                     didVaultSyncOnThisConnect = false
                     lastVaultOpsVer = 0L
-                    updateSubtitleIfChanged("Waiting for Wi-Fi connection...")
+                    updateSubtitleIfChanged(if (mode == PcOutboxSyncEngine.MODE_BLUETOOTH) "Waiting for phone Bluetooth..." else "Waiting for Wi-Fi or Bluetooth...")
                     sleepIndefinitely()
                     continue
+                }
+
+                // In Auto mode: if Wi-Fi failed and Bluetooth is ready, fail over immediately!
+                if (activeLoopTransport == PcOutboxSyncEngine.TRANSPORT_WIFI) {
+                    val now = System.currentTimeMillis()
+                    val lastUdp = lastUdpDiscoveryMs.get()
+                    if (wifiReady && (consecutiveFailures == 0 || (now - lastUdp) >= UDP_DISCOVERY_COOLDOWN_MS)) {
+                        lastUdpDiscoveryMs.set(now)
+                        val prevIp = PcOutboxSyncEngine.prefs(this).getString("pc_ip", "")
+                        val found = PcOutboxSyncEngine.discoverPcIpUdp(this)
+                        if (!found.isNullOrEmpty() && found != prevIp) {
+                            consecutiveFailures = 0
+                            continue
+                        }
+                    }
+                    if (mode == PcOutboxSyncEngine.MODE_AUTO && btReady) {
+                        wifiCooldownUntilMs = System.currentTimeMillis() + 120_000L
+                        didVaultSyncOnThisConnect = false
+                        updateSubtitleIfChanged("Wi-Fi unreachable • Switching to Bluetooth...")
+                        continue
+                    }
+                } else if (activeLoopTransport == PcOutboxSyncEngine.TRANSPORT_BLUETOOTH) {
+                    BluetoothTunnelManager.disconnect()
+                    if (mode == PcOutboxSyncEngine.MODE_AUTO && wifiReady && System.currentTimeMillis() >= wifiCooldownUntilMs) {
+                        continue
+                    }
                 }
 
                 consecutiveFailures++
                 didVaultSyncOnThisConnect = false
                 lastVaultOpsVer = 0L
 
-                // Rate-limit UDP broadcast discovery: failure #1 or at most once every 10 minutes
-                val now = System.currentTimeMillis()
-                val lastUdp = lastUdpDiscoveryMs.get()
-                if (consecutiveFailures == 1 || (now - lastUdp) >= UDP_DISCOVERY_COOLDOWN_MS) {
-                    lastUdpDiscoveryMs.set(now)
-                    val prevIp = PcOutboxSyncEngine.prefs(this).getString("pc_ip", "")
-                    val found = PcOutboxSyncEngine.discoverPcIpUdp(this)
-                    if (!found.isNullOrEmpty() && found != prevIp) {
-                        consecutiveFailures = 0
-                        continue
-                    }
-                }
-
                 if (consecutiveFailures >= 2) {
-                    updateSubtitleIfChanged("PC offline • Low-power standby")
+                    val label = if (activeLoopTransport == PcOutboxSyncEngine.TRANSPORT_BLUETOOTH) {
+                        "PC Bluetooth offline • Low-power standby"
+                    } else {
+                        "PC offline • Low-power standby"
+                    }
+                    updateSubtitleIfChanged(label)
                 }
                 sleepInterruptible(computeBackoffMs(consecutiveFailures))
             } finally {
@@ -308,7 +390,12 @@ class PcBackgroundService : Service() {
                     // Wake ONLY when transitioning from offline -> Wi-Fi or switching to a different Wi-Fi network
                     if (!wasConnected || handle != prevHandle) {
                         lastUdpDiscoveryMs.set(0L)
-                        wakeSyncLoop(resetBackoff = true)
+                        if (PcOutboxSyncEngine.getConnectionMode(this@PcBackgroundService) != PcOutboxSyncEngine.MODE_BLUETOOTH) {
+                            if (PcOutboxSyncEngine.getActiveTransport() == PcOutboxSyncEngine.TRANSPORT_BLUETOOTH) {
+                                cancelActiveCall()
+                            }
+                            wakeSyncLoop(resetBackoff = true)
+                        }
                     }
                 }
 
@@ -317,8 +404,15 @@ class PcBackgroundService : Service() {
                     if (!stillLocal) {
                         wasWifiConnected.set(false)
                         lastNetworkHandle.set(0L)
-                        cancelActiveCall()
-                        updateSubtitleIfChanged("Waiting for Wi-Fi connection...")
+                        val mode = PcOutboxSyncEngine.getConnectionMode(this@PcBackgroundService)
+                        if (mode != PcOutboxSyncEngine.MODE_BLUETOOTH) {
+                            cancelActiveCall()
+                            if (mode == PcOutboxSyncEngine.MODE_AUTO && BluetoothTunnelManager.isReadyToAttempt(this@PcBackgroundService)) {
+                                wakeSyncLoop(resetBackoff = true)
+                            } else {
+                                updateSubtitleIfChanged("Waiting for Wi-Fi connection...")
+                            }
+                        }
                     }
                 }
                 // Intentionally NO onCapabilitiesChanged() wakeups — avoids RSSI signal fluctuations breaking backoff!
@@ -353,7 +447,10 @@ class PcBackgroundService : Service() {
                             isScreenInteractive.set(true)
                             // Gentle wakeup only if we've been parked in offline backoff >= 60s
                             val age = System.currentTimeMillis() - lastAttemptMs.get()
-                            if (wasWifiConnected.get() && age >= SCREEN_ON_RETRY_MIN_AGE_MS && activeCall == null) {
+                            val anyReady = wasWifiConnected.get() ||
+                                (PcOutboxSyncEngine.getConnectionMode(this@PcBackgroundService) != PcOutboxSyncEngine.MODE_WIFI &&
+                                    BluetoothTunnelManager.isReadyToAttempt(this@PcBackgroundService))
+                            if (anyReady && age >= SCREEN_ON_RETRY_MIN_AGE_MS && activeCall == null) {
                                 wakeSyncLoop(resetBackoff = true)
                             }
                         }

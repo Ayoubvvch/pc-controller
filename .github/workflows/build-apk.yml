@@ -71,7 +71,7 @@ jobs:
         shell: cmd
         run: |
           set CSC=C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe
-          "%CSC%" /nologo /target:winexe /optimize+ /platform:anycpu /win32icon:windows_app\app.ico /out:windows_app\PCController.exe /r:System.Core.dll /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:System.Web.Extensions.dll windows_app\Core.cs windows_app\HardwareAndMedia.cs windows_app\GlassOverlay.cs windows_app\PhotoVault.cs windows_app\TransferAndServer.cs windows_app\DashboardAndUpdater.cs windows_app\Program.cs
+          "%CSC%" /nologo /target:winexe /optimize+ /platform:anycpu /win32icon:windows_app\app.ico /out:windows_app\PCController.exe /r:System.Core.dll /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:System.Web.Extensions.dll windows_app\Core.cs windows_app\HardwareAndMedia.cs windows_app\GlassOverlay.cs windows_app\PhotoVault.cs windows_app\BluetoothServer.cs windows_app\TransferAndServer.cs windows_app\DashboardAndUpdater.cs windows_app\Program.cs
 
       - name: Build All-in-One Windows Setup Wizard (Inno Setup 6)
         shell: pwsh
@@ -83,7 +83,7 @@ jobs:
             $iscc = @("C:\Program Files (x86)\Inno Setup 6\ISCC.exe", "C:\Program Files\Inno Setup 6\ISCC.exe") | Where-Object { Test-Path $_ } | Select-Object -First 1
           }
           if (-not $iscc) { throw "ISCC.exe not found!" }
-          & $iscc "/DAppVersion=4.9.0" "windows_app\installer.iss"
+          & $iscc "/DAppVersion=4.10.0" "windows_app\installer.iss"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Get-Item "windows_app\dist\PCControllerSetup.exe" | Format-List Name, Length
 
@@ -98,7 +98,7 @@ jobs:
           Copy-Item "windows_app\PCController.exe" -Destination $portableStage -Force
           Copy-Item "windows_app\win11_share\*" -Destination $shareDst -Force
           $readmeLines = @(
-            "PC Controller Portable v4.9.0",
+            "PC Controller Portable v4.10.0",
             "==============================",
             "1. Double-click PCController.exe to start immediately (zero installation needed).",
             "2. Windows 11 native Share menu (optional):",
@@ -143,16 +143,16 @@ jobs:
         run: ./gradlew assembleDebug --stacktrace
 
       - name: Rename APK for Release
-        run: cp app/build/outputs/apk/debug/app-debug.apk PCRemote-v4.9.0.apk
+        run: cp app/build/outputs/apk/debug/app-debug.apk PCRemote-v4.10.0.apk
 
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
           name: PCRemote-APK
-          path: PCRemote-v4.9.0.apk
+          path: PCRemote-v4.10.0.apk
 
   release:
-    name: Publish GitHub Release v4.9.0
+    name: Publish GitHub Release v4.10.0
     needs: [ build-windows, build-android ]
     runs-on: ubuntu-latest
     if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master'
@@ -178,28 +178,29 @@ jobs:
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v4.9.0
-          name: "PC Controller v4.9.0 — 100% Automatic Self-Updater"
+          tag_name: v4.10.0
+          name: "PC Controller v4.10.0 — Bluetooth Direct Mode (Router-Free)"
           body: |
-            ### 🚀 PC Controller v4.9.0 — 100% Automatic Self-Updater (`Auto-Update`)
+            ### ᛒ PC Controller v4.10.0 — Bluetooth Direct RFCOMM Transport (Full Wi-Fi Alternative)
 
-            #### ✨ Hands-Free Automatic Updates
-            * **Dedicated `Auto-Update` Toggle & Button:** Added a prominent **`Auto-Update (100% Automatic)`** switch + live **`AUTO ON` / `AUTO OFF`** badge + button right inside **Settings → Software Updates** (and in the **System Tray** right-click menu).
-            * **Enabled by Default (`auto_update = true`):** Checks GitHub Releases **4 seconds after launch** and every **30 minutes** (zero-CPU `AutoResetEvent` wait when idle). When a newer version ships, it automatically downloads, verifies integrity, installs, and restarts — **zero clicks required**.
-            * **Safe Integrity & Transfer Protection:**
-              * Downloads to `.part` first, verifies file size (`>= 100 KB`) and binary magic header (**`MZ`** for `.exe`, **`PK`** for `.zip`) before replacing anything.
-              * **Never interrupts active transfers:** Waits until `TransferRegistry.GetActiveCount() == 0` before updating.
-              * **Silent restart when hidden/DND:** Restarts with `--updated --minimized` if the app was hidden to Tray (so it never steals focus while studying!), and honors DND/Focus Mode automatically.
-              * **Antivirus-safe Portable copy retry loop** (`6×` 1s retries) + 30-min failure cooldown per failing version to eliminate infinite retry loops.
-            * **Live UI Sync & Post-Update Confirmation:** Progress bar & status text animate live during background updates if Settings is open; shows a brief confirmation toast on `--updated` restart (unless DND is active).
+            #### ✨ Works 100% Without Wi-Fi or a Router
+            * **Full-Duplex Multiplexed Bluetooth RFCOMM Tunnel:** Single Classic Bluetooth SPP/RFCOMM socket (`e7b4c2d0-8f3a-4b1e-9a5d-0c6f2e8b4d71`) with credit-based stream flow control (`64 KB` window, `8 KB` chunks), carrying **every** PC Controller feature concurrently: commands, clipboard, Win+V history, live screen clicker, trackpad, telemetry, file uploads/downloads, and background outbox `/api/outbox/wait` long-poll — zero head-of-line blocking!
+            * **Zero Dependencies / Zero Admin / Zero Firewall Rules on Windows:** Built in pure C# 5.0 via Win32 Winsock `AF_BTH` (`BTHPROTO_RFCOMM`) + `WSASetServiceW` SDP registration + `bthprops.cpl`.
+            * **3 Seamless Modes on Android (`Settings → Connection Mode & Bluetooth`):**
+              * **`⚡ Auto` (Default):** Prefers Wi-Fi (keeps PhotoVault `P:` backups strictly on Wi-Fi!) and automatically fails over to Bluetooth when the router or Wi-Fi is down.
+              * **`📶 Wi-Fi`:** Classic Wi-Fi-only behavior (zero Bluetooth usage).
+              * **`ᛒ Bluetooth`:** 100% direct PC ↔ Phone link with Wi-Fi completely OFF.
+            * **Windows Control Center & Tray Integration:** Live Bluetooth status badge (`BT READY` / `BT CONNECTED` / `NO BT RADIO` / `BT OFF`), PC Bluetooth MAC display, Settings toggle, Tray toggle, and `[BT]` log filtering.
+            * **Quick Clipboard Notification Actions** (`Send Clip` / `Get PC Clip`) also support Bluetooth mode & Auto fallback.
+            * **Security:** Same cryptographic `X-Auth-Token` pairing over Bluetooth; local-only `P:\Gallery.html` endpoints (`/api/vault/local/*`) stay strictly blocked for `bt://` clients.
 
             #### 📦 Downloads (3 Clean Assets Only)
             1. **`PCControllerSetup.exe`** — All-in-One Windows Installer.
             2. **`PCController-Portable.zip`** — Portable ZIP bundle.
-            3. **`PCRemote-v4.9.0.apk`** — Android app (`versionCode 54`, synced with `v4.8.0` 2-way Gallery engine).
+            3. **`PCRemote-v4.10.0.apk`** — Android app (`versionCode 55`).
           files: |
             PCControllerSetup.exe
             PCController-Portable.zip
-            PCRemote-v4.9.0.apk
+            PCRemote-v4.10.0.apk
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

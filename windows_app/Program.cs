@@ -22,7 +22,37 @@ namespace PCControllerApp
         public static Icon AppIcon;
         public static event Action OnDndChanged;
         public static event Action OnAutoUpdateChanged;
+        public static event Action OnBluetoothChanged;
         private static readonly AutoResetEvent _autoUpdateWake = new AutoResetEvent(false);
+
+        public static void SetBluetoothEnabled(bool enabled, string source)
+        {
+            if (Settings == null) return;
+            bool changed = Settings.bluetooth_enabled != enabled;
+            Settings.bluetooth_enabled = enabled;
+            Settings.Save();
+            if (changed)
+            {
+                AppLogger.Info("BT", enabled
+                    ? ("Bluetooth RFCOMM server enabled" + (string.IsNullOrEmpty(source) ? "" : " (" + source + ")"))
+                    : ("Bluetooth RFCOMM server disabled" + (string.IsNullOrEmpty(source) ? "" : " (" + source + ")")));
+            }
+            if (enabled) BluetoothServerEngine.Start();
+            else BluetoothServerEngine.Stop();
+            Action cb = OnBluetoothChanged;
+            if (cb != null) { try { cb(); } catch { } }
+            if (Tray != null)
+            {
+                if (_mainWindow != null && !_mainWindow.IsDisposed && _mainWindow.IsHandleCreated && _mainWindow.InvokeRequired)
+                {
+                    try { _mainWindow.BeginInvoke((MethodInvoker)delegate { if (Tray != null) Tray.SyncChecks(); }); } catch { }
+                }
+                else
+                {
+                    Tray.SyncChecks();
+                }
+            }
+        }
 
         public static void SetAutoUpdateMode(bool enabled, string source)
         {
@@ -203,9 +233,10 @@ namespace PCControllerApp
             TelemetryEngine.Start();
             HttpServerEngine.Start(Settings.port);
             UdpDiscoveryEngine.Start(Settings.discovery_port);
+            BluetoothServerEngine.Start();
 
-            AppLogger.Info("Boot", string.Format("PC Controller v{0} started on {1}:{2} (hidden={3})",
-                AppPaths.Version, NetworkUtils.GetPrimaryLanIp(), Settings.port, startHidden));
+            AppLogger.Info("Boot", string.Format("PC Controller v{0} started on {1}:{2} (BT={3}, hidden={4})",
+                AppPaths.Version, NetworkUtils.GetPrimaryLanIp(), Settings.port, Settings.bluetooth_enabled ? "on" : "off", startHidden));
 
             if (sendPaths.Count > 0)
             {
@@ -468,17 +499,19 @@ namespace PCControllerApp
                     try
                     {
                         UdpDiscoveryEngine.Stop();
+                        BluetoothServerEngine.Stop();
                         HttpServerEngine.Stop();
                         Thread.Sleep(250);
                         if (_shuttingDown) return;
                         HttpServerEngine.Start(Settings.port);
                         UdpDiscoveryEngine.Start(Settings.discovery_port);
+                        BluetoothServerEngine.Start();
                         ToastManager.ShowOrUpdate(new ToastPayload
                         {
                             id = "server_restart",
                             kind = "success",
                             title = "Server Restarted",
-                            subtitle = string.Format("Listening on TCP {0} / UDP {1}", Settings.port, Settings.discovery_port),
+                            subtitle = string.Format("TCP {0} / UDP {1}  •  BT: {2}", Settings.port, Settings.discovery_port, BluetoothServerEngine.GetShortSummary()),
                             badge = "ONLINE",
                             duration_ms = 3200,
                             sound = "done"
@@ -535,6 +568,7 @@ namespace PCControllerApp
             try { ClipboardManagerService.Stop(); } catch { }
             try { TelemetryEngine.Stop(); } catch { }
             try { UdpDiscoveryEngine.Stop(); } catch { }
+            try { BluetoothServerEngine.Stop(); } catch { }
             try { HttpServerEngine.Stop(); } catch { }
             try { if (Tray != null) Tray.Dispose(); } catch { }
             try { using (NamedPipeClientStream cli = new NamedPipeClientStream(".", PipeName, PipeDirection.Out)) cli.Connect(40); } catch { }

@@ -1690,6 +1690,7 @@ namespace PCControllerApp
         private ToolStripMenuItem _miSounds;
         private ToolStripMenuItem _miDnd;
         private ToolStripMenuItem _miAutoUpdate;
+        private ToolStripMenuItem _miBluetooth;
         private ToolStripMenuItem _miDismiss;
         private DashboardWindow _dashboard;
 
@@ -1766,6 +1767,13 @@ namespace PCControllerApp
             ToolStripMenuItem miRestart = new ToolStripMenuItem("Restart Server");
             miRestart.Click += delegate { Program.RestartServer(); };
 
+            _miBluetooth = new ToolStripMenuItem("Bluetooth Direct Server (No Wi-Fi)");
+            _miBluetooth.CheckOnClick = false;
+            _miBluetooth.Click += delegate
+            {
+                Program.SetBluetoothEnabled(!Program.Settings.bluetooth_enabled, "Tray menu");
+            };
+
             _miAutoUpdate = new ToolStripMenuItem("Auto-Update (100% Automatic)");
             _miAutoUpdate.CheckOnClick = false;
             _miAutoUpdate.Click += delegate
@@ -1797,6 +1805,7 @@ namespace PCControllerApp
             _menu.Items.Add(miTestToast);
             _menu.Items.Add(new ToolStripSeparator());
             _menu.Items.Add(miRestart);
+            _menu.Items.Add(_miBluetooth);
             _menu.Items.Add(_miAutoUpdate);
             _menu.Items.Add(miUpdate);
             _menu.Items.Add(new ToolStripSeparator());
@@ -1815,6 +1824,11 @@ namespace PCControllerApp
         public void SyncChecks()
         {
             if (_miSounds != null) _miSounds.Checked = Program.Settings.sounds_enabled;
+            if (_miBluetooth != null)
+            {
+                _miBluetooth.Checked = Program.Settings.bluetooth_enabled;
+                _miBluetooth.Text = "Bluetooth Direct (" + BluetoothServerEngine.GetShortSummary() + ")";
+            }
             if (_miAutoUpdate != null) _miAutoUpdate.Checked = Program.Settings.auto_update;
             if (_miDnd != null)
             {
@@ -1844,7 +1858,7 @@ namespace PCControllerApp
                 kind = HttpServerEngine.IsRunning ? "info" : "warning",
                 title = HttpServerEngine.IsRunning ? "PC Controller Active" : "Server Stopped",
                 subtitle = string.Format("{0}  •  {1}:{2}", Environment.MachineName, ip, Program.Settings.port),
-                meta = string.Format("{0} paired device(s)  •  UDP {1}{2}", count, Program.Settings.discovery_port, Program.Settings.silent_mode ? "  •  DND ON" : ""),
+                meta = string.Format("{0} paired  •  UDP {1}  •  BT: {2}{3}", count, Program.Settings.discovery_port, BluetoothServerEngine.GetShortSummary(), Program.Settings.silent_mode ? "  •  DND ON" : ""),
                 badge = HttpServerEngine.IsRunning ? "ONLINE" : "OFFLINE",
                 duration_ms = 4200,
                 sound = "clip",
@@ -2017,11 +2031,15 @@ namespace PCControllerApp
         private ToggleSwitch _swStartMinimized;
         private ToggleSwitch _swExplorerShare;
         private ToggleSwitch _swAutoCheckUpdates;
+        private ToggleSwitch _swBluetooth;
         private StatusBadge _badgeWin11Share;
+        private StatusBadge _badgeBluetooth;
         private TextBox _txtPort;
         private TextBox _txtDiscoveryPort;
         private readonly List<ToggleRowRef> _focusRows = new List<ToggleRowRef>();
         private readonly List<ToggleRowRef> _integrationRows = new List<ToggleRowRef>();
+        private readonly List<ToggleRowRef> _networkRows = new List<ToggleRowRef>();
+        private Label _lblBtDetail;
         private AccentButton _btnDismissToasts;
         private AccentButton _btnPreviewToast;
         private AccentButton _btnWin11Share;
@@ -2049,9 +2067,11 @@ namespace PCControllerApp
             AppLogger.OnLogAdded += HandleLogAdded;
             TransferRegistry.OnChanged += HandleTransfersChanged;
             HttpServerEngine.OnServerStateChanged += HandleServerStateChanged;
+            BluetoothServerEngine.OnStateChanged += HandleBluetoothStateChanged;
             PhotoVaultEngine.OnVaultChanged += HandleVaultChanged;
             Program.OnDndChanged += HandleDndStateChanged;
             Program.OnAutoUpdateChanged += HandleAutoUpdateStateChanged;
+            Program.OnBluetoothChanged += HandleBluetoothStateChanged;
             UpdateManager.OnLiveStatus += HandleLiveUpdateStatus;
             ToastManager.OnSuppressedCountChanged += HandleDndStateChanged;
 
@@ -2138,9 +2158,11 @@ namespace PCControllerApp
             AppLogger.OnLogAdded -= HandleLogAdded;
             TransferRegistry.OnChanged -= HandleTransfersChanged;
             HttpServerEngine.OnServerStateChanged -= HandleServerStateChanged;
+            BluetoothServerEngine.OnStateChanged -= HandleBluetoothStateChanged;
             PhotoVaultEngine.OnVaultChanged -= HandleVaultChanged;
             Program.OnDndChanged -= HandleDndStateChanged;
             Program.OnAutoUpdateChanged -= HandleAutoUpdateStateChanged;
+            Program.OnBluetoothChanged -= HandleBluetoothStateChanged;
             UpdateManager.OnLiveStatus -= HandleLiveUpdateStatus;
             ToastManager.OnSuppressedCountChanged -= HandleDndStateChanged;
             this.Close();
@@ -4225,6 +4247,27 @@ namespace PCControllerApp
             _btnOpenData.Click += delegate { try { Process.Start("explorer.exe", AppPaths.DataDir); } catch { } };
 
             _cardNetwork.Controls.Add(lblNetHdr);
+
+            _badgeBluetooth = new StatusBadge();
+            _badgeBluetooth.Text = "BT READY";
+            _badgeBluetooth.TintColor = ThemeColors.Cyan;
+            _badgeBluetooth.TextColor = ThemeColors.Cyan;
+            _cardNetwork.Controls.Add(_badgeBluetooth);
+
+            _networkRows.Clear();
+            _swBluetooth = AddToggleRowRef(_cardNetwork, _networkRows,
+                "Bluetooth Direct Server (Router-Free RFCOMM)",
+                "Allows paired Android phones to connect directly over Bluetooth with Wi-Fi OFF — zero router or firewall needed.",
+                ThemeColors.Cyan, ThemeColors.BlueHover,
+                delegate { Program.SetBluetoothEnabled(_swBluetooth.Checked, "Settings toggle"); });
+
+            _lblBtDetail = new Label();
+            _lblBtDetail.Text = "Bluetooth RFCOMM: Starting...";
+            _lblBtDetail.Font = new Font("Consolas", 8.2f);
+            _lblBtDetail.ForeColor = ThemeColors.TextSecondary;
+            _lblBtDetail.AutoEllipsis = true;
+            _cardNetwork.Controls.Add(_lblBtDetail);
+
             _cardNetwork.Controls.Add(_lblPortsTitle);
             _cardNetwork.Controls.Add(_lblTcpSub);
             _cardNetwork.Controls.Add(_lblUdpSub);
@@ -4330,26 +4373,43 @@ namespace PCControllerApp
             // 4. Network Card
             Control nHdr = _cardNetwork.Controls["hdr"];
             if (nHdr != null) { nHdr.Location = new Point(pad, S(16)); nHdr.Size = new Size(S(300), S(16)); }
-            _lblPortsTitle.Location = new Point(pad, S(44));
+            if (_badgeBluetooth != null)
+            {
+                _badgeBluetooth.Location = new Point(w - pad - S(116), S(13));
+                _badgeBluetooth.Size = new Size(S(116), S(21));
+            }
+            int nry = S(42);
+            for (int i = 0; i < _networkRows.Count; i++)
+            {
+                LayoutToggleRow(_networkRows[i], pad, w, nry);
+                nry += S(54);
+            }
+            if (_lblBtDetail != null)
+            {
+                _lblBtDetail.Location = new Point(pad, nry);
+                _lblBtDetail.Size = new Size(innerW, S(18));
+                nry += S(28);
+            }
+            _lblPortsTitle.Location = new Point(pad, nry);
             _lblPortsTitle.Size = new Size(innerW, S(20));
-            _lblTcpSub.Location = new Point(pad, S(70));
+            _lblTcpSub.Location = new Point(pad, nry + S(26));
             _lblTcpSub.Size = new Size(S(110), S(16));
-            _portBox.Location = new Point(pad, S(88));
+            _portBox.Location = new Point(pad, nry + S(44));
             _portBox.Size = new Size(S(110), S(34));
-            _lblUdpSub.Location = new Point(pad + S(124), S(70));
+            _lblUdpSub.Location = new Point(pad + S(124), nry + S(26));
             _lblUdpSub.Size = new Size(S(120), S(16));
-            _udpBox.Location = new Point(pad + S(124), S(88));
+            _udpBox.Location = new Point(pad + S(124), nry + S(44));
             _udpBox.Size = new Size(S(110), S(34));
 
-            _btnSavePorts.Location = new Point(pad, S(136));
+            _btnSavePorts.Location = new Point(pad, nry + S(92));
             _btnSavePorts.Size = new Size(S(184), S(36));
-            _btnFw.Location = new Point(pad + S(194), S(136));
+            _btnFw.Location = new Point(pad + S(194), nry + S(92));
             _btnFw.Size = new Size(S(164), S(36));
-            _btnOpenData.Location = new Point(pad + S(368), S(136));
+            _btnOpenData.Location = new Point(pad + S(368), nry + S(92));
             _btnOpenData.Size = new Size(S(142), S(36));
 
             _cardNetwork.Location = new Point(0, y);
-            _cardNetwork.Size = new Size(w, S(192));
+            _cardNetwork.Size = new Size(w, nry + S(148));
             y += _cardNetwork.Height + S(16);
 
             _settingsScroll.AutoScrollMinSize = new Size(0, y);
@@ -4514,6 +4574,7 @@ namespace PCControllerApp
             if (_swAutoCheckUpdates != null) _swAutoCheckUpdates.SetCheckedSilent(Program.Settings.auto_check_updates);
             if (_swAutoUpdate != null) _swAutoUpdate.SetCheckedSilent(Program.Settings.auto_update);
             SyncAutoUpdateUi();
+            SyncBluetoothUi();
             if (_swExplorerShare != null) _swExplorerShare.SetCheckedSilent(StartupManager.IsExplorerShareIntegrationEnabled());
             if (_txtPort != null) _txtPort.Text = Program.Settings.port.ToString();
             if (_txtDiscoveryPort != null) _txtDiscoveryPort.Text = Program.Settings.discovery_port.ToString();
@@ -4551,6 +4612,63 @@ namespace PCControllerApp
             if (!IsDisposed && IsHandleCreated)
             {
                 try { BeginInvoke((MethodInvoker)delegate { SyncDndUi(); }); } catch { }
+            }
+        }
+
+        private void HandleBluetoothStateChanged()
+        {
+            if (IsDisposed || !IsHandleCreated) return;
+            try { BeginInvoke((MethodInvoker)delegate { SyncBluetoothUi(); if (Program.Tray != null) Program.Tray.SyncChecks(); }); } catch { }
+        }
+
+        public void SyncBluetoothUi()
+        {
+            bool enabled = Program.Settings != null && Program.Settings.bluetooth_enabled;
+            if (_swBluetooth != null) _swBluetooth.SetCheckedSilent(enabled);
+            int clients = BluetoothServerEngine.ActiveClientCount;
+            string st = BluetoothServerEngine.State;
+            if (_badgeBluetooth != null)
+            {
+                if (!enabled)
+                {
+                    _badgeBluetooth.Text = "BT OFF";
+                    _badgeBluetooth.TintColor = ThemeColors.TextMuted;
+                    _badgeBluetooth.TextColor = ThemeColors.TextMuted;
+                }
+                else if (clients > 0)
+                {
+                    _badgeBluetooth.Text = "BT CONNECTED";
+                    _badgeBluetooth.TintColor = ThemeColors.Emerald;
+                    _badgeBluetooth.TextColor = ThemeColors.Emerald;
+                }
+                else if (BluetoothServerEngine.IsListening)
+                {
+                    _badgeBluetooth.Text = "BT READY";
+                    _badgeBluetooth.TintColor = ThemeColors.Cyan;
+                    _badgeBluetooth.TextColor = ThemeColors.Cyan;
+                }
+                else if (st == "unavailable")
+                {
+                    _badgeBluetooth.Text = "NO BT RADIO";
+                    _badgeBluetooth.TintColor = ThemeColors.Amber;
+                    _badgeBluetooth.TextColor = ThemeColors.Amber;
+                }
+                else
+                {
+                    _badgeBluetooth.Text = "STARTING";
+                    _badgeBluetooth.TintColor = ThemeColors.Blue;
+                    _badgeBluetooth.TextColor = ThemeColors.Blue;
+                }
+                _badgeBluetooth.Invalidate();
+            }
+            if (_lblBtDetail != null)
+            {
+                string addr = BluetoothServerEngine.AdapterAddress;
+                string detail = BluetoothServerEngine.StatusDetail;
+                if (!string.IsNullOrEmpty(addr) && enabled)
+                    _lblBtDetail.Text = string.Format("RFCOMM: {0}  •  PC MAC: {1}", detail, addr);
+                else
+                    _lblBtDetail.Text = "RFCOMM: " + detail;
             }
         }
 
@@ -4684,13 +4802,14 @@ namespace PCControllerApp
         {
             if (_logFilter == "ALL") return true;
             if (_logFilter == "TRANSFER") return line.Contains("[TRANSFER]") || line.Contains("[Outbox]") || line.Contains("[UPLOAD]") || line.Contains("[SSH]") || line.Contains("[Vault]");
-            if (_logFilter == "SYSTEM") return line.Contains("[Boot]") || line.Contains("[HTTP]") || line.Contains("[Server]") || line.Contains("[Updater]") || line.Contains("[Clipboard]") || line.Contains("[Storage]");
+            if (_logFilter == "SYSTEM") return line.Contains("[Boot]") || line.Contains("[HTTP]") || line.Contains("[BT]") || line.Contains("[Server]") || line.Contains("[Updater]") || line.Contains("[Clipboard]") || line.Contains("[Storage]");
             return line.IndexOf("[" + _logFilter + "]", StringComparison.OrdinalIgnoreCase) >= 0;
         }
 
         private Color ColorForLogLine(string line)
         {
             if (line.Contains("[DND]")) return Color.FromArgb(196, 181, 253);
+            if (line.Contains("[BT]")) return Color.FromArgb(56, 189, 248);
             if (line.Contains("[Vault]")) return Color.FromArgb(103, 232, 249);
             if (line.Contains("[AUTH]")) return Color.FromArgb(110, 231, 183);
             if (line.Contains("[TRANSFER]") || line.Contains("[UPLOAD]") || line.Contains("[Outbox]") || line.Contains("[SSH]")) return Color.FromArgb(125, 211, 252);
@@ -4825,7 +4944,7 @@ namespace PCControllerApp
             {
                 _lblOtherIpsValue.Text = string.Format("Host: {0}  •  Uptime: {1}", Environment.MachineName, stats["uptime_human"]);
             }
-            _lblConnMeta.Text = string.Format("UDP Discovery :{0}  •  {1} paired device(s)", Program.Settings.discovery_port, devs.Count);
+            _lblConnMeta.Text = string.Format("UDP :{0}  •  BT: {1}  •  {2} paired", Program.Settings.discovery_port, BluetoothServerEngine.GetShortSummary(), devs.Count);
 
             double cpu = Convert.ToDouble(stats["cpu_percent"]);
             int cpuInt = (int)Math.Round(cpu);
