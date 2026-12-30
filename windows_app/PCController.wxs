@@ -1,0 +1,153 @@
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
+     xmlns:util="http://wixtoolset.org/schemas/v4/wxs/util">
+
+  <Package Name="PC Controller"
+           Manufacturer="Ayoubvvch"
+           Version="$(var.AppVersion)"
+           UpgradeCode="D3A72F8C-9E41-4B6A-8F20-5C1D7E9A3B44"
+           Scope="perMachine"
+           Compressed="yes"
+           Language="1033">
+
+    <SummaryInformation Description="PC Controller v$(var.AppVersion) — SYSTEM Service, Lock-Screen Control &amp; Phone Remote Unlock"
+                        Manufacturer="Ayoubvvch" />
+
+    <MajorUpgrade DowngradeErrorMessage="A newer version of [ProductName] is already installed."
+                  AllowSameVersionUpgrades="yes" />
+
+    <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
+
+    <Icon Id="AppIcon.ico" SourceFile="app.ico" />
+    <Property Id="ARPPRODUCTICON" Value="AppIcon.ico" />
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/Ayoubvvch/pc-controller" />
+    <Property Id="ARPNOREPAIR" Value="yes" />
+    <Property Id="MSIFASTINSTALL" Value="7" />
+
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="PC Controller">
+        <Directory Id="WIN11SHAREDIR" Name="win11_share" />
+      </Directory>
+    </StandardDirectory>
+
+    <StandardDirectory Id="ProgramMenuFolder">
+      <Directory Id="ApplicationProgramsFolder" Name="PC Controller" />
+    </StandardDirectory>
+
+    <!-- Core Windows Service (LocalSystem, starts immediately at first boot before login) -->
+    <Component Id="ServiceComponent" Directory="INSTALLFOLDER" Guid="A91C4F20-6B3E-4D82-9F1A-3E5B7C2D8A11" Bitness="always64">
+      <File Id="PCControllerServiceExe" Source="PCControllerService.exe" KeyPath="yes" />
+
+      <ServiceInstall Id="PCControllerSvcInstall"
+                      Name="PCControllerSvc"
+                      DisplayName="PC Controller System Service"
+                      Description="Runs PC Controller at highest SYSTEM privileges even on the Lock Screen and before sign-in, enabling remote control and authenticated phone unlock."
+                      Type="ownProcess"
+                      Start="auto"
+                      Account="LocalSystem"
+                      ErrorControl="normal"
+                      Vital="yes"
+                      Interactive="no">
+        <util:ServiceConfig FirstFailureActionType="restart"
+                            SecondFailureActionType="restart"
+                            ThirdFailureActionType="restart"
+                            RestartServiceDelayInSeconds="5"
+                            ResetPeriodInDays="1" />
+      </ServiceInstall>
+
+      <ServiceControl Id="PCControllerSvcControl"
+                      Name="PCControllerSvc"
+                      Start="install"
+                      Stop="both"
+                      Remove="uninstall"
+                      Wait="no" />
+    </Component>
+
+    <!-- Desktop UI + Tray + Interactive Session Agent + Winlogon Helper -->
+    <Component Id="DesktopAppComponent" Directory="INSTALLFOLDER" Guid="B82D5E31-7C4F-4E93-8A2B-4F6C8D3E9B22" Bitness="always64">
+      <File Id="PCControllerExe" Source="PCController.exe" KeyPath="yes" />
+      <File Id="AppIconFile" Source="app.ico" />
+
+      <RegistryKey Root="HKLM" Key="SOFTWARE\PCController">
+        <RegistryValue Type="string" Name="InstallDir" Value="[INSTALLFOLDER]" />
+        <RegistryValue Type="string" Name="ExePath" Value="[INSTALLFOLDER]PCController.exe" />
+        <RegistryValue Type="string" Name="Version" Value="$(var.AppVersion)" />
+        <RegistryValue Type="integer" Name="ServiceMode" Value="1" />
+        <RegistryValue Type="integer" Name="DisableCredentialProvider" Value="0" />
+      </RegistryKey>
+    </Component>
+
+    <!-- Native x64 Windows Credential Provider COM DLL (Lock Screen & Sign-In Remote Unlock) -->
+    <Component Id="CredProviderComponent" Directory="INSTALLFOLDER" Guid="C73E6F42-8D5A-4FA4-9B3C-5A7D9E4FAC33" Bitness="always64">
+      <File Id="PCControllerCredProviderDll" Source="PCControllerCredProvider.dll" KeyPath="yes" />
+
+      <!-- COM Class Registration -->
+      <RegistryKey Root="HKCR" Key="CLSID\{E4B8A9C2-7F1D-4E63-9A5B-2C8D0F4E1B77}">
+        <RegistryValue Type="string" Value="PC Controller Phone Unlock" />
+        <RegistryKey Key="InprocServer32">
+          <RegistryValue Type="string" Value="[INSTALLFOLDER]PCControllerCredProvider.dll" />
+          <RegistryValue Type="string" Name="ThreadingModel" Value="Apartment" />
+        </RegistryKey>
+      </RegistryKey>
+
+      <!-- Windows LogonUI Credential Provider Registration -->
+      <RegistryKey Root="HKLM" Key="SOFTWARE\Microsoft\Windows\CurrentVersion\Authentication\Credential Providers\{E4B8A9C2-7F1D-4E63-9A5B-2C8D0F4E1B77}">
+        <RegistryValue Type="string" Value="PC Controller Phone Unlock" />
+      </RegistryKey>
+    </Component>
+
+    <!-- Win11 Native Share Helper Files -->
+    <Component Id="Win11ShareComponent" Directory="WIN11SHAREDIR" Guid="D64F7A53-9E6B-40B5-AC4D-6B8EAF50BD44" Bitness="always64">
+      <File Id="ShareMsix" Source="win11_share\PCControllerShare.msix" KeyPath="yes" />
+      <File Id="ShareCer" Source="win11_share\PCControllerShare.cer" />
+      <File Id="SharePs1" Source="win11_share\Install-Win11-Share.ps1" />
+      <File Id="ShareCmd" Source="win11_share\Install-Win11-Share.cmd" />
+    </Component>
+
+    <!-- Start Menu Shortcuts -->
+    <Component Id="StartMenuShortcuts" Directory="ApplicationProgramsFolder" Guid="E55A8B64-AF7C-41C6-BD5E-7C9FB061CE55">
+      <Shortcut Id="ShortcutOpenApp"
+                Name="PC Controller"
+                Description="Open PC Controller Control Center"
+                Target="[INSTALLFOLDER]PCController.exe"
+                WorkingDirectory="INSTALLFOLDER"
+                Icon="AppIcon.ico" />
+      <Shortcut Id="ShortcutUnlockSetup"
+                Name="PC Controller — Remote Unlock Setup"
+                Description="Configure DPAPI-encrypted Windows password for Phone Unlock"
+                Target="[INSTALLFOLDER]PCController.exe"
+                Arguments="--configure-unlock"
+                WorkingDirectory="INSTALLFOLDER"
+                Icon="AppIcon.ico" />
+      <RemoveFolder Id="RemoveAppProgramsFolder" On="uninstall" />
+      <RegistryValue Root="HKCU" Key="Software\Ayoubvvch\PCControllerMsi" Name="ShortcutsInstalled" Type="integer" Value="1" KeyPath="yes" />
+    </Component>
+
+    <!-- Firewall Rules (TCP 5050, UDP 5051, Service EXE & Desktop EXE) -->
+    <CustomAction Id="AddFirewallRules"
+                  Directory="INSTALLFOLDER"
+                  ExeCommand="cmd.exe /c &quot;netsh advfirewall firewall delete rule name=&quot;&quot;PC Controller Service&quot;&quot; &gt;nul 2&gt;&amp;1 &amp; netsh advfirewall firewall delete rule name=&quot;&quot;PC Controller TCP&quot;&quot; &gt;nul 2&gt;&amp;1 &amp; netsh advfirewall firewall delete rule name=&quot;&quot;PC Controller UDP&quot;&quot; &gt;nul 2&gt;&amp;1 &amp; netsh advfirewall firewall delete rule name=&quot;&quot;PC Controller App&quot;&quot; &gt;nul 2&gt;&amp;1 &amp; netsh advfirewall firewall add rule name=&quot;&quot;PC Controller Service&quot;&quot; dir=in action=allow program=&quot;&quot;[INSTALLFOLDER]PCControllerService.exe&quot;&quot; enable=yes profile=any &amp; netsh advfirewall firewall add rule name=&quot;&quot;PC Controller App&quot;&quot; dir=in action=allow program=&quot;&quot;[INSTALLFOLDER]PCController.exe&quot;&quot; enable=yes profile=any &amp; netsh advfirewall firewall add rule name=&quot;&quot;PC Controller TCP&quot;&quot; dir=in action=allow protocol=TCP localport=5050 enable=yes profile=any &amp; netsh advfirewall firewall add rule name=&quot;&quot;PC Controller UDP&quot;&quot; dir=in action=allow protocol=UDP localport=5051 enable=yes profile=any&quot;"
+                  Execute="deferred"
+                  Impersonate="no"
+                  Return="ignore" />
+
+    <CustomAction Id="RemoveFirewallRules"
+                  Directory="INSTALLFOLDER"
+                  ExeCommand="cmd.exe /c &quot;netsh advfirewall firewall delete rule name=&quot;&quot;PC Controller Service&quot;&quot; &gt;nul 2&gt;&amp;1 &amp; netsh advfirewall firewall delete rule name=&quot;&quot;PC Controller TCP&quot;&quot; &gt;nul 2&gt;&amp;1 &amp; netsh advfirewall firewall delete rule name=&quot;&quot;PC Controller UDP&quot;&quot; &gt;nul 2&gt;&amp;1 &amp; netsh advfirewall firewall delete rule name=&quot;&quot;PC Controller App&quot;&quot; &gt;nul 2&gt;&amp;1&quot;"
+                  Execute="deferred"
+                  Impersonate="no"
+                  Return="ignore" />
+
+    <InstallExecuteSequence>
+      <Custom Action="AddFirewallRules" After="InstallFiles" Condition="NOT REMOVE=&quot;ALL&quot;" />
+      <Custom Action="RemoveFirewallRules" Before="RemoveFiles" Condition="REMOVE=&quot;ALL&quot;" />
+    </InstallExecuteSequence>
+
+    <Feature Id="ProductFeature" Title="PC Controller" Level="1">
+      <ComponentRef Id="ServiceComponent" />
+      <ComponentRef Id="DesktopAppComponent" />
+      <ComponentRef Id="CredProviderComponent" />
+      <ComponentRef Id="Win11ShareComponent" />
+      <ComponentRef Id="StartMenuShortcuts" />
+    </Feature>
+  </Package>
+</Wix>

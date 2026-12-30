@@ -27,6 +27,7 @@ class DashboardSheet(
     private val getBaseUrl: () -> String,
     private val onRequestVaultSync: (Boolean) -> Unit,
     private val onBtSpeakerChanged: (Boolean) -> Unit = {},
+    private val onRequestUnlock: (() -> Unit)? = null,
     private val onSendCommand: (String) -> Unit
 ) {
     private val handler = Handler(Looper.getMainLooper())
@@ -66,6 +67,34 @@ class DashboardSheet(
         val btnVaultSyncNow = view.findViewById<View>(R.id.btnDashVaultSyncNow)
         val btnDndToggle = view.findViewById<TextView>(R.id.btnDashDndToggle)
         val btnBtSpeaker = view.findViewById<TextView>(R.id.btnDashBtSpeaker)
+        val btnUnlock = view.findViewById<TextView>(R.id.btnDashUnlock)
+
+        btnUnlock?.setOnClickListener {
+            onRequestUnlock?.invoke()
+        }
+
+        fun renderUnlockButton(locked: Boolean, configured: Boolean, serviceMode: Boolean) {
+            if (!serviceMode) {
+                btnUnlock?.text = "🔓 Unlock PC (Install v5.0 MSI to enable)"
+                btnUnlock?.setTextColor(android.graphics.Color.parseColor("#94A3B8"))
+                return
+            }
+            if (locked) {
+                btnUnlock?.text = if (configured) "🔓 PC LOCKED — Tap to Unlock (Biometric)" else "🔓 PC LOCKED — Unlock with Password"
+                btnUnlock?.setTextColor(android.graphics.Color.parseColor("#ECFDF5"))
+                val density = context.resources.displayMetrics.density
+                btnUnlock?.background = android.graphics.drawable.GradientDrawable().apply {
+                    shape = android.graphics.drawable.GradientDrawable.RECTANGLE
+                    cornerRadius = 20f * density
+                    setColor(android.graphics.Color.parseColor("#065F46"))
+                    setStroke((1f * density).toInt().coerceAtLeast(1), android.graphics.Color.parseColor("#34D399"))
+                }
+            } else {
+                btnUnlock?.text = "🔓 Remote Unlock Ready (PC is Unlocked)"
+                btnUnlock?.setTextColor(android.graphics.Color.parseColor("#6EE7B7"))
+                btnUnlock?.setBackgroundResource(R.drawable.bg_chip)
+            }
+        }
 
         var currentBtSpeaker = false
         var btSpeakerBusy = false
@@ -281,10 +310,14 @@ class DashboardSheet(
                             val batObj = j.optJSONObject("battery")
                             val timerObj = j.optJSONObject("power_timer")
                             val dndOn = j.optBoolean("dnd", j.optBoolean("silent_mode", false))
+                            val isLocked = j.optBoolean("locked", false)
+                            val unlockCfg = j.optBoolean("unlock_configured", false)
+                            val svcMode = j.optBoolean("service_mode", false)
 
                             handler.post {
                                 if (!isOpen) return@post
                                 renderDndButton(dndOn)
+                                renderUnlockButton(isLocked, unlockCfg, svcMode)
                                 tvTitle.text = "📊 $host"
                                 tvSub.text = "$os • $ip"
                                 tvCpu.text = "${cpu}%"

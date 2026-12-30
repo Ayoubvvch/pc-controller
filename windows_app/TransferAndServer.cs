@@ -1082,6 +1082,13 @@ namespace PCControllerApp
                 RunDelayed(delegate { PowerManager.LockScreen(); }, 300);
                 return MakeMsg("success", "🔒 PC screen locked.");
             }
+            if (cmd == "unlock" || cmd == "فتح القفل" || cmd == "فك القفل")
+            {
+                Dictionary<string, object> ur = UnlockPipeServer.ExecuteUnlock(null, null, null);
+                return MakeMsg(
+                    ur.ContainsKey("status") && ur["status"] != null ? ur["status"].ToString() : "error",
+                    ur.ContainsKey("message") && ur["message"] != null ? ur["message"].ToString() : "Unlock failed");
+            }
             if (cmd == "screen off" || cmd == "monitor off" || cmd == "monitors off" || cmd == "display off" || cmd == "اطفاء الشاشة")
             {
                 RunDelayed(delegate { PowerManager.TurnMonitorsOff(); }, 250);
@@ -1897,6 +1904,10 @@ namespace PCControllerApp
                 {
                     SendJson(ns, 200, BluetoothSpeakerEngine.GetStatusDict(), ser);
                 }
+                else if (path == "/api/unlock/status")
+                {
+                    SendJson(ns, 200, UnlockPipeServer.GetStatusDict(), ser);
+                }
                 else if (path == "/api/volume" || path == "/volume")
                 {
                     int vol; bool mut; AudioEngine.GetState(out vol, out mut);
@@ -2049,6 +2060,34 @@ namespace PCControllerApp
                     r["silent_mode"] = next;
                     r["message"] = next ? "PC Focus Mode (DND) ON" : "PC Focus Mode (DND) OFF";
                     SendJson(ns, 200, r, ser);
+                }
+                else if (path == "/api/unlock/request")
+                {
+                    string tok = "";
+                    if (headers.ContainsKey("X-Auth-Token")) tok = headers["X-Auth-Token"].Trim();
+                    if (string.IsNullOrEmpty(tok) && q.ContainsKey("token")) tok = q["token"].Trim();
+
+                    string nonce = GetStr(p, "nonce", "");
+                    long ts = 0;
+                    if (p.ContainsKey("timestamp")) long.TryParse(p["timestamp"].ToString(), out ts);
+                    string sig = GetStr(p, "signature", "");
+                    string sigErr;
+                    if (!UnlockPipeServer.VerifySignedChallenge(tok, nonce, ts, sig, out sigErr))
+                    {
+                        Dictionary<string, object> errR = MakeStatus("error", sigErr);
+                        errR["unlocked"] = false;
+                        SendJson(ns, 403, errR, ser);
+                        return;
+                    }
+                    string oneTimePass = GetStr(p, "password", "");
+                    string optUser = GetStr(p, "username", "");
+                    string optDom = GetStr(p, "domain", "");
+                    Dictionary<string, object> ur = UnlockPipeServer.ExecuteUnlock(
+                        string.IsNullOrEmpty(oneTimePass) ? null : oneTimePass,
+                        string.IsNullOrEmpty(optUser) ? null : optUser,
+                        string.IsNullOrEmpty(optDom) ? null : optDom);
+                    int code = (ur.ContainsKey("unlocked") && Convert.ToBoolean(ur["unlocked"])) ? 200 : 400;
+                    SendJson(ns, code, ur, ser);
                 }
                 else if (path == "/api/bt_speaker")
                 {
@@ -2622,7 +2661,7 @@ namespace PCControllerApp
 
         private static void SendResponseBytes(Stream ns, int code, string contentType, byte[] body, Dictionary<string, string> extraHeaders)
         {
-            string reason = code == 200 ? "OK" : (code == 204 ? "No Content" : (code == 401 ? "Unauthorized" : (code == 404 ? "Not Found" : (code == 411 ? "Length Required" : (code == 413 ? "Payload Too Large" : "Error")))));
+            string reason = code == 200 ? "OK" : (code == 204 ? "No Content" : (code == 400 ? "Bad Request" : (code == 401 ? "Unauthorized" : (code == 403 ? "Forbidden" : (code == 404 ? "Not Found" : (code == 411 ? "Length Required" : (code == 413 ? "Payload Too Large" : "Error")))))));
             StringBuilder sb = new StringBuilder();
             sb.AppendFormat("HTTP/1.1 {0} {1}\r\n", code, reason);
             sb.Append("Access-Control-Allow-Origin: *\r\n");

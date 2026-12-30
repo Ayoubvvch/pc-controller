@@ -1768,6 +1768,15 @@ namespace PCControllerApp
             ToolStripMenuItem miRestart = new ToolStripMenuItem("Restart Server");
             miRestart.Click += delegate { Program.RestartServer(); };
 
+            ToolStripMenuItem miUnlockSetup = new ToolStripMenuItem("Remote Unlock Setup (Phone)...");
+            miUnlockSetup.Click += delegate
+            {
+                using (UnlockSetupForm f = new UnlockSetupForm())
+                {
+                    f.ShowDialog(_dashboard);
+                }
+            };
+
             _miBluetooth = new ToolStripMenuItem("Bluetooth Direct Server (No Wi-Fi)");
             _miBluetooth.CheckOnClick = false;
             _miBluetooth.Click += delegate
@@ -1816,6 +1825,7 @@ namespace PCControllerApp
             _menu.Items.Add(miTestToast);
             _menu.Items.Add(new ToolStripSeparator());
             _menu.Items.Add(miRestart);
+            _menu.Items.Add(miUnlockSetup);
             _menu.Items.Add(_miBluetooth);
             _menu.Items.Add(_miBtSpeaker);
             _menu.Items.Add(_miAutoUpdate);

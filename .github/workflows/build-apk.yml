@@ -1,4 +1,4 @@
-name: Build Windows App, Android APK & Release
+name: Build Windows MSI, Service, Credential Provider & Android APK
 
 on:
   push:
@@ -10,7 +10,7 @@ permissions:
 
 jobs:
   build-windows:
-    name: Build Windows Setup, Portable ZIP & Native Win11 Share MSIX
+    name: Build Windows MSI (SYSTEM + Remote Unlock), Setup, Portable & Share MSIX
     runs-on: windows-latest
     steps:
       - name: Checkout Code
@@ -50,8 +50,6 @@ jobs:
           $signTool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10" -Filter "signtool.exe" -Recurse -ErrorAction SilentlyContinue |
             Where-Object { $_.FullName -like "*\x64\*" } | Sort-Object FullName -Descending | Select-Object -First 1 -ExpandProperty FullName
           if (-not $makeAppx -or -not $signTool) { throw "MakeAppx.exe or signtool.exe not found under Windows Kits\10!" }
-          Write-Host "Using MakeAppx: $makeAppx"
-          Write-Host "Using SignTool: $signTool"
 
           $msixOut = Join-Path $shareEmbedDir "PCControllerShare.msix"
           & $makeAppx pack /o /d $pubDir /p $msixOut
@@ -65,25 +63,55 @@ jobs:
 
           Copy-Item "windows_share\Install-Win11-Share.ps1" -Destination $shareEmbedDir -Force
           Copy-Item "windows_share\Install-Win11-Share.cmd" -Destination $shareEmbedDir -Force
-          Get-ChildItem $shareEmbedDir | Format-Table Name, Length
 
-      - name: Compile C# Desktop App (.NET 4.x)
+      - name: Compile Native x64 Credential Provider DLL (Lock Screen Remote Unlock)
+        shell: pwsh
+        run: |
+          $cpObj = Join-Path $env:RUNNER_TEMP "cred_provider_obj"
+          New-Item -ItemType Directory -Path $cpObj -Force | Out-Null
+          $foArg = "/Fo:$cpObj\"
+          & cl.exe /nologo /std:c++20 /EHsc /O2 /MT /W3 /LD /DUNICODE /D_UNICODE `
+            $foArg /Fe:windows_app\PCControllerCredProvider.dll `
+            windows_cred_provider\PCControllerCredProvider.cpp `
+            /link /DEF:windows_cred_provider\PCControllerCredProvider.def `
+            /OPT:REF /OPT:ICF secur32.lib shlwapi.lib ole32.lib advapi32.lib user32.lib gdi32.lib
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Get-Item "windows_app\PCControllerCredProvider.dll" | Format-List Name, Length
+
+      - name: Compile C# Desktop App & SYSTEM Windows Service (.NET 4.x)
         shell: cmd
         run: |
           set CSC=C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe
-          "%CSC%" /nologo /target:winexe /optimize+ /platform:anycpu /win32icon:windows_app\app.ico /out:windows_app\PCController.exe /r:System.Core.dll /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:System.Web.Extensions.dll windows_app\Core.cs windows_app\HardwareAndMedia.cs windows_app\GlassOverlay.cs windows_app\PhotoVault.cs windows_app\BluetoothServer.cs windows_app\BluetoothSpeaker.cs windows_app\TransferAndServer.cs windows_app\DashboardAndUpdater.cs windows_app\Program.cs
+          echo Compiling PCController.exe (Desktop GUI + Agent + Winlogon Helper)...
+          "%CSC%" /nologo /target:winexe /optimize+ /platform:anycpu /win32icon:windows_app\app.ico /out:windows_app\PCController.exe /r:System.Core.dll /r:System.Security.dll /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:System.Web.Extensions.dll windows_app\Core.cs windows_app\UnlockEngine.cs windows_app\UnlockAgentUI.cs windows_app\HardwareAndMedia.cs windows_app\GlassOverlay.cs windows_app\PhotoVault.cs windows_app\BluetoothServer.cs windows_app\BluetoothSpeaker.cs windows_app\TransferAndServer.cs windows_app\DashboardAndUpdater.cs windows_app\Program.cs
+          if errorlevel 1 exit /b 1
+
+          echo Compiling PCControllerService.exe (LocalSystem Boot Service)...
+          "%CSC%" /nologo /target:exe /optimize+ /platform:x64 /define:SERVICE_HOST /win32icon:windows_app\app.ico /out:windows_app\PCControllerService.exe /r:System.Core.dll /r:System.Security.dll /r:System.ServiceProcess.dll /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:System.Web.Extensions.dll windows_app\Core.cs windows_app\UnlockEngine.cs windows_app\HardwareAndMedia.cs windows_app\PhotoVault.cs windows_app\BluetoothServer.cs windows_app\BluetoothSpeaker.cs windows_app\TransferAndServer.cs windows_app\ServiceHost.cs
+          if errorlevel 1 exit /b 1
+
+      - name: Build Enterprise Windows Installer MSI (WiX Toolset v4)
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path "windows_app\dist" -Force | Out-Null
+          dotnet tool install --global wix --version 4.0.5
+          wix extension add --global WixToolset.Util.wixext/4.0.5
+          Push-Location windows_app
+          & wix build -arch x64 -ext WixToolset.Util.wixext -d AppVersion=5.0.0 -o dist\PCController-v5.0.0.msi PCController.wxs
+          if ($LASTEXITCODE -ne 0) { Pop-Location; exit $LASTEXITCODE }
+          Pop-Location
+          Get-Item "windows_app\dist\PCController-v5.0.0.msi" | Format-List Name, Length
 
       - name: Build All-in-One Windows Setup Wizard (Inno Setup 6)
         shell: pwsh
         run: |
           $iscc = @("C:\Program Files (x86)\Inno Setup 6\ISCC.exe", "C:\Program Files\Inno Setup 6\ISCC.exe") | Where-Object { Test-Path $_ } | Select-Object -First 1
           if (-not $iscc) {
-            Write-Host "Installing Inno Setup 6 via Chocolatey..."
             choco install innosetup -y --no-progress
             $iscc = @("C:\Program Files (x86)\Inno Setup 6\ISCC.exe", "C:\Program Files\Inno Setup 6\ISCC.exe") | Where-Object { Test-Path $_ } | Select-Object -First 1
           }
           if (-not $iscc) { throw "ISCC.exe not found!" }
-          & $iscc "/DAppVersion=4.11.0" "windows_app\installer.iss"
+          & $iscc "/DAppVersion=5.0.0" "windows_app\installer.iss"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Get-Item "windows_app\dist\PCControllerSetup.exe" | Format-List Name, Length
 
@@ -98,17 +126,19 @@ jobs:
           Copy-Item "windows_app\PCController.exe" -Destination $portableStage -Force
           Copy-Item "windows_app\win11_share\*" -Destination $shareDst -Force
           $readmeLines = @(
-            "PC Controller Portable v4.11.0",
+            "PC Controller Portable v5.0.0",
             "==============================",
-            "1. Double-click PCController.exe to start immediately (zero installation needed).",
-            "2. Windows 11 native Share menu (optional):",
-            "   Click Enable Win11 Share inside Settings, or run Win11-Share\Install-Win11-Share.cmd once.",
-            "3. Future updates apply in-place via Settings -> Check for Updates."
+            "For highest SYSTEM privileges, Lock-Screen control, Boot-before-login & Phone Remote Unlock,",
+            "install PCController-v5.0.0.msi (recommended)."
           )
           Set-Content -Path (Join-Path $portableStage "README.txt") -Value $readmeLines -Encoding UTF8
-
           Compress-Archive -Path "$portableStage\*" -DestinationPath "PCController-Portable.zip" -Force
-          Get-Item "PCController-Portable.zip" | Format-List Name, Length
+
+      - name: Upload Windows MSI
+        uses: actions/upload-artifact@v4
+        with:
+          name: PC-Controller-Windows-MSI
+          path: windows_app\dist\PCController-v5.0.0.msi
 
       - name: Upload Windows Setup Installer
         uses: actions/upload-artifact@v4
@@ -143,20 +173,25 @@ jobs:
         run: ./gradlew assembleDebug --stacktrace
 
       - name: Rename APK for Release
-        run: cp app/build/outputs/apk/debug/app-debug.apk PCRemote-v4.11.0.apk
+        run: cp app/build/outputs/apk/debug/app-debug.apk PCRemote-v5.0.0.apk
 
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
           name: PCRemote-APK
-          path: PCRemote-v4.11.0.apk
+          path: PCRemote-v5.0.0.apk
 
   release:
-    name: Publish GitHub Release v4.11.0
+    name: Publish GitHub Release v5.0.0
     needs: [ build-windows, build-android ]
     runs-on: ubuntu-latest
     if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master'
     steps:
+      - name: Download Windows MSI
+        uses: actions/download-artifact@v4
+        with:
+          name: PC-Controller-Windows-MSI
+
       - name: Download Windows Setup
         uses: actions/download-artifact@v4
         with:
@@ -172,29 +207,40 @@ jobs:
         with:
           name: PCRemote-APK
 
-      - name: Verify 3 Release Assets
+      - name: Verify Release Assets
         run: ls -lh
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v4.11.0
-          name: "PC Controller v4.11.0 — 1-Tap Bluetooth Speaker Mode (A2DP Sink)"
+          tag_name: v5.0.0
+          name: "PC Controller v5.0.0 — SYSTEM Service MSI, Lock-Screen Control & Phone Biometric Unlock"
           body: |
-            ### 🔊 PC Controller v4.11.0 — 1-Tap Bluetooth Speaker Mode (Windows A2DP Sink)
+            ### 🚀 PC Controller v5.0.0 — Enterprise MSI, Lock-Screen Control & Revolutionary Phone Unlock
 
-            * **Turn Your PC Into a Bluetooth Speaker in 1 Tap:** New **`🔊 BT Speaker`** quick chip on the home bar AND toggle button inside **Dashboard** (plus **System Tray → Phone BT Speaker** on Windows).
-            * **Native Windows 11/10 WinRT `AudioPlaybackConnection`:** Zero extra `.exe`, zero third-party apps, zero `.winmd` compile dependencies — works directly from `PCController.exe` over Bluetooth alongside RFCOMM & Wi-Fi!
-            * **Single Phone Volume (`0–100%`):** Saves your previous PC Master Volume & Mute state, sets PC Master Volume to `100%` so your phone's volume slider controls true `0–100%` loudness (hardware volume buttons on Android automatically switch to phone media volume while Speaker Mode is ON), and **automatically restores** your exact previous PC volume & mute state when turned OFF, when the phone disconnects, or when PC Controller closes.
-            * *(Note: Per-app PC volume attenuation / Inverted Mixer is intentionally deferred for a future version.)*
+            * **New `PCController-v5.0.0.msi` (Per-Machine, `LocalSystem` Service):**
+              * Installs `PCControllerSvc` running as **`NT AUTHORITY\SYSTEM`** starting **immediately at first boot BEFORE sign-in**.
+              * Survives Lock Screen, Sign-Out, Switch User, Sleep/Resume, and auto-restarts on failure (`5s` recovery).
+              * Auto-launches `PCController.exe --agent` inside the active desktop session with zero port `5050` conflicts.
+              * Auto-migrates existing paired phones (`authorized_devices.json`) to `C:\ProgramData\PCController`!
+            * **Full Lock-Screen Operation:**
+              * Live commands, stats, power, files, Bluetooth RFCOMM, AND `WinSta0\Winlogon` screen capture/wake run seamlessly even while locked or before first login.
+            * **🔓 Revolutionary Phone Remote Unlock (Native x64 `ICredentialProvider` + Android BiometricPrompt):**
+              * Official native C++20 Windows Credential Provider (`PCControllerCredProvider.dll`) loaded by `LogonUI.exe` (never disables or hides normal Windows Password/PIN!).
+              * Safe-Mode & registry kill-switch built in (`DisableCredentialProvider=1`).
+              * Two modes: **1-Tap DPAPI Vault** (verified via `LogonUserW`, encrypted `LocalMachine`, ACL `SYSTEM+Administrators` only) OR **One-Time Password Mode** (never stored on disk).
+              * Protected by **single-use HMAC-SHA256 challenge-response** + rate limiting + **Android Fingerprint / BiometricPrompt**.
+              * Works over **Wi-Fi, Tailscale, and Router-Free Direct Bluetooth**!
 
-            #### 📦 Downloads (3 Clean Assets Only)
-            1. **`PCControllerSetup.exe`** — All-in-One Windows Installer.
-            2. **`PCController-Portable.zip`** — Portable ZIP bundle.
-            3. **`PCRemote-v4.11.0.apk`** — Android app (`versionCode 57`).
+            #### 📦 Downloads
+            1. **`PCController-v5.0.0.msi`** — Recommended Enterprise Installer (`SYSTEM` Service + Remote Unlock Credential Provider).
+            2. **`PCControllerSetup.exe`** — Standard user-mode Inno Setup Installer.
+            3. **`PCController-Portable.zip`** — Portable bundle.
+            4. **`PCRemote-v5.0.0.apk`** — Android app (`versionCode 58`) with Biometric Unlock.
           files: |
+            PCController-v5.0.0.msi
             PCControllerSetup.exe
             PCController-Portable.zip
-            PCRemote-v4.11.0.apk
+            PCRemote-v5.0.0.apk
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

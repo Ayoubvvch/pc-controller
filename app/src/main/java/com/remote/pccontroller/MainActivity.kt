@@ -642,6 +642,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun setupQuickChips() {
         findViewById<TextView>(R.id.chipScreenControl)?.setOnClickListener { openScreenControlDialog() }
+        findViewById<TextView>(R.id.chipUnlockPc)?.setOnClickListener { triggerRemoteUnlock() }
         chipBtSpeaker = findViewById(R.id.chipBtSpeaker)
         chipBtSpeaker?.setOnClickListener { toggleBtSpeakerMode() }
         renderBtSpeakerChip()
@@ -764,6 +765,16 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun triggerRemoteUnlock() {
+        val token = prefs.getString("auth_token", "") ?: ""
+        RemoteUnlockHelper.startUnlockFlow(this, client, getBaseUrl(), token) { ok, msg ->
+            runOnUiThread {
+                Toast.makeText(this, (if (ok) "🔓 " else "⚠️ ") + msg, Toast.LENGTH_LONG).show()
+                addPcMessage((if (ok) "🔓 " else "⚠️ ") + msg)
+            }
+        }
+    }
+
     private fun openDashboardSheet() {
         val sheet = DashboardSheet(
             this,
@@ -773,7 +784,8 @@ class MainActivity : AppCompatActivity() {
             { active ->
                 isBtSpeakerActive = active
                 runOnUiThread { renderBtSpeakerChip() }
-            }
+            },
+            { triggerRemoteUnlock() }
         ) { cmd -> sendCommand(cmd) }
         activeDashboardSheet = sheet
         sheet.show()

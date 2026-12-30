@@ -109,6 +109,13 @@ namespace PCControllerApp
             bool changed = Settings.silent_mode != enabled;
             Settings.silent_mode = enabled;
             Settings.Save();
+            if (AgentMode)
+            {
+                ThreadPool.QueueUserWorkItem(delegate
+                {
+                    ServiceAgentBridge.SendCommand(new Dictionary<string, object> { { "cmd", "set_dnd" }, { "enabled", enabled } }, 2500);
+                });
+            }
             if (enabled) ToastManager.DismissAll();
             else ToastManager.ResetSuppressedCount();
             if (changed)
@@ -138,15 +145,44 @@ namespace PCControllerApp
         private static readonly object RestartLock = new object();
         private static volatile bool _shuttingDown = false;
         private static volatile bool _cleanedUp = false;
+        public static volatile bool AgentMode = false;
 
         [STAThread]
         public static void Main(string[] args)
         {
             bool hasMinimizedArg = false;
             bool isUpdatedRestart = false;
+            bool isAgentArg = false;
+            bool isConfigureUnlock = false;
             List<string> sendPaths = new List<string>();
             if (args != null)
             {
+                if (args.Length >= 1 && string.Equals(args[0], "--winlogon-wake", StringComparison.OrdinalIgnoreCase))
+                {
+                    try { InputEngine.SendCombo(0x10); } catch { } // VK_SHIFT wake pulse on Winlogon desktop
+                    return;
+                }
+                if (args.Length >= 4 && string.Equals(args[0], "--winlogon-capture", StringComparison.OrdinalIgnoreCase))
+                {
+                    try
+                    {
+                        string outImg = args[1];
+                        string target = args[2];
+                        int qual = 70; int.TryParse(args[3], out qual);
+                        int[] b, c;
+                        byte[] jpg = ScreenCaptureEngine.CaptureJpegBytes(target, qual, out b, out c);
+                        if (jpg != null)
+                        {
+                            File.WriteAllBytes(outImg, jpg);
+                            if (b != null && c != null && b.Length == 4 && c.Length == 2)
+                            {
+                                File.WriteAllText(outImg + ".meta", string.Format("{0},{1},{2},{3},{4},{5}", b[0], b[1], b[2], b[3], c[0], c[1]), Encoding.ASCII);
+                            }
+                        }
+                    }
+                    catch { }
+                    return;
+                }
                 for (int i = 0; i < args.Length; i++)
                 {
                     string arg = args[i];
@@ -155,6 +191,14 @@ namespace PCControllerApp
                         string.Equals(arg, "-m", StringComparison.OrdinalIgnoreCase))
                     {
                         hasMinimizedArg = true;
+                    }
+                    else if (string.Equals(arg, "--agent", StringComparison.OrdinalIgnoreCase))
+                    {
+                        isAgentArg = true;
+                    }
+                    else if (string.Equals(arg, "--configure-unlock", StringComparison.OrdinalIgnoreCase))
+                    {
+                        isConfigureUnlock = true;
                     }
                     else if (string.Equals(arg, "--updated", StringComparison.OrdinalIgnoreCase))
                     {
@@ -171,6 +215,17 @@ namespace PCControllerApp
                     }
                 }
             }
+
+            if (isConfigureUnlock)
+            {
+                try { SetProcessDPIAware(); } catch { }
+                Application.EnableVisualStyles();
+                Application.SetCompatibleTextRenderingDefault(false);
+                UnlockSetupForm.ShowDialogStandalone();
+                return;
+            }
+
+            AgentMode = isAgentArg || MachinePaths.IsServiceModeEnabled();
 
             bool createdNew;
             _singleInstanceMutex = new Mutex(true, "Local\\PCController_SingleInstance_v4", out createdNew);
@@ -231,12 +286,21 @@ namespace PCControllerApp
             AudioEngine.WarmUp();
             ClipboardManagerService.Start();
             TelemetryEngine.Start();
-            HttpServerEngine.Start(Settings.port);
-            UdpDiscoveryEngine.Start(Settings.discovery_port);
-            BluetoothServerEngine.Start();
-
-            AppLogger.Info("Boot", string.Format("PC Controller v{0} started on {1}:{2} (BT={3}, hidden={4})",
-                AppPaths.Version, NetworkUtils.GetPrimaryLanIp(), Settings.port, Settings.bluetooth_enabled ? "on" : "off", startHidden));
+            if (AgentMode)
+            {
+                // Thin Agent Mode: SYSTEM Windows Service owns TCP 5050, UDP 5051, BT RFCOMM & Unlock Pipe
+                ServiceAgentBridge.Start();
+                AppLogger.Info("Boot", string.Format("PC Controller v{0} started in Thin Agent Mode (ServiceMode=true, hidden={1})",
+                    AppPaths.Version, startHidden));
+            }
+            else
+            {
+                HttpServerEngine.Start(Settings.port);
+                UdpDiscoveryEngine.Start(Settings.discovery_port);
+                BluetoothServerEngine.Start();
+                AppLogger.Info("Boot", string.Format("PC Controller v{0} started on {1}:{2} (BT={3}, hidden={4})",
+                    AppPaths.Version, NetworkUtils.GetPrimaryLanIp(), Settings.port, Settings.bluetooth_enabled ? "on" : "off", startHidden));
+            }
 
             if (sendPaths.Count > 0)
             {
@@ -492,6 +556,14 @@ namespace PCControllerApp
 
         public static void RestartServer()
         {
+            if (AgentMode)
+            {
+                ThreadPool.QueueUserWorkItem(delegate
+                {
+                    ServiceAgentBridge.SendCommand(new Dictionary<string, object> { { "cmd", "restart_server" } }, 4000);
+                });
+                return;
+            }
             ThreadPool.QueueUserWorkItem(delegate
             {
                 lock (RestartLock)
@@ -565,6 +637,7 @@ namespace PCControllerApp
             _cleanedUp = true;
             _shuttingDown = true;
             try { _autoUpdateWake.Set(); } catch { }
+            try { ServiceAgentBridge.Stop(); } catch { }
             try { ClipboardManagerService.Stop(); } catch { }
             try { TelemetryEngine.Stop(); } catch { }
             try { UdpDiscoveryEngine.Stop(); } catch { }

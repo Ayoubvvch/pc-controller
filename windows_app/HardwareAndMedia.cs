@@ -363,6 +363,10 @@ namespace PCControllerApp
         {
             bounds = null;
             cursor = null;
+            if (MachinePaths.IsRunningAsSystem())
+            {
+                return WinlogonHelper.CaptureWinlogonJpeg(screenTarget, quality, out bounds, out cursor);
+            }
             IntPtr hInput = IntPtr.Zero;
             IntPtr hPrevDesktop = IntPtr.Zero;
             try
@@ -681,6 +685,15 @@ namespace PCControllerApp
             d["silent_mode"] = Program.Settings != null && Program.Settings.silent_mode;
             d["dnd"] = Program.Settings != null && Program.Settings.silent_mode;
             d["dnd_allow_errors"] = Program.Settings != null && Program.Settings.dnd_allow_errors;
+            string lockState = SessionStateHelper.GetSessionLockState();
+            d["session_state"] = lockState;
+            d["locked"] = (lockState == "locked" || lockState == "no_session");
+            d["service_mode"] = MachinePaths.IsServiceModeEnabled();
+            d["running_as_system"] = MachinePaths.IsRunningAsSystem();
+            d["provider_installed"] = MachinePaths.IsCredentialProviderInstalled();
+            d["provider_connected"] = UnlockPipeServer.IsProviderConnected;
+            Dictionary<string, object> uMeta = UnlockVault.GetMetadata();
+            d["unlock_configured"] = uMeta["configured"];
             return d;
         }
     }

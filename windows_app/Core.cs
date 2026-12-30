@@ -21,7 +21,7 @@ namespace PCControllerApp
 {
     internal static class AppPaths
     {
-        public const string Version = "4.11.0";
+        public const string Version = "5.0.0";
         public const string RepoOwner = "Ayoubvvch";
         public const string RepoName = "pc-controller";
 
@@ -29,7 +29,15 @@ namespace PCControllerApp
         {
             get
             {
-                string d = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "PCController");
+                string d;
+                if (MachinePaths.IsRunningAsSystem() || MachinePaths.IsServiceModeEnabled())
+                {
+                    d = MachinePaths.ProgramDataDir;
+                }
+                else
+                {
+                    d = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "PCController");
+                }
                 if (!Directory.Exists(d)) Directory.CreateDirectory(d);
                 return d;
             }
@@ -49,7 +57,37 @@ namespace PCControllerApp
         {
             get
             {
-                return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads");
+                string dl = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads");
+                if (MachinePaths.IsRunningAsSystem())
+                {
+                    try
+                    {
+                        string usersRoot = Path.Combine(Path.GetPathRoot(Environment.SystemDirectory), "Users");
+                        if (Directory.Exists(usersRoot))
+                        {
+                            string best = null;
+                            DateTime bestTime = DateTime.MinValue;
+                            string[] dirs = Directory.GetDirectories(usersRoot);
+                            for (int i = 0; i < dirs.Length; i++)
+                            {
+                                string n = Path.GetFileName(dirs[i]);
+                                if (string.Equals(n, "Public", StringComparison.OrdinalIgnoreCase) ||
+                                    string.Equals(n, "Default", StringComparison.OrdinalIgnoreCase) ||
+                                    string.Equals(n, "Default User", StringComparison.OrdinalIgnoreCase) ||
+                                    string.Equals(n, "All Users", StringComparison.OrdinalIgnoreCase)) continue;
+                                string cand = Path.Combine(dirs[i], "Downloads");
+                                if (Directory.Exists(cand))
+                                {
+                                    DateTime mt = Directory.GetLastWriteTimeUtc(cand);
+                                    if (mt > bestTime) { bestTime = mt; best = cand; }
+                                }
+                            }
+                            if (best != null) return best;
+                        }
+                    }
+                    catch { }
+                }
+                return dl;
             }
         }
 
@@ -806,6 +844,21 @@ namespace PCControllerApp
 
         public static void ApplyPairDecision(string deviceId, bool approved)
         {
+#if !SERVICE_HOST
+            if (Program.AgentMode)
+            {
+                ThreadPool.QueueUserWorkItem(delegate
+                {
+                    ServiceAgentBridge.SendCommand(new Dictionary<string, object>
+                    {
+                        { "cmd", "pair_decision" },
+                        { "device_id", deviceId },
+                        { "approved", approved }
+                    }, 4000);
+                });
+                return;
+            }
+#endif
             string devName = "Mobile Device";
             string clientIp = "";
             lock (AuthLock)
