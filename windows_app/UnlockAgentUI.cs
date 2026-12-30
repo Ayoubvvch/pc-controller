@@ -269,6 +269,13 @@ namespace PCControllerApp
             string usr = _txtUser.Text.Trim();
             string pwd = _txtPassword.Text;
 
+            if (!MachinePaths.IsRunningAsAdmin())
+            {
+                _lblResult.ForeColor = Color.FromArgb(251, 191, 36);
+                _lblResult.Text = "Run as Administrator required (right-click shortcut -> Run as administrator).";
+                return;
+            }
+
             if (Program.AgentMode)
             {
                 Dictionary<string, object> req = new Dictionary<string, object>
@@ -315,6 +322,13 @@ namespace PCControllerApp
 
         private void OnClearClick(object sender, EventArgs e)
         {
+            if (!MachinePaths.IsRunningAsAdmin())
+            {
+                _lblResult.ForeColor = Color.FromArgb(251, 191, 36);
+                _lblResult.Text = "Run as Administrator required (right-click shortcut -> Run as administrator).";
+                return;
+            }
+
             if (Program.AgentMode)
             {
                 ServiceAgentBridge.SendCommand(new Dictionary<string, object> { { "cmd", "unlock_disable" } }, 4000);

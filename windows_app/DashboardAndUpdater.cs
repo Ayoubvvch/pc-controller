@@ -1771,6 +1771,21 @@ namespace PCControllerApp
             ToolStripMenuItem miUnlockSetup = new ToolStripMenuItem("Remote Unlock Setup (Phone)...");
             miUnlockSetup.Click += delegate
             {
+                if (!MachinePaths.IsRunningAsAdmin())
+                {
+                    try
+                    {
+                        System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
+                        {
+                            FileName = Application.ExecutablePath,
+                            Arguments = "--configure-unlock",
+                            UseShellExecute = true,
+                            Verb = "runas"
+                        });
+                    }
+                    catch { }
+                    return;
+                }
                 using (UnlockSetupForm f = new UnlockSetupForm())
                 {
                     f.ShowDialog(_dashboard);

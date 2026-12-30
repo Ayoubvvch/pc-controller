@@ -264,6 +264,26 @@ namespace PCControllerApp
 
             if (isConfigureUnlock)
             {
+                if (!MachinePaths.IsRunningAsAdmin())
+                {
+                    try
+                    {
+                        System.Diagnostics.ProcessStartInfo psi = new System.Diagnostics.ProcessStartInfo
+                        {
+                            FileName = Application.ExecutablePath,
+                            Arguments = "--configure-unlock",
+                            UseShellExecute = true,
+                            Verb = "runas"
+                        };
+                        System.Diagnostics.Process.Start(psi);
+                        return;
+                    }
+                    catch
+                    {
+                        MessageBox.Show("Remote Unlock Setup requires Administrator privileges (UAC) to encrypt the DPAPI vault and configure Credential Provider.", "PC Controller", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                        return;
+                    }
+                }
                 try { SetProcessDPIAware(); } catch { }
                 Application.EnableVisualStyles();
                 Application.SetCompatibleTextRenderingDefault(false);
