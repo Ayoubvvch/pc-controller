@@ -7,6 +7,7 @@
 #include <windows.h>
 #include <credentialprovider.h>
 #include <ntsecapi.h>
+#include <objbase.h>
 #include <shlwapi.h>
 #include <strsafe.h>
 #include <atomic>
@@ -16,9 +17,12 @@
 static const GUID CLSID_PCControllerCredProvider =
 { 0xe4b8a9c2, 0x7f1d, 0x4e63, { 0x9a, 0x5b, 0x2c, 0x8d, 0x0f, 0x4e, 0x1b, 0x77 } };
 
-#define PCC_CP_CLSID_STR L"{E4B8A9C2-7F1D-4E63-9A5B-2C8D0F4E1B77}"
-#define PCC_PIPE_NAME    L"\\\\.\\pipe\\PCControllerUnlock"
-#define PCC_REG_KEY      L"SOFTWARE\\PCController"
+#define PCC_CP_CLSID_STR  L"{E4B8A9C2-7F1D-4E63-9A5B-2C8D0F4E1B77}"
+#define PCC_PIPE_NAME     L"\\\\.\\pipe\\PCControllerUnlock"
+#define PCC_REG_KEY       L"SOFTWARE\\PCController"
+#define PCC_VAULT_FILE    L"C:\\ProgramData\\PCController\\unlock_vault.bin"
+#define PCC_LOG_FILE      L"C:\\ProgramData\\PCController\\credprov.log"
+#define PCC_TICKET_TTL_MS 15000ULL
 
 enum PCC_FIELD_ID
 {
@@ -59,6 +63,7 @@ static const CREDENTIAL_PROVIDER_FIELD_DESCRIPTOR s_rgCredProvFieldDescriptors[P
 
 void DllAddRef();
 void DllRelease();
+void CpLog(const char* fmt, ...);
 
 class CPCCredential;
 
@@ -81,29 +86,37 @@ public:
     CPCProvider();
     ~CPCProvider();
 
-    // Ticket management (thread-safe)
+    // Ticket management (thread-safe, TTL-enforced)
     bool HasPendingTicket();
     bool ConsumeTicket(std::wstring& outDomain, std::wstring& outUser, std::wstring& outPass, std::string& outTicketId);
     void SendPipeResult(const std::string& line);
     void SetStatusMessage(const wchar_t* msg);
     void GetStatusMessage(std::wstring& outMsg);
     CREDENTIAL_PROVIDER_USAGE_SCENARIO GetUsageScenario() const { return _cpus; }
+    IGlobalInterfaceTable* GetGIT();
 
 private:
-    static bool IsDisabledOrSafeMode();
+    static bool IsDisabledOrUnconfigured(const char** outReason);
     static DWORD WINAPI PipeThreadProc(LPVOID param);
     void PipeLoop();
-    bool ReadExact(HANDLE hPipe, void* buf, DWORD len);
+    bool ReadExactOverlapped(HANDLE hPipe, void* buf, DWORD len, OVERLAPPED& ov, HANDLE hEvent);
+    bool WriteAllOverlapped(HANDLE hPipe, const void* buf, DWORD len);
     void ClearTicketLocked();
+    bool IsTicketFreshLocked() const;
+    void NotifyCredentialsChangedMarshaled();
+    void RevokeGitCookieLocked();
 
     std::atomic<LONG> _cRef;
     CREDENTIAL_PROVIDER_USAGE_SCENARIO _cpus;
-    ICredentialProviderEvents* _pcpe;
+    IGlobalInterfaceTable* _pGIT;
+    DWORD _dwPcpeCookie;
     UINT_PTR _upAdviseContext;
     CPCCredential* _pCred;
 
     CRITICAL_SECTION _cs;
+    CRITICAL_SECTION _writeCs;
     bool _hasTicket;
+    ULONGLONG _ticketTickMs;
     std::wstring _domain;
     std::wstring _username;
     std::wstring _password;
@@ -147,8 +160,11 @@ public:
     void RefreshStatusField();
 
 private:
+    void RevokeEventsCookieLocked();
+
     std::atomic<LONG> _cRef;
     CPCProvider* _pProvider;
-    ICredentialProviderCredentialEvents* _pEvents;
+    DWORD _dwEventsCookie;
     CRITICAL_SECTION _cs;
+    std::string _lastTicketId;
 };

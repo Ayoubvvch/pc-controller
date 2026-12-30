@@ -157,8 +157,8 @@ namespace PCControllerApp
 
             Label title = new Label
             {
-                Text = "Phone Remote Unlock Setup",
-                Font = new Font("Segoe UI", 14f, FontStyle.Bold),
+                Text = "Phone Remote Unlock Setup (Safe Opt-In)",
+                Font = new Font("Segoe UI", 13f, FontStyle.Bold),
                 ForeColor = Color.FromArgb(56, 189, 248),
                 Location = new Point(22, 18),
                 AutoSize = true
@@ -167,8 +167,8 @@ namespace PCControllerApp
 
             _lblStatus = new Label
             {
-                Location = new Point(22, 52),
-                Size = new Size(402, 46),
+                Location = new Point(22, 50),
+                Size = new Size(402, 48),
                 ForeColor = Color.FromArgb(148, 163, 184),
                 Text = BuildStatusSummary()
             };
@@ -188,7 +188,7 @@ namespace PCControllerApp
                 Text = Environment.UserName, BackColor = Color.FromArgb(30, 38, 54), ForeColor = Color.White, BorderStyle = BorderStyle.FixedSingle
             };
 
-            Label lPwd = new Label { Text = "Windows Password (verified via LogonUserW, encrypted with DPAPI):", Location = new Point(22, 168), AutoSize = true, ForeColor = Color.FromArgb(203, 213, 225) };
+            Label lPwd = new Label { Text = "Microsoft / Windows Password (NOT Hello PIN):", Location = new Point(22, 168), AutoSize = true, ForeColor = Color.FromArgb(203, 213, 225) };
             _txtPassword = new TextBox
             {
                 Location = new Point(22, 190), Size = new Size(402, 26),
@@ -201,16 +201,16 @@ namespace PCControllerApp
 
             Label note = new Label
             {
-                Location = new Point(22, 224), Size = new Size(402, 40),
-                Font = new Font("Segoe UI", 8.2f),
+                Location = new Point(22, 224), Size = new Size(402, 42),
+                Font = new Font("Segoe UI", 8.1f),
                 ForeColor = Color.FromArgb(148, 163, 184),
-                Text = "Microsoft Account + Hello PIN users: enter your Microsoft Account PASSWORD (NOT your PIN). Stored ONLY as DPAPI LocalMachine ciphertext (SYSTEM + Admins ACL)."
+                Text = "Verified locally via LogonUserW and encrypted with DPAPI (SYSTEM + Admins ACL). Credential Provider stays OFF until verification succeeds and auto-pauses after 3 failed attempts."
             };
             Controls.Add(note);
 
             _lblResult = new Label
             {
-                Location = new Point(22, 266), Size = new Size(402, 26),
+                Location = new Point(22, 268), Size = new Size(402, 28),
                 ForeColor = Color.FromArgb(52, 211, 153),
                 Text = ""
             };
@@ -218,46 +218,47 @@ namespace PCControllerApp
 
             Button btnSave = new Button
             {
-                Text = "Verify && Save Securely",
-                Location = new Point(22, 300), Size = new Size(195, 36),
+                Text = "Verify, Save && Enable",
+                Location = new Point(22, 302), Size = new Size(185, 36),
                 FlatStyle = FlatStyle.Flat, BackColor = Color.FromArgb(16, 185, 129), ForeColor = Color.White,
-                Font = new Font("Segoe UI", 9.5f, FontStyle.Bold)
+                Font = new Font("Segoe UI", 9.3f, FontStyle.Bold)
             };
             btnSave.FlatAppearance.BorderSize = 0;
             btnSave.Click += OnSaveClick;
 
-            Button btnClear = new Button
+            Button btnDisable = new Button
             {
-                Text = "Clear Saved",
-                Location = new Point(228, 300), Size = new Size(105, 36),
+                Text = "Disable Safely",
+                Location = new Point(216, 302), Size = new Size(118, 36),
                 FlatStyle = FlatStyle.Flat, BackColor = Color.FromArgb(127, 29, 29), ForeColor = Color.White
             };
-            btnClear.FlatAppearance.BorderSize = 0;
-            btnClear.Click += OnClearClick;
+            btnDisable.FlatAppearance.BorderSize = 0;
+            btnDisable.Click += OnClearClick;
 
             Button btnClose = new Button
             {
                 Text = "Close",
-                Location = new Point(342, 300), Size = new Size(82, 36),
+                Location = new Point(342, 302), Size = new Size(82, 36),
                 FlatStyle = FlatStyle.Flat, BackColor = Color.FromArgb(51, 65, 85), ForeColor = Color.White
             };
             btnClose.FlatAppearance.BorderSize = 0;
             btnClose.Click += delegate { Close(); };
 
-            Controls.Add(btnSave); Controls.Add(btnClear); Controls.Add(btnClose);
+            Controls.Add(btnSave); Controls.Add(btnDisable); Controls.Add(btnClose);
             AcceptButton = btnSave;
         }
 
         private static string BuildStatusSummary()
         {
             bool svc = MachinePaths.IsServiceInstalled();
-            bool cp = MachinePaths.IsCredentialProviderInstalled();
+            bool cpReg = MachinePaths.IsCredentialProviderInstalled();
+            bool cpDis = MachinePaths.IsCredentialProviderDisabled();
             Dictionary<string, object> meta = UnlockVault.GetMetadata();
             bool cfg = meta.ContainsKey("configured") && Convert.ToBoolean(meta["configured"]);
             return string.Format(
-                "Service: {0}  |  CredProvider: {1}\nSaved Vault: {2}",
+                "Service: {0}  |  Remote Unlock: {1}\nSaved Vault: {2}",
                 svc ? "INSTALLED" : "NOT INSTALLED",
-                cp ? "READY" : "MISSING",
+                (cpReg && !cpDis) ? "ENABLED" : "DISABLED (SAFE)",
                 cfg ? ("CONFIGURED (" + meta["username"] + ")") : "NOT CONFIGURED YET");
         }
 
@@ -275,14 +276,15 @@ namespace PCControllerApp
                     { "cmd", "unlock_save" },
                     { "domain", dom },
                     { "username", usr },
-                    { "password", pwd }
+                    { "password", pwd },
+                    { "enable", true }
                 };
-                Dictionary<string, object> resp = ServiceAgentBridge.SendCommand(req, 6000);
+                Dictionary<string, object> resp = ServiceAgentBridge.SendCommand(req, 8000);
                 if (resp != null && resp.ContainsKey("status") && resp["status"].ToString() == "success")
                 {
                     _txtPassword.Text = "";
                     _lblResult.ForeColor = Color.FromArgb(52, 211, 153);
-                    _lblResult.Text = "Verified & saved via SYSTEM service!";
+                    _lblResult.Text = resp.ContainsKey("message") ? resp["message"].ToString() : "Verified, saved & ENABLED!";
                     _lblStatus.Text = BuildStatusSummary();
                     return;
                 }
@@ -297,9 +299,11 @@ namespace PCControllerApp
             string err;
             if (UnlockVault.SaveCredentials(dom, usr, pwd, out err))
             {
+                string enErr;
+                bool enOk = MachinePaths.EnableRemoteUnlock(out enErr);
                 _txtPassword.Text = "";
-                _lblResult.ForeColor = Color.FromArgb(52, 211, 153);
-                _lblResult.Text = "Verified & encrypted securely with DPAPI!";
+                _lblResult.ForeColor = enOk ? Color.FromArgb(52, 211, 153) : Color.FromArgb(251, 191, 36);
+                _lblResult.Text = enOk ? "Verified, saved (DPAPI) & ENABLED safely!" : ("Saved, but enable failed: " + enErr);
                 _lblStatus.Text = BuildStatusSummary();
             }
             else
@@ -313,12 +317,14 @@ namespace PCControllerApp
         {
             if (Program.AgentMode)
             {
+                ServiceAgentBridge.SendCommand(new Dictionary<string, object> { { "cmd", "unlock_disable" } }, 4000);
                 ServiceAgentBridge.SendCommand(new Dictionary<string, object> { { "cmd", "unlock_clear" } }, 3000);
             }
+            MachinePaths.DisableRemoteUnlock(true);
             UnlockVault.ClearCredentials();
             _txtPassword.Text = "";
             _lblResult.ForeColor = Color.FromArgb(251, 191, 36);
-            _lblResult.Text = "Saved unlock credentials removed.";
+            _lblResult.Text = "Remote Unlock disabled, unregistered & vault cleared.";
             _lblStatus.Text = BuildStatusSummary();
         }
     }

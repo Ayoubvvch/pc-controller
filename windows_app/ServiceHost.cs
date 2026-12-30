@@ -291,10 +291,32 @@ namespace PCControllerApp
                     string domain = req.ContainsKey("domain") && req["domain"] != null ? req["domain"].ToString() : ".";
                     string user = req.ContainsKey("username") && req["username"] != null ? req["username"].ToString() : "";
                     string pass = req.ContainsKey("password") && req["password"] != null ? req["password"].ToString() : "";
+                    bool autoEnable = req.ContainsKey("enable") && Convert.ToBoolean(req["enable"]);
                     string err;
                     bool ok = UnlockVault.SaveCredentials(domain, user, pass, out err);
+                    if (ok && autoEnable)
+                    {
+                        string enErr;
+                        ok = MachinePaths.EnableRemoteUnlock(out enErr);
+                        if (!ok) err = enErr;
+                    }
                     r["status"] = ok ? "success" : "error";
-                    r["message"] = ok ? "Windows unlock credentials verified & saved securely (DPAPI SYSTEM-only)!" : err;
+                    r["message"] = ok
+                        ? (autoEnable ? "Password verified, saved (DPAPI), and Remote Unlock ENABLED!" : "Windows unlock credentials verified & saved securely (DPAPI SYSTEM-only)!")
+                        : err;
+                }
+                else if (cmd == "unlock_enable")
+                {
+                    string err;
+                    bool ok = MachinePaths.EnableRemoteUnlock(out err);
+                    r["status"] = ok ? "success" : "error";
+                    r["message"] = ok ? "Remote Unlock Credential Provider enabled!" : err;
+                }
+                else if (cmd == "unlock_disable")
+                {
+                    bool ok = MachinePaths.DisableRemoteUnlock(true);
+                    r["status"] = ok ? "success" : "error";
+                    r["message"] = ok ? "Remote Unlock disabled & unregistered safely." : "Failed to disable Remote Unlock.";
                 }
                 else if (cmd == "enqueue_paths")
                 {
@@ -527,7 +549,18 @@ namespace PCControllerApp
             try { BluetoothSpeakerEngine.Shutdown(); } catch { }
             try { BluetoothServerEngine.Stop(); } catch { }
             try { HttpServerEngine.Stop(); } catch { }
-            try { Application.ExitThread(); } catch { }
+            try
+            {
+                if (Program.UiHost != null && !Program.UiHost.IsDisposed && Program.UiHost.IsHandleCreated)
+                {
+                    Program.UiHost.BeginInvoke((MethodInvoker)delegate
+                    {
+                        try { Application.ExitThread(); } catch { }
+                    });
+                }
+            }
+            catch { }
+            try { if (_uiThread != null && _uiThread.IsAlive) _uiThread.Join(1500); } catch { }
             AppLogger.Info("Service", "PCControllerService stopped cleanly.");
         }
 

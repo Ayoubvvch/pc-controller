@@ -72,26 +72,21 @@
         <RegistryValue Type="string" Name="ExePath" Value="[INSTALLFOLDER]PCController.exe" />
         <RegistryValue Type="string" Name="Version" Value="$(var.AppVersion)" />
         <RegistryValue Type="integer" Name="ServiceMode" Value="1" />
-        <RegistryValue Type="integer" Name="DisableCredentialProvider" Value="0" />
+        <RegistryValue Type="integer" Name="DisableCredentialProvider" Value="1" />
       </RegistryKey>
     </Component>
 
-    <!-- Native x64 Windows Credential Provider COM DLL (Lock Screen & Sign-In Remote Unlock) -->
+    <!-- Native x64 Windows Credential Provider COM DLL (Installed safely OFF by default; opt-in after verified password) -->
     <Component Id="CredProviderComponent" Directory="INSTALLFOLDER" Guid="C73E6F42-8D5A-4FA4-9B3C-5A7D9E4FAC33" Bitness="always64">
       <File Id="PCControllerCredProviderDll" Source="PCControllerCredProvider.dll" KeyPath="yes" />
 
-      <!-- COM Class Registration -->
+      <!-- COM Class Registration only — NOT auto-registered in Authentication\Credential Providers until user opts in & verifies password -->
       <RegistryKey Root="HKCR" Key="CLSID\{E4B8A9C2-7F1D-4E63-9A5B-2C8D0F4E1B77}">
         <RegistryValue Type="string" Value="PC Controller Phone Unlock" />
         <RegistryKey Key="InprocServer32">
           <RegistryValue Type="string" Value="[INSTALLFOLDER]PCControllerCredProvider.dll" />
           <RegistryValue Type="string" Name="ThreadingModel" Value="Apartment" />
         </RegistryKey>
-      </RegistryKey>
-
-      <!-- Windows LogonUI Credential Provider Registration -->
-      <RegistryKey Root="HKLM" Key="SOFTWARE\Microsoft\Windows\CurrentVersion\Authentication\Credential Providers\{E4B8A9C2-7F1D-4E63-9A5B-2C8D0F4E1B77}">
-        <RegistryValue Type="string" Value="PC Controller Phone Unlock" />
       </RegistryKey>
     </Component>
 

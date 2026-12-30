@@ -2,12 +2,58 @@
 #include <new>
 #include <vector>
 #include <stdio.h>
+#include <stdarg.h>
 
 static std::atomic<LONG> g_cRef(0);
 static HINSTANCE g_hInst = nullptr;
+static CRITICAL_SECTION g_logCs;
+static bool g_logCsInit = false;
 
 void DllAddRef() { ++g_cRef; }
 void DllRelease() { --g_cRef; }
+
+void CpLog(const char* fmt, ...)
+{
+    if (!g_logCsInit || !fmt) return;
+    char msg[512] = { 0 };
+    va_list args;
+    va_start(args, fmt);
+    _vsnprintf_s(msg, sizeof(msg), _TRUNCATE, fmt, args);
+    va_end(args);
+
+    SYSTEMTIME st = {};
+    GetLocalTime(&st);
+    char line[600] = { 0 };
+    int len = _snprintf_s(line, sizeof(line), _TRUNCATE,
+        "%04d-%02d-%02d [%02d:%02d:%02d.%03d] [P%lu/T%lu] %s\r\n",
+        st.wYear, st.wMonth, st.wDay,
+        st.wHour, st.wMinute, st.wSecond, st.wMilliseconds,
+        GetCurrentProcessId(), GetCurrentThreadId(), msg);
+    if (len <= 0) return;
+
+    EnterCriticalSection(&g_logCs);
+    HANDLE hFile = CreateFileW(
+        PCC_LOG_FILE,
+        FILE_APPEND_DATA,
+        FILE_SHARE_READ | FILE_SHARE_WRITE,
+        nullptr,
+        OPEN_ALWAYS,
+        FILE_ATTRIBUTE_NORMAL,
+        nullptr);
+    if (hFile != INVALID_HANDLE_VALUE)
+    {
+        LARGE_INTEGER sz = {};
+        if (GetFileSizeEx(hFile, &sz) && sz.QuadPart > 262144)
+        {
+            SetFilePointer(hFile, 0, nullptr, FILE_BEGIN);
+            SetEndOfFile(hFile);
+        }
+        DWORD wr = 0;
+        WriteFile(hFile, line, static_cast<DWORD>(len), &wr, nullptr);
+        CloseHandle(hFile);
+    }
+    LeaveCriticalSection(&g_logCs);
+}
 
 static void WipeWString(std::wstring& s)
 {
@@ -103,17 +149,28 @@ static HRESULT PackKerbUnlockLogon(
     return S_OK;
 }
 
+static const char* ScenarioName(CREDENTIAL_PROVIDER_USAGE_SCENARIO s)
+{
+    if (s == CPUS_UNLOCK_WORKSTATION) return "unlock";
+    if (s == CPUS_LOGON) return "logon";
+    if (s == CPUS_CHANGE_PASSWORD) return "changepw";
+    if (s == CPUS_CREDUI) return "credui";
+    return "other";
+}
+
 // ============================================================
-// CPCProvider
+// CPCProvider (COM Apartment-Safe via IGlobalInterfaceTable)
 // ============================================================
 
 CPCProvider::CPCProvider()
     : _cRef(1),
       _cpus(CPUS_INVALID),
-      _pcpe(nullptr),
+      _pGIT(nullptr),
+      _dwPcpeCookie(0),
       _upAdviseContext(0),
       _pCred(nullptr),
       _hasTicket(false),
+      _ticketTickMs(0),
       _statusMsg(L"Tap Unlock on your paired phone"),
       _hPipeThread(nullptr),
       _hStopEvent(nullptr),
@@ -121,7 +178,14 @@ CPCProvider::CPCProvider()
       _stopping(false)
 {
     InitializeCriticalSection(&_cs);
+    InitializeCriticalSection(&_writeCs);
     _hStopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    HRESULT hr = CoCreateInstance(CLSID_StdGlobalInterfaceTable, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&_pGIT));
+    if (FAILED(hr))
+    {
+        _pGIT = nullptr;
+        CpLog("WARN: CoCreateInstance(GIT) failed hr=0x%08lX", static_cast<unsigned long>(hr));
+    }
     DllAddRef();
 }
 
@@ -136,40 +200,94 @@ CPCProvider::~CPCProvider()
         _pCred = nullptr;
     }
     LeaveCriticalSection(&_cs);
+
+    if (_pGIT)
+    {
+        _pGIT->Release();
+        _pGIT = nullptr;
+    }
     if (_hStopEvent)
     {
         CloseHandle(_hStopEvent);
         _hStopEvent = nullptr;
     }
+    DeleteCriticalSection(&_writeCs);
     DeleteCriticalSection(&_cs);
     DllRelease();
+}
+
+IGlobalInterfaceTable* CPCProvider::GetGIT()
+{
+    return _pGIT;
 }
 
 void CPCProvider::ClearTicketLocked()
 {
     _hasTicket = false;
+    _ticketTickMs = 0;
     WipeWString(_domain);
     WipeWString(_username);
     WipeWString(_password);
     _ticketId.clear();
 }
 
-bool CPCProvider::IsDisabledOrSafeMode()
+bool CPCProvider::IsTicketFreshLocked() const
 {
-    if (GetSystemMetrics(SM_CLEANBOOT) != 0)
-        return true;
+    if (!_hasTicket) return false;
+    ULONGLONG age = GetTickCount64() - _ticketTickMs;
+    return age <= PCC_TICKET_TTL_MS;
+}
 
-    HKEY hKey = nullptr;
-    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, PCC_REG_KEY, 0, KEY_READ | KEY_WOW64_64KEY, &hKey) == ERROR_SUCCESS)
+void CPCProvider::RevokeGitCookieLocked()
+{
+    DWORD cookie = _dwPcpeCookie;
+    _dwPcpeCookie = 0;
+    _upAdviseContext = 0;
+    if (cookie != 0 && _pGIT)
     {
-        DWORD val = 0;
-        DWORD cb = sizeof(val);
-        DWORD type = 0;
-        LSTATUS st = RegQueryValueExW(hKey, L"DisableCredentialProvider", nullptr, &type, reinterpret_cast<LPBYTE>(&val), &cb);
-        RegCloseKey(hKey);
-        if (st == ERROR_SUCCESS && type == REG_DWORD && val != 0)
-            return true;
+        _pGIT->RevokeInterfaceFromGlobal(cookie);
     }
+}
+
+bool CPCProvider::IsDisabledOrUnconfigured(const char** outReason)
+{
+    if (outReason) *outReason = "";
+
+    // 1. Always disabled in Safe Mode
+    if (GetSystemMetrics(SM_CLEANBOOT) != 0)
+    {
+        if (outReason) *outReason = "safe_mode";
+        return true;
+    }
+
+    // 2. Fail-closed opt-in: registry value MUST explicitly exist and equal 0
+    HKEY hKey = nullptr;
+    LSTATUS openSt = RegOpenKeyExW(HKEY_LOCAL_MACHINE, PCC_REG_KEY, 0, KEY_READ | KEY_WOW64_64KEY, &hKey);
+    if (openSt != ERROR_SUCCESS)
+    {
+        if (outReason) *outReason = "reg_key_missing";
+        return true;
+    }
+
+    DWORD val = 1; // fail-closed default!
+    DWORD cb = sizeof(val);
+    DWORD type = 0;
+    LSTATUS qSt = RegQueryValueExW(hKey, L"DisableCredentialProvider", nullptr, &type, reinterpret_cast<LPBYTE>(&val), &cb);
+    RegCloseKey(hKey);
+    if (qSt != ERROR_SUCCESS || type != REG_DWORD || val != 0)
+    {
+        if (outReason) *outReason = "disabled_by_policy_or_default";
+        return true;
+    }
+
+    // 3. Never hook LogonUI if the DPAPI password vault has not been configured yet
+    DWORD attr = GetFileAttributesW(PCC_VAULT_FILE);
+    if (attr == INVALID_FILE_ATTRIBUTES || (attr & FILE_ATTRIBUTE_DIRECTORY) != 0)
+    {
+        if (outReason) *outReason = "vault_not_configured";
+        return true;
+    }
+
     return false;
 }
 
@@ -202,8 +320,12 @@ IFACEMETHODIMP CPCProvider::SetUsageScenario(CREDENTIAL_PROVIDER_USAGE_SCENARIO 
 {
     try
     {
-        if (IsDisabledOrSafeMode())
+        const char* reason = "";
+        if (IsDisabledOrUnconfigured(&reason))
+        {
+            CpLog("SetUsageScenario(%s) -> E_NOTIMPL (%s)", ScenarioName(cpus), reason);
             return E_NOTIMPL;
+        }
 
         if (cpus == CPUS_LOGON || cpus == CPUS_UNLOCK_WORKSTATION)
         {
@@ -214,6 +336,7 @@ IFACEMETHODIMP CPCProvider::SetUsageScenario(CREDENTIAL_PROVIDER_USAGE_SCENARIO 
                 _pCred = new (std::nothrow) CPCCredential(this);
             }
             LeaveCriticalSection(&_cs);
+            CpLog("SetUsageScenario(%s) -> S_OK", ScenarioName(cpus));
             return _pCred ? S_OK : E_OUTOFMEMORY;
         }
         return E_NOTIMPL;
@@ -234,11 +357,30 @@ IFACEMETHODIMP CPCProvider::Advise(ICredentialProviderEvents* pcpe, UINT_PTR upA
     try
     {
         UnAdvise();
-        if (pcpe)
+
+        const char* reason = "";
+        if (IsDisabledOrUnconfigured(&reason))
         {
-            _pcpe = pcpe;
-            _pcpe->AddRef();
-            _upAdviseContext = upAdviseContext;
+            CpLog("Advise skipped (%s)", reason);
+            return S_OK;
+        }
+
+        if (pcpe && _pGIT)
+        {
+            DWORD cookie = 0;
+            HRESULT hr = _pGIT->RegisterInterfaceInGlobal(pcpe, IID_ICredentialProviderEvents, &cookie);
+            if (SUCCEEDED(hr))
+            {
+                EnterCriticalSection(&_cs);
+                _dwPcpeCookie = cookie;
+                _upAdviseContext = upAdviseContext;
+                LeaveCriticalSection(&_cs);
+                CpLog("Advise(%s) GIT cookie=%lu", ScenarioName(_cpus), cookie);
+            }
+            else
+            {
+                CpLog("Advise GIT register failed hr=0x%08lX", static_cast<unsigned long>(hr));
+            }
         }
 
         _stopping = false;
@@ -257,31 +399,55 @@ IFACEMETHODIMP CPCProvider::UnAdvise()
     _stopping = true;
     if (_hStopEvent) SetEvent(_hStopEvent);
 
+    // Wait briefly for pipe thread to notice _hStopEvent cleanly BEFORE revoking GIT cookie
+    HANDLE hThread = _hPipeThread;
+    _hPipeThread = nullptr;
+    if (hThread)
+    {
+        DWORD wr = WaitForSingleObject(hThread, 1500);
+        if (wr == WAIT_TIMEOUT)
+        {
+            CpLog("WARN: PipeThread still exiting after 1500ms");
+        }
+        CloseHandle(hThread);
+    }
+
     EnterCriticalSection(&_cs);
-    HANDLE hPipe = _hActivePipe;
-    _hActivePipe = INVALID_HANDLE_VALUE;
+    RevokeGitCookieLocked();
+    LeaveCriticalSection(&_cs);
+    return S_OK;
+}
+
+void CPCProvider::NotifyCredentialsChangedMarshaled()
+{
+    if (!_pGIT || _stopping) return;
+
+    DWORD cookie = 0;
+    UINT_PTR ctx = 0;
+    EnterCriticalSection(&_cs);
+    cookie = _dwPcpeCookie;
+    ctx = _upAdviseContext;
     LeaveCriticalSection(&_cs);
 
-    if (hPipe != INVALID_HANDLE_VALUE)
+    if (cookie == 0)
     {
-        CancelIoEx(hPipe, nullptr);
-        CloseHandle(hPipe);
+        CpLog("NotifyCredentialsChanged skipped: no GIT cookie");
+        return;
     }
 
-    if (_hPipeThread)
+    ICredentialProviderEvents* pEv = nullptr;
+    HRESULT hr = _pGIT->GetInterfaceFromGlobal(cookie, IID_PPV_ARGS(&pEv));
+    if (SUCCEEDED(hr) && pEv)
     {
-        WaitForSingleObject(_hPipeThread, 2500);
-        CloseHandle(_hPipeThread);
-        _hPipeThread = nullptr;
+        hr = pEv->CredentialsChanged(ctx);
+        pEv->Release();
+        CpLog("CredentialsChanged(ctx=%llu) -> hr=0x%08lX",
+            static_cast<unsigned long long>(ctx), static_cast<unsigned long>(hr));
     }
-
-    if (_pcpe)
+    else
     {
-        _pcpe->Release();
-        _pcpe = nullptr;
+        CpLog("GetInterfaceFromGlobal(pcpe) failed hr=0x%08lX", static_cast<unsigned long>(hr));
     }
-    _upAdviseContext = 0;
-    return S_OK;
 }
 
 IFACEMETHODIMP CPCProvider::GetFieldDescriptorCount(DWORD* pdwCount)
@@ -323,19 +489,38 @@ IFACEMETHODIMP CPCProvider::GetCredentialCount(DWORD* pdwCount, DWORD* pdwDefaul
     *pdwDefault = CREDENTIAL_PROVIDER_NO_DEFAULT;
     *pbAutoLogonWithDefault = FALSE;
 
-    if (IsDisabledOrSafeMode() || !_pCred)
+    const char* reason = "";
+    if (IsDisabledOrUnconfigured(&reason) || !_pCred)
+    {
         return S_OK;
+    }
 
     *pdwCount = 1;
+    bool hasFresh = false;
+    bool expired = false;
     EnterCriticalSection(&_cs);
-    bool has = _hasTicket;
+    if (_hasTicket)
+    {
+        if (IsTicketFreshLocked())
+        {
+            hasFresh = true;
+        }
+        else
+        {
+            ClearTicketLocked();
+            expired = true;
+        }
+    }
     LeaveCriticalSection(&_cs);
 
-    if (has)
+    if (expired) CpLog("TicketExpired in GetCredentialCount");
+    if (hasFresh)
     {
         *pdwDefault = 0;
         *pbAutoLogonWithDefault = TRUE;
     }
+    CpLog("GetCredentialCount(%s) count=1 default=%lu auto=%d",
+        ScenarioName(_cpus), static_cast<unsigned long>(*pdwDefault), hasFresh ? 1 : 0);
     return S_OK;
 }
 
@@ -350,17 +535,21 @@ IFACEMETHODIMP CPCProvider::GetCredentialAt(DWORD dwIndex, ICredentialProviderCr
 bool CPCProvider::HasPendingTicket()
 {
     EnterCriticalSection(&_cs);
-    bool has = _hasTicket;
+    bool fresh = IsTicketFreshLocked();
+    if (_hasTicket && !fresh) ClearTicketLocked();
     LeaveCriticalSection(&_cs);
-    return has;
+    return fresh;
 }
 
 bool CPCProvider::ConsumeTicket(std::wstring& outDomain, std::wstring& outUser, std::wstring& outPass, std::string& outTicketId)
 {
     EnterCriticalSection(&_cs);
-    if (!_hasTicket)
+    if (!IsTicketFreshLocked())
     {
+        bool had = _hasTicket;
+        if (had) ClearTicketLocked();
         LeaveCriticalSection(&_cs);
+        if (had) CpLog("TicketExpired in ConsumeTicket");
         return false;
     }
     outDomain = _domain;
@@ -388,37 +577,90 @@ void CPCProvider::GetStatusMessage(std::wstring& outMsg)
     LeaveCriticalSection(&_cs);
 }
 
+bool CPCProvider::WriteAllOverlapped(HANDLE hPipe, const void* buf, DWORD len)
+{
+    if (hPipe == INVALID_HANDLE_VALUE || !buf || len == 0) return false;
+    HANDLE hEv = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!hEv) return false;
+
+    OVERLAPPED ov = {};
+    ov.hEvent = hEv;
+    DWORD written = 0;
+    BOOL ok = WriteFile(hPipe, buf, len, &written, &ov);
+    if (!ok)
+    {
+        DWORD err = GetLastError();
+        if (err == ERROR_IO_PENDING)
+        {
+            HANDLE waits[2] = { _hStopEvent, hEv };
+            DWORD wr = WaitForMultipleObjects(2, waits, FALSE, 2000);
+            if (wr == WAIT_OBJECT_0 + 1)
+            {
+                ok = GetOverlappedResult(hPipe, &ov, &written, FALSE);
+            }
+            else
+            {
+                CancelIoEx(hPipe, &ov);
+                DWORD dummy = 0;
+                GetOverlappedResult(hPipe, &ov, &dummy, TRUE);
+                ok = FALSE;
+            }
+        }
+    }
+    CloseHandle(hEv);
+    return ok && written == len;
+}
+
 void CPCProvider::SendPipeResult(const std::string& line)
 {
-    EnterCriticalSection(&_cs);
+    EnterCriticalSection(&_writeCs);
     HANDLE hPipe = _hActivePipe;
     if (hPipe != INVALID_HANDLE_VALUE)
     {
-        DWORD written = 0;
         std::string payload = line;
         if (payload.empty() || payload.back() != '\n') payload.push_back('\n');
-        WriteFile(hPipe, payload.data(), static_cast<DWORD>(payload.size()), &written, nullptr);
-        FlushFileBuffers(hPipe);
+        WriteAllOverlapped(hPipe, payload.data(), static_cast<DWORD>(payload.size()));
     }
-    LeaveCriticalSection(&_cs);
+    LeaveCriticalSection(&_writeCs);
 }
 
 DWORD WINAPI CPCProvider::PipeThreadProc(LPVOID param)
 {
+    HRESULT coHr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     auto* self = static_cast<CPCProvider*>(param);
     if (self) self->PipeLoop();
+    if (SUCCEEDED(coHr)) CoUninitialize();
     return 0;
 }
 
-bool CPCProvider::ReadExact(HANDLE hPipe, void* buf, DWORD len)
+bool CPCProvider::ReadExactOverlapped(HANDLE hPipe, void* buf, DWORD len, OVERLAPPED& ov, HANDLE hEvent)
 {
     BYTE* p = static_cast<BYTE*>(buf);
     DWORD total = 0;
     while (total < len && !_stopping)
     {
+        ResetEvent(hEvent);
+        ZeroMemory(&ov, sizeof(ov));
+        ov.hEvent = hEvent;
+
         DWORD got = 0;
-        if (!ReadFile(hPipe, p + total, len - total, &got, nullptr) || got == 0)
-            return false;
+        BOOL ok = ReadFile(hPipe, p + total, len - total, &got, &ov);
+        if (!ok)
+        {
+            DWORD err = GetLastError();
+            if (err != ERROR_IO_PENDING) return false;
+            HANDLE waits[2] = { _hStopEvent, hEvent };
+            DWORD wr = WaitForMultipleObjects(2, waits, FALSE, INFINITE);
+            if (wr != WAIT_OBJECT_0 + 1)
+            {
+                CancelIoEx(hPipe, &ov);
+                DWORD dummy = 0;
+                GetOverlappedResult(hPipe, &ov, &dummy, TRUE);
+                return false;
+            }
+            if (!GetOverlappedResult(hPipe, &ov, &got, FALSE)) return false;
+        }
+        if (got == 0) return false;
         total += got;
     }
     return total == len;
@@ -426,15 +668,25 @@ bool CPCProvider::ReadExact(HANDLE hPipe, void* buf, DWORD len)
 
 void CPCProvider::PipeLoop()
 {
+    HANDLE hReadEv = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!hReadEv) return;
+
     while (!_stopping)
     {
+        const char* reason = "";
+        if (IsDisabledOrUnconfigured(&reason))
+        {
+            CpLog("PipeLoop exiting: %s", reason);
+            break;
+        }
+
         HANDLE hPipe = CreateFileW(
             PCC_PIPE_NAME,
             GENERIC_READ | GENERIC_WRITE,
             0,
             nullptr,
             OPEN_EXISTING,
-            FILE_ATTRIBUTE_NORMAL,
+            FILE_FLAG_OVERLAPPED,
             nullptr);
 
         if (hPipe == INVALID_HANDLE_VALUE)
@@ -446,40 +698,46 @@ void CPCProvider::PipeLoop()
         DWORD mode = PIPE_READMODE_BYTE;
         SetNamedPipeHandleState(hPipe, &mode, nullptr, nullptr);
 
-        EnterCriticalSection(&_cs);
+        EnterCriticalSection(&_writeCs);
         _hActivePipe = hPipe;
-        LeaveCriticalSection(&_cs);
+        LeaveCriticalSection(&_writeCs);
 
-        // Announce presence & scenario to SYSTEM service
-        const char* hello = (_cpus == CPUS_UNLOCK_WORKSTATION) ? "HELLO|unlock\n" : "HELLO|logon\n";
-        DWORD wr = 0;
-        WriteFile(hPipe, hello, static_cast<DWORD>(strlen(hello)), &wr, nullptr);
-        FlushFileBuffers(hPipe);
+        const char* scen = ScenarioName(_cpus);
+        char hello[64] = { 0 };
+        int hlen = _snprintf_s(hello, sizeof(hello), _TRUNCATE, "HELLO|%s\n", scen);
+        if (hlen > 0) SendPipeResult(std::string(hello, hlen));
+        CpLog("Pipe connected (scenario=%s)", scen);
 
+        OVERLAPPED ov = {};
         while (!_stopping)
         {
             char magic[4] = { 0 };
-            if (!ReadExact(hPipe, magic, 4)) break;
+            if (!ReadExactOverlapped(hPipe, magic, 4, ov, hReadEv)) break;
 
             if (memcmp(magic, "PING", 4) == 0)
             {
-                const char* pong = "PONG\n";
-                WriteFile(hPipe, pong, 5, &wr, nullptr);
-                FlushFileBuffers(hPipe);
+                SendPipeResult("PONG\n");
                 continue;
             }
 
             if (memcmp(magic, "PCU1", 4) != 0)
+            {
+                CpLog("Pipe invalid frame magic");
                 break;
+            }
 
             DWORD domLen = 0, usrLen = 0, pwdLen = 0, tidLen = 0;
-            if (!ReadExact(hPipe, &domLen, 4)) break;
-            if (!ReadExact(hPipe, &usrLen, 4)) break;
-            if (!ReadExact(hPipe, &pwdLen, 4)) break;
-            if (!ReadExact(hPipe, &tidLen, 4)) break;
+            if (!ReadExactOverlapped(hPipe, &domLen, 4, ov, hReadEv)) break;
+            if (!ReadExactOverlapped(hPipe, &usrLen, 4, ov, hReadEv)) break;
+            if (!ReadExactOverlapped(hPipe, &pwdLen, 4, ov, hReadEv)) break;
+            if (!ReadExactOverlapped(hPipe, &tidLen, 4, ov, hReadEv)) break;
 
-            if (domLen > 512 || usrLen > 512 || pwdLen > 1024 || tidLen > 128 || (domLen % 2) != 0 || (usrLen % 2) != 0 || (pwdLen % 2) != 0)
+            if (domLen > 512 || usrLen > 512 || pwdLen > 1024 || tidLen > 128 ||
+                (domLen % 2) != 0 || (usrLen % 2) != 0 || (pwdLen % 2) != 0)
+            {
+                CpLog("Pipe invalid frame lengths");
                 break;
+            }
 
             std::vector<wchar_t> domBuf(domLen / 2 + 1, 0);
             std::vector<wchar_t> usrBuf(usrLen / 2 + 1, 0);
@@ -487,10 +745,10 @@ void CPCProvider::PipeLoop()
             std::vector<char> tidBuf(tidLen + 1, 0);
 
             bool ok = true;
-            if (domLen > 0) ok = ok && ReadExact(hPipe, domBuf.data(), domLen);
-            if (usrLen > 0) ok = ok && ReadExact(hPipe, usrBuf.data(), usrLen);
-            if (pwdLen > 0) ok = ok && ReadExact(hPipe, pwdBuf.data(), pwdLen);
-            if (tidLen > 0) ok = ok && ReadExact(hPipe, tidBuf.data(), tidLen);
+            if (domLen > 0) ok = ok && ReadExactOverlapped(hPipe, domBuf.data(), domLen, ov, hReadEv);
+            if (usrLen > 0) ok = ok && ReadExactOverlapped(hPipe, usrBuf.data(), usrLen, ov, hReadEv);
+            if (pwdLen > 0) ok = ok && ReadExactOverlapped(hPipe, pwdBuf.data(), pwdLen, ov, hReadEv);
+            if (tidLen > 0) ok = ok && ReadExactOverlapped(hPipe, tidBuf.data(), tidLen, ov, hReadEv);
 
             if (!ok)
             {
@@ -498,46 +756,50 @@ void CPCProvider::PipeLoop()
                 break;
             }
 
+            std::string tid(tidBuf.data(), tidLen);
             EnterCriticalSection(&_cs);
             ClearTicketLocked();
             _domain.assign(domBuf.data(), domLen / 2);
             _username.assign(usrBuf.data(), usrLen / 2);
             _password.assign(pwdBuf.data(), pwdLen / 2);
-            _ticketId.assign(tidBuf.data(), tidLen);
+            _ticketId = tid;
             _hasTicket = !_username.empty();
+            _ticketTickMs = GetTickCount64();
             _statusMsg = L"Phone unlock approved — signing in...";
             LeaveCriticalSection(&_cs);
 
             if (!pwdBuf.empty()) SecureZeroMemory(pwdBuf.data(), pwdBuf.size() * sizeof(wchar_t));
 
-            const char* ack = "ACK\n";
-            WriteFile(hPipe, ack, 4, &wr, nullptr);
-            FlushFileBuffers(hPipe);
+            char ack[160] = { 0 };
+            int alen = _snprintf_s(ack, sizeof(ack), _TRUNCATE, "ACK|%s\n", tid.c_str());
+            if (alen > 0) SendPipeResult(std::string(ack, alen));
+            CpLog("TicketReceived tid=%s scenario=%s", tid.c_str(), scen);
 
-            if (_pcpe && !_stopping)
-            {
-                _pcpe->CredentialsChanged(_upAdviseContext);
-            }
+            // Apartment-safe marshaled notification via IGlobalInterfaceTable (MTA -> LogonUI STA)
+            NotifyCredentialsChangedMarshaled();
         }
 
-        EnterCriticalSection(&_cs);
+        EnterCriticalSection(&_writeCs);
         if (_hActivePipe == hPipe) _hActivePipe = INVALID_HANDLE_VALUE;
-        LeaveCriticalSection(&_cs);
+        LeaveCriticalSection(&_writeCs);
         CloseHandle(hPipe);
+        CpLog("Pipe disconnected (scenario=%s)", scen);
 
         if (_stopping) break;
         if (WaitForSingleObject(_hStopEvent, 900) == WAIT_OBJECT_0) break;
     }
+
+    CloseHandle(hReadEv);
 }
 
 // ============================================================
-// CPCCredential
+// CPCCredential (COM Apartment-Safe)
 // ============================================================
 
 CPCCredential::CPCCredential(CPCProvider* pProvider)
     : _cRef(1),
       _pProvider(pProvider),
-      _pEvents(nullptr)
+      _dwEventsCookie(0)
 {
     InitializeCriticalSection(&_cs);
     if (_pProvider) _pProvider->AddRef();
@@ -552,6 +814,17 @@ CPCCredential::~CPCCredential()
         _pProvider = nullptr;
     }
     DeleteCriticalSection(&_cs);
+}
+
+void CPCCredential::RevokeEventsCookieLocked()
+{
+    DWORD cookie = _dwEventsCookie;
+    _dwEventsCookie = 0;
+    if (cookie != 0 && _pProvider)
+    {
+        IGlobalInterfaceTable* pGIT = _pProvider->GetGIT();
+        if (pGIT) pGIT->RevokeInterfaceFromGlobal(cookie);
+    }
 }
 
 IFACEMETHODIMP_(ULONG) CPCCredential::AddRef()
@@ -582,9 +855,19 @@ IFACEMETHODIMP CPCCredential::QueryInterface(REFIID riid, void** ppv)
 IFACEMETHODIMP CPCCredential::Advise(ICredentialProviderCredentialEvents* pcpce)
 {
     EnterCriticalSection(&_cs);
-    if (_pEvents) _pEvents->Release();
-    _pEvents = pcpce;
-    if (_pEvents) _pEvents->AddRef();
+    RevokeEventsCookieLocked();
+    if (pcpce && _pProvider)
+    {
+        IGlobalInterfaceTable* pGIT = _pProvider->GetGIT();
+        if (pGIT)
+        {
+            DWORD cookie = 0;
+            if (SUCCEEDED(pGIT->RegisterInterfaceInGlobal(pcpce, IID_ICredentialProviderCredentialEvents, &cookie)))
+            {
+                _dwEventsCookie = cookie;
+            }
+        }
+    }
     LeaveCriticalSection(&_cs);
     return S_OK;
 }
@@ -592,26 +875,27 @@ IFACEMETHODIMP CPCCredential::Advise(ICredentialProviderCredentialEvents* pcpce)
 IFACEMETHODIMP CPCCredential::UnAdvise()
 {
     EnterCriticalSection(&_cs);
-    if (_pEvents)
-    {
-        _pEvents->Release();
-        _pEvents = nullptr;
-    }
+    RevokeEventsCookieLocked();
     LeaveCriticalSection(&_cs);
     return S_OK;
 }
 
 void CPCCredential::RefreshStatusField()
 {
-    EnterCriticalSection(&_cs);
-    ICredentialProviderCredentialEvents* pEv = _pEvents;
-    if (pEv) pEv->AddRef();
-    LeaveCriticalSection(&_cs);
+    if (!_pProvider) return;
+    IGlobalInterfaceTable* pGIT = _pProvider->GetGIT();
+    if (!pGIT) return;
 
-    if (pEv)
+    EnterCriticalSection(&_cs);
+    DWORD cookie = _dwEventsCookie;
+    LeaveCriticalSection(&_cs);
+    if (cookie == 0) return;
+
+    ICredentialProviderCredentialEvents* pEv = nullptr;
+    if (SUCCEEDED(pGIT->GetInterfaceFromGlobal(cookie, IID_PPV_ARGS(&pEv))) && pEv)
     {
         std::wstring msg;
-        if (_pProvider) _pProvider->GetStatusMessage(msg);
+        _pProvider->GetStatusMessage(msg);
         pEv->SetFieldString(this, PFI_STATUS, msg.c_str());
         pEv->Release();
     }
@@ -619,8 +903,9 @@ void CPCCredential::RefreshStatusField()
 
 IFACEMETHODIMP CPCCredential::SetSelected(BOOL* pbAutoLogon)
 {
-    if (pbAutoLogon)
-        *pbAutoLogon = (_pProvider && _pProvider->HasPendingTicket()) ? TRUE : FALSE;
+    bool autoLogon = (_pProvider && _pProvider->HasPendingTicket());
+    if (pbAutoLogon) *pbAutoLogon = autoLogon ? TRUE : FALSE;
+    CpLog("SetSelected(autoLogon=%d)", autoLogon ? 1 : 0);
     return S_OK;
 }
 
@@ -659,7 +944,6 @@ IFACEMETHODIMP CPCCredential::GetBitmapValue(DWORD dwFieldID, HBITMAP* phbmp)
     *phbmp = nullptr;
     if (dwFieldID != PFI_TILEIMAGE) return E_INVALIDARG;
 
-    // Clean 128x128 gradient emblem (rendered natively with zero external image assets)
     HDC hdcScreen = GetDC(nullptr);
     if (!hdcScreen) return E_FAIL;
 
@@ -681,7 +965,6 @@ IFACEMETHODIMP CPCCredential::GetBitmapValue(DWORD dwFieldID, HBITMAP* phbmp)
     {
         for (int x = 0; x < 128; ++x)
         {
-            // Deep obsidian blue-emerald radial background
             double dx = (x - 63.5) / 64.0;
             double dy = (y - 63.5) / 64.0;
             double r = dx * dx + dy * dy;
@@ -690,8 +973,7 @@ IFACEMETHODIMP CPCCredential::GetBitmapValue(DWORD dwFieldID, HBITMAP* phbmp)
             int green = static_cast<int>(40 + (1.0 - rc) * 110);
             int red = static_cast<int>(18 + (1.0 - rc) * 35);
 
-            // Minimal crisp lock shackle + body silhouette
-            int sy = 127 - y; // top-down
+            int sy = 127 - y;
             bool inBody = (x >= 40 && x <= 88 && sy >= 56 && sy <= 94);
             bool inHole = (x >= 59 && x <= 69 && sy >= 68 && sy <= 82);
             double sdx = x - 64.0;
@@ -746,6 +1028,7 @@ IFACEMETHODIMP CPCCredential::GetSerialization(
             if (ppwszOptionalStatusText)
                 AllocCoTaskStr(L"Open PC Controller on your phone and tap Unlock.", ppwszOptionalStatusText);
             if (pcpsiOptionalStatusIcon) *pcpsiOptionalStatusIcon = CPSI_WARNING;
+            CpLog("GetSerialization: no fresh ticket");
             return S_OK;
         }
 
@@ -754,10 +1037,11 @@ IFACEMETHODIMP CPCCredential::GetSerialization(
         if (FAILED(hr))
         {
             WipeWString(pass);
-            _pProvider->SendPipeResult("RESULT|-1|-1|lsa_lookup_failed");
+            _pProvider->SendPipeResult(std::string("RESULT|-1|-1|") + ticketId + "|lsa_lookup_failed");
             if (ppwszOptionalStatusText)
                 AllocCoTaskStr(L"Negotiate auth package unavailable.", ppwszOptionalStatusText);
             if (pcpsiOptionalStatusIcon) *pcpsiOptionalStatusIcon = CPSI_ERROR;
+            CpLog("GetSerialization(%s): LSA lookup failed hr=0x%08lX", ticketId.c_str(), static_cast<unsigned long>(hr));
             return hr;
         }
 
@@ -769,9 +1053,14 @@ IFACEMETHODIMP CPCCredential::GetSerialization(
 
         if (FAILED(hr) || !buf)
         {
-            _pProvider->SendPipeResult("RESULT|-1|-1|pack_failed");
+            _pProvider->SendPipeResult(std::string("RESULT|-1|-1|") + ticketId + "|pack_failed");
+            CpLog("GetSerialization(%s): PackKerbUnlockLogon failed hr=0x%08lX", ticketId.c_str(), static_cast<unsigned long>(hr));
             return FAILED(hr) ? hr : E_FAIL;
         }
+
+        EnterCriticalSection(&_cs);
+        _lastTicketId = ticketId;
+        LeaveCriticalSection(&_cs);
 
         pcpcs->ulAuthenticationPackage = authPkg;
         pcpcs->clsidCredentialProvider = CLSID_PCControllerCredProvider;
@@ -780,6 +1069,8 @@ IFACEMETHODIMP CPCCredential::GetSerialization(
 
         *pcpgsr = CPGSR_RETURN_CREDENTIAL_FINISHED;
         _pProvider->SendPipeResult(std::string("SUBMITTED|") + ticketId);
+        CpLog("GetSerialization(%s): SUBMITTED (scenario=%s, bytes=%lu)",
+            ticketId.c_str(), isUnlock ? "unlock" : "logon", cbBuf);
         return S_OK;
     }
     catch (...)
@@ -797,15 +1088,24 @@ IFACEMETHODIMP CPCCredential::ReportResult(
     if (ppwszOptionalStatusText) *ppwszOptionalStatusText = nullptr;
     if (pcpsiOptionalStatusIcon) *pcpsiOptionalStatusIcon = CPSI_NONE;
 
-    char line[128] = { 0 };
-    _snprintf_s(line, sizeof(line), _TRUNCATE, "RESULT|%ld|%ld", static_cast<long>(ntsStatus), static_cast<long>(ntsSubstatus));
+    std::string tid;
+    EnterCriticalSection(&_cs);
+    tid = _lastTicketId;
+    _lastTicketId.clear();
+    LeaveCriticalSection(&_cs);
+
+    char line[160] = { 0 };
+    _snprintf_s(line, sizeof(line), _TRUNCATE, "RESULT|%ld|%ld|%s",
+        static_cast<long>(ntsStatus), static_cast<long>(ntsSubstatus), tid.c_str());
     if (_pProvider) _pProvider->SendPipeResult(line);
+    CpLog("ReportResult tid=%s status=0x%08lX substatus=0x%08lX",
+        tid.c_str(), static_cast<unsigned long>(ntsStatus), static_cast<unsigned long>(ntsSubstatus));
 
     if (ntsStatus != 0)
     {
         if (_pProvider) _pProvider->SetStatusMessage(L"Unlock failed — check saved Windows password");
         if (ppwszOptionalStatusText)
-            AllocCoTaskStr(L"Phone unlock failed. Update saved password in PC Controller Settings or use your normal PIN/Password.", ppwszOptionalStatusText);
+            AllocCoTaskStr(L"Phone unlock failed. Use your normal PIN/Password or update Remote Unlock Setup.", ppwszOptionalStatusText);
         if (pcpsiOptionalStatusIcon) *pcpsiOptionalStatusIcon = CPSI_ERROR;
     }
     else
@@ -871,7 +1171,17 @@ BOOL APIENTRY DllMain(HINSTANCE hInstance, DWORD dwReason, LPVOID)
     if (dwReason == DLL_PROCESS_ATTACH)
     {
         g_hInst = hInstance;
+        InitializeCriticalSection(&g_logCs);
+        g_logCsInit = true;
         DisableThreadLibraryCalls(hInstance);
+    }
+    else if (dwReason == DLL_PROCESS_DETACH)
+    {
+        if (g_logCsInit)
+        {
+            g_logCsInit = false;
+            DeleteCriticalSection(&g_logCs);
+        }
     }
     return TRUE;
 }

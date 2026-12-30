@@ -150,12 +150,124 @@ namespace PCControllerApp
                     if (k != null)
                     {
                         object v = k.GetValue("DisableCredentialProvider");
-                        return v != null && Convert.ToInt32(v) != 0;
+                        if (v == null) return true; // fail-closed opt-in default
+                        return Convert.ToInt32(v) != 0;
                     }
                 }
             }
             catch { }
-            return false;
+            return true;
+        }
+
+        public static string GetCredProviderDllPath()
+        {
+            try
+            {
+                using (RegistryKey k = Registry.LocalMachine.OpenSubKey(RegistryKeyPath, false))
+                {
+                    if (k != null)
+                    {
+                        object dir = k.GetValue("InstallDir");
+                        if (dir != null)
+                        {
+                            string p = Path.Combine(dir.ToString(), "PCControllerCredProvider.dll");
+                            if (File.Exists(p)) return p;
+                        }
+                    }
+                }
+            }
+            catch { }
+            string fallback = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "PCControllerCredProvider.dll");
+            return File.Exists(fallback) ? fallback : "";
+        }
+
+        public static bool SetCredentialProviderDisabled(bool disabled)
+        {
+            try
+            {
+                using (RegistryKey k = Registry.LocalMachine.CreateSubKey(RegistryKeyPath))
+                {
+                    if (k != null)
+                    {
+                        k.SetValue("DisableCredentialProvider", disabled ? 1 : 0, RegistryValueKind.DWord);
+                    }
+                }
+                return true;
+            }
+            catch { return false; }
+        }
+
+        public static bool EnableRemoteUnlock(out string error)
+        {
+            error = "";
+            string dllPath = GetCredProviderDllPath();
+            if (string.IsNullOrEmpty(dllPath) || !File.Exists(dllPath))
+            {
+                error = "PCControllerCredProvider.dll not found in install folder.";
+                return false;
+            }
+            if (!File.Exists(UnlockVaultFile))
+            {
+                error = "Verify and save your Microsoft/Windows password first.";
+                return false;
+            }
+            try
+            {
+                // Register COM CLSID (64-bit view)
+                using (RegistryKey hklm64 = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64))
+                {
+                    using (RegistryKey clsidKey = hklm64.CreateSubKey(@"SOFTWARE\Classes\CLSID\" + CredProviderClsid))
+                    {
+                        clsidKey.SetValue(null, "PC Controller Phone Unlock", RegistryValueKind.String);
+                        using (RegistryKey inproc = clsidKey.CreateSubKey("InprocServer32"))
+                        {
+                            inproc.SetValue(null, dllPath, RegistryValueKind.String);
+                            inproc.SetValue("ThreadingModel", "Apartment", RegistryValueKind.String);
+                        }
+                    }
+                    using (RegistryKey cpKey = hklm64.CreateSubKey(@"SOFTWARE\Microsoft\Windows\CurrentVersion\Authentication\Credential Providers\" + CredProviderClsid))
+                    {
+                        cpKey.SetValue(null, "PC Controller Phone Unlock", RegistryValueKind.String);
+                    }
+                    using (RegistryKey appKey = hklm64.CreateSubKey(RegistryKeyPath))
+                    {
+                        appKey.SetValue("DisableCredentialProvider", 0, RegistryValueKind.DWord);
+                    }
+                }
+                UnlockPipeServer.ResetFailureCounter();
+                AppLogger.Info("Unlock", "Remote Unlock Credential Provider ENABLED (opt-in after verified vault).");
+                return true;
+            }
+            catch (Exception ex)
+            {
+                error = "Failed to enable Credential Provider: " + ex.Message;
+                return false;
+            }
+        }
+
+        public static bool DisableRemoteUnlock(bool unregisterKey)
+        {
+            try
+            {
+                using (RegistryKey hklm64 = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64))
+                {
+                    using (RegistryKey appKey = hklm64.CreateSubKey(RegistryKeyPath))
+                    {
+                        appKey.SetValue("DisableCredentialProvider", 1, RegistryValueKind.DWord);
+                    }
+                    if (unregisterKey)
+                    {
+                        try
+                        {
+                            hklm64.DeleteSubKeyTree(@"SOFTWARE\Microsoft\Windows\CurrentVersion\Authentication\Credential Providers\" + CredProviderClsid, false);
+                        }
+                        catch { }
+                    }
+                }
+                AppLogger.Info("Unlock", "Remote Unlock Credential Provider DISABLED (unregister=" + unregisterKey + ").");
+                return true;
+            }
+            catch { return false; }
         }
 
         public static void MigrateUserDataIfNeeded()
@@ -492,53 +604,151 @@ namespace PCControllerApp
 
     internal static class UnlockPipeServer
     {
-        private static readonly object StateLock = new object();
+        private sealed class PipeClient
+        {
+            public readonly NamedPipeServerStream Pipe;
+            public readonly object WriteLock = new object();
+            public volatile string Scenario = "";
+            public DateTime LastSeenUtc = DateTime.UtcNow;
+            public volatile bool Closed = false;
+
+            public PipeClient(NamedPipeServerStream pipe)
+            {
+                Pipe = pipe;
+            }
+
+            public bool WriteBytes(byte[] data)
+            {
+                lock (WriteLock)
+                {
+                    if (Closed || !Pipe.IsConnected) return false;
+                    try
+                    {
+                        Pipe.Write(data, 0, data.Length);
+                        Pipe.Flush();
+                        return true;
+                    }
+                    catch
+                    {
+                        return false;
+                    }
+                }
+            }
+
+            public void SafeClose()
+            {
+                lock (WriteLock)
+                {
+                    if (Closed) return;
+                    Closed = true;
+                    try { Pipe.Dispose(); } catch { }
+                }
+            }
+        }
+
+        private static readonly object ClientsLock = new object();
+        private static readonly List<PipeClient> Clients = new List<PipeClient>();
         private static readonly object NonceLock = new object();
         private static readonly Dictionary<string, DateTime> Nonces = new Dictionary<string, DateTime>();
         private static readonly List<DateTime> FailedAttempts = new List<DateTime>();
+        private static int _consecutiveAuthFailures = 0;
         private static volatile bool _running = false;
-        private static NamedPipeServerStream _activePipe = null;
-        private static StreamWriter _activeWriter = null;
-        private static readonly object PipeWriteLock = new object();
+        private static volatile bool _stopping = false;
         private static int _unlockInFlight = 0;
-        private static volatile string _providerScenario = "";
-        private static DateTime _lastProviderPingUtc = DateTime.MinValue;
-        private static ManualResetEvent _providerConnectedEv = new ManualResetEvent(false);
-        private static ManualResetEvent _resultEv = new ManualResetEvent(false);
+        private static readonly ManualResetEvent _providerConnectedEv = new ManualResetEvent(false);
+        private static readonly ManualResetEvent _ackEv = new ManualResetEvent(false);
+        private static readonly ManualResetEvent _submittedEv = new ManualResetEvent(false);
+        private static readonly ManualResetEvent _resultEv = new ManualResetEvent(false);
+        private static readonly object FeedbackLock = new object();
+        private static string _activeTicketId = "";
         private static string _lastResultLine = "";
+        private static Thread _acceptThread = null;
+
+        public static void ResetFailureCounter()
+        {
+            Interlocked.Exchange(ref _consecutiveAuthFailures, 0);
+        }
 
         public static bool IsProviderConnected
         {
             get
             {
-                lock (PipeWriteLock)
+                lock (ClientsLock)
                 {
-                    return _activePipe != null && _activePipe.IsConnected;
+                    for (int i = Clients.Count - 1; i >= 0; i--)
+                    {
+                        if (Clients[i].Closed || !Clients[i].Pipe.IsConnected) Clients.RemoveAt(i);
+                    }
+                    return Clients.Count > 0;
                 }
             }
         }
 
-        public static string ProviderScenario { get { return _providerScenario ?? ""; } }
+        public static string ProviderScenario
+        {
+            get
+            {
+                PipeClient best = PickBestClient();
+                return best != null ? (best.Scenario ?? "") : "";
+            }
+        }
+
+        private static PipeClient PickBestClient()
+        {
+            lock (ClientsLock)
+            {
+                for (int i = Clients.Count - 1; i >= 0; i--)
+                {
+                    if (Clients[i].Closed || !Clients[i].Pipe.IsConnected) Clients.RemoveAt(i);
+                }
+                if (Clients.Count == 0) return null;
+                PipeClient best = null;
+                foreach (PipeClient c in Clients)
+                {
+                    if (string.Equals(c.Scenario, "unlock", StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (best == null || !string.Equals(best.Scenario, "unlock", StringComparison.OrdinalIgnoreCase) || c.LastSeenUtc > best.LastSeenUtc)
+                            best = c;
+                    }
+                    else if (best == null || (!string.Equals(best.Scenario, "unlock", StringComparison.OrdinalIgnoreCase) && c.LastSeenUtc > best.LastSeenUtc))
+                    {
+                        best = c;
+                    }
+                }
+                return best;
+            }
+        }
 
         public static void Start()
         {
             if (_running) return;
             _running = true;
-            Thread t = new Thread(AcceptLoop);
-            t.IsBackground = true;
-            t.Name = "UnlockPipeServer";
-            t.Start();
-            AppLogger.Info("Unlock", "SYSTEM-only unlock broker pipe started (\\\\.\\pipe\\" + MachinePaths.UnlockPipeName + ").");
+            _stopping = false;
+            _acceptThread = new Thread(AcceptLoop);
+            _acceptThread.IsBackground = true;
+            _acceptThread.Name = "UnlockPipeServer";
+            _acceptThread.Start();
+            AppLogger.Info("Unlock", "Multi-instance SYSTEM-only unlock broker pipe started (\\\\.\\pipe\\" + MachinePaths.UnlockPipeName + ").");
         }
 
         public static void Stop()
         {
+            _stopping = true;
             _running = false;
-            lock (PipeWriteLock)
+            try { _providerConnectedEv.Set(); } catch { }
+            try { _ackEv.Set(); } catch { }
+            try { _submittedEv.Set(); } catch { }
+            try { _resultEv.Set(); } catch { }
+
+            List<PipeClient> toClose;
+            lock (ClientsLock)
             {
-                try { if (_activePipe != null) _activePipe.Dispose(); } catch { }
-                _activePipe = null;
-                _activeWriter = null;
+                toClose = new List<PipeClient>(Clients);
+                Clients.Clear();
+            }
+            for (int i = 0; i < toClose.Count; i++)
+            {
+                toClose[i].SafeClose();
             }
         }
 
@@ -554,7 +764,7 @@ namespace PCControllerApp
 
         private static void AcceptLoop()
         {
-            while (_running)
+            while (_running && !_stopping)
             {
                 NamedPipeServerStream pipe = null;
                 try
@@ -563,74 +773,109 @@ namespace PCControllerApp
                     pipe = new NamedPipeServerStream(
                         MachinePaths.UnlockPipeName,
                         PipeDirection.InOut,
-                        2,
+                        4,
                         PipeTransmissionMode.Byte,
                         PipeOptions.Asynchronous,
                         4096,
                         4096,
                         ps);
 
-                    pipe.WaitForConnection();
-                    if (!_running) { pipe.Dispose(); break; }
-
-                    StreamWriter sw = new StreamWriter(pipe, Encoding.ASCII) { AutoFlush = true };
-                    lock (PipeWriteLock)
+                    IAsyncResult ar = pipe.BeginWaitForConnection(null, null);
+                    while (_running && !_stopping && !ar.AsyncWaitHandle.WaitOne(400)) { }
+                    if (!_running || _stopping)
                     {
-                        _activePipe = pipe;
-                        _activeWriter = sw;
+                        try { pipe.Dispose(); } catch { }
+                        break;
                     }
-                    _lastProviderPingUtc = DateTime.UtcNow;
-                    AppLogger.Info("Unlock", "LogonUI Credential Provider connected.");
+                    pipe.EndWaitForConnection(ar);
 
-                    using (StreamReader sr = new StreamReader(pipe, Encoding.UTF8))
+                    PipeClient client = new PipeClient(pipe);
+                    lock (ClientsLock)
                     {
-                        while (_running && pipe.IsConnected)
-                        {
-                            string line = sr.ReadLine();
-                            if (line == null) break;
-                            HandleProviderLine(line.Trim());
-                        }
+                        Clients.Add(client);
                     }
+                    AppLogger.Info("Unlock", "LogonUI Credential Provider pipe connected (active=" + Clients.Count + ").");
+
+                    Thread reader = new Thread(delegate() { ClientReadLoop(client); });
+                    reader.IsBackground = true;
+                    reader.Name = "UnlockPipeClient";
+                    reader.Start();
                 }
                 catch
                 {
-                    if (!_running) break;
-                    Thread.Sleep(400);
-                }
-                finally
-                {
-                    lock (PipeWriteLock)
-                    {
-                        if (object.ReferenceEquals(_activePipe, pipe))
-                        {
-                            _activePipe = null;
-                            _activeWriter = null;
-                            _providerScenario = "";
-                            _providerConnectedEv.Reset();
-                        }
-                    }
                     try { if (pipe != null) pipe.Dispose(); } catch { }
+                    if (!_running || _stopping) break;
+                    Thread.Sleep(350);
                 }
             }
         }
 
-        private static void HandleProviderLine(string line)
+        private static void ClientReadLoop(PipeClient client)
         {
-            if (string.IsNullOrEmpty(line)) return;
-            _lastProviderPingUtc = DateTime.UtcNow;
+            byte[] buf = new byte[512];
+            StringBuilder lineBuf = new StringBuilder(256);
+            try
+            {
+                while (_running && !_stopping && !client.Closed && client.Pipe.IsConnected)
+                {
+                    int got = client.Pipe.Read(buf, 0, buf.Length);
+                    if (got <= 0) break;
+                    client.LastSeenUtc = DateTime.UtcNow;
+                    for (int i = 0; i < got; i++)
+                    {
+                        byte b = buf[i];
+                        if (b == (byte)'\n')
+                        {
+                            string line = lineBuf.ToString().Trim();
+                            lineBuf.Length = 0;
+                            if (!string.IsNullOrEmpty(line)) HandleProviderLine(client, line);
+                        }
+                        else if (b != (byte)'\r' && lineBuf.Length < 512)
+                        {
+                            lineBuf.Append((char)b);
+                        }
+                    }
+                }
+            }
+            catch { }
+            finally
+            {
+                lock (ClientsLock)
+                {
+                    Clients.Remove(client);
+                    if (Clients.Count == 0) _providerConnectedEv.Reset();
+                }
+                client.SafeClose();
+                AppLogger.Info("Unlock", "LogonUI Credential Provider pipe closed (scenario=" + (client.Scenario ?? "") + ").");
+            }
+        }
+
+        private static void HandleProviderLine(PipeClient client, string line)
+        {
             if (line.StartsWith("HELLO|"))
             {
-                _providerScenario = line.Substring(6).Trim();
+                client.Scenario = line.Substring(6).Trim();
                 _providerConnectedEv.Set();
-                AppLogger.Info("Unlock", "Credential Provider ready (scenario=" + _providerScenario + ")");
+                AppLogger.Info("Unlock", "Credential Provider ready (scenario=" + client.Scenario + ")");
             }
-            else if (line == "ACK" || line.StartsWith("SUBMITTED|") || line.StartsWith("RESULT|"))
+            else if (line.StartsWith("ACK"))
             {
-                _lastResultLine = line;
-                if (line.StartsWith("RESULT|") || line.StartsWith("SUBMITTED|"))
+                AppLogger.Info("Unlock", "Provider feedback: " + line);
+                _ackEv.Set();
+            }
+            else if (line.StartsWith("SUBMITTED|"))
+            {
+                AppLogger.Info("Unlock", "Provider feedback: " + line);
+                lock (FeedbackLock)
                 {
-                    AppLogger.Info("Unlock", "Provider feedback: " + line);
+                    if (string.IsNullOrEmpty(_activeTicketId) || line.EndsWith("|" + _activeTicketId))
+                        _submittedEv.Set();
                 }
+            }
+            else if (line.StartsWith("RESULT|"))
+            {
+                AppLogger.Info("Unlock", "Provider feedback: " + line);
+                lock (FeedbackLock) { _lastResultLine = line; }
                 _resultEv.Set();
             }
         }
@@ -850,95 +1095,122 @@ namespace PCControllerApp
                 byte[] usrBytes = Encoding.Unicode.GetBytes(username ?? "");
                 byte[] tidBytes = Encoding.UTF8.GetBytes(ticketId);
 
-                _lastResultLine = "";
-                _resultEv.Reset();
-
-                lock (PipeWriteLock)
+                PipeClient target = PickBestClient();
+                if (target == null)
                 {
-                    if (_activePipe == null || !_activePipe.IsConnected)
-                    {
-                        r["status"] = "error"; r["unlocked"] = false;
-                        r["message"] = "Credential Provider pipe disconnected.";
-                        return r;
-                    }
-                    using (MemoryStream ms = new MemoryStream())
-                    {
-                        byte[] magic = Encoding.ASCII.GetBytes("PCU1");
-                        ms.Write(magic, 0, 4);
-                        byte[] l1 = BitConverter.GetBytes(domBytes.Length);
-                        byte[] l2 = BitConverter.GetBytes(usrBytes.Length);
-                        byte[] l3 = BitConverter.GetBytes(pwdBytes.Length);
-                        byte[] l4 = BitConverter.GetBytes(tidBytes.Length);
-                        ms.Write(l1, 0, 4);
-                        ms.Write(l2, 0, 4);
-                        ms.Write(l3, 0, 4);
-                        ms.Write(l4, 0, 4);
-                        ms.Write(domBytes, 0, domBytes.Length);
-                        ms.Write(usrBytes, 0, usrBytes.Length);
-                        ms.Write(pwdBytes, 0, pwdBytes.Length);
-                        ms.Write(tidBytes, 0, tidBytes.Length);
-                        byte[] frame = ms.ToArray();
-                        _activePipe.Write(frame, 0, frame.Length);
-                        _activePipe.Flush();
-                        Array.Clear(frame, 0, frame.Length);
-                    }
+                    r["status"] = "error"; r["unlocked"] = false;
+                    r["message"] = "Credential Provider pipe disconnected.";
+                    return r;
                 }
 
-                AppLogger.Info("Unlock", "Dispatched one-time unlock ticket " + ticketId + " for " + domain + "\\" + username);
+                lock (FeedbackLock)
+                {
+                    _activeTicketId = ticketId;
+                    _lastResultLine = "";
+                }
+                _ackEv.Reset();
+                _submittedEv.Reset();
+                _resultEv.Reset();
 
-                // Dismiss Windows 11 Lock Screen clock curtain so LogonUI immediately calls GetSerialization()
+                byte[] frame;
+                using (MemoryStream ms = new MemoryStream())
+                {
+                    byte[] magic = Encoding.ASCII.GetBytes("PCU1");
+                    ms.Write(magic, 0, 4);
+                    ms.Write(BitConverter.GetBytes(domBytes.Length), 0, 4);
+                    ms.Write(BitConverter.GetBytes(usrBytes.Length), 0, 4);
+                    ms.Write(BitConverter.GetBytes(pwdBytes.Length), 0, 4);
+                    ms.Write(BitConverter.GetBytes(tidBytes.Length), 0, 4);
+                    ms.Write(domBytes, 0, domBytes.Length);
+                    ms.Write(usrBytes, 0, usrBytes.Length);
+                    ms.Write(pwdBytes, 0, pwdBytes.Length);
+                    ms.Write(tidBytes, 0, tidBytes.Length);
+                    frame = ms.ToArray();
+                }
+
+                bool sent = target.WriteBytes(frame);
+                Array.Clear(frame, 0, frame.Length);
+                if (!sent)
+                {
+                    r["status"] = "error"; r["unlocked"] = false;
+                    r["message"] = "Failed to send unlock ticket to LogonUI pipe.";
+                    return r;
+                }
+
+                AppLogger.Info("Unlock", "Dispatched one-time unlock ticket " + ticketId + " to scenario=" + target.Scenario + " for " + domain + "\\" + username);
+
+                // Smart curtain dismiss: wait for ACK first, then only if SUBMITTED hasn't fired within 700ms send ONE Space pulse
                 ThreadPool.QueueUserWorkItem(delegate
                 {
                     try
                     {
-                        Thread.Sleep(220);
-                        if (SessionStateHelper.IsLockedOrSignIn())
+                        if (_ackEv.WaitOne(1500))
                         {
-                            WinlogonHelper.DismissLockCurtainPulse();
+                            if (!_submittedEv.WaitOne(700) && SessionStateHelper.IsLockedOrSignIn())
+                            {
+                                AppLogger.Info("Unlock", "Lock curtain still covering LogonUI — sending single dismiss pulse for ticket " + ticketId);
+                                WinlogonHelper.DismissLockCurtainPulse();
+                            }
                         }
                     }
                     catch { }
                 });
 
                 // Wait for unlock transition (LogonUI may disconnect right as session unlocks!)
-                DateTime deadline = DateTime.UtcNow.AddSeconds(10);
+                DateTime deadline = DateTime.UtcNow.AddSeconds(12);
                 while (DateTime.UtcNow < deadline)
                 {
                     string st = SessionStateHelper.GetSessionLockState();
                     if (st == "unlocked")
                     {
+                        ResetFailureCounter();
                         r["status"] = "success";
                         r["unlocked"] = true;
                         r["message"] = "PC unlocked remotely from phone!";
                         AppLogger.Info("Unlock", "PC unlocked successfully (ticket " + ticketId + ").");
                         return r;
                     }
-                    if (!string.IsNullOrEmpty(_lastResultLine) && _lastResultLine.StartsWith("RESULT|"))
+                    string resLine;
+                    lock (FeedbackLock) { resLine = _lastResultLine; }
+                    if (!string.IsNullOrEmpty(resLine) && resLine.StartsWith("RESULT|"))
                     {
-                        string[] parts = _lastResultLine.Split('|');
+                        string[] parts = resLine.Split('|');
                         long ntStatus = -1;
+                        long ntSub = 0;
                         if (parts.Length >= 2) long.TryParse(parts[1], out ntStatus);
+                        if (parts.Length >= 3) long.TryParse(parts[2], out ntSub);
                         if (ntStatus == 0)
                         {
+                            ResetFailureCounter();
                             r["status"] = "success"; r["unlocked"] = true;
                             r["message"] = "PC unlocked remotely from phone!";
                             return r;
                         }
                         RecordFailedAttempt();
+                        int strikes = Interlocked.Increment(ref _consecutiveAuthFailures);
+                        if (strikes >= 3)
+                        {
+                            MachinePaths.DisableRemoteUnlock(false);
+                            r["status"] = "error"; r["unlocked"] = false;
+                            r["message"] = "Auto-paused Remote Unlock after 3 rejected attempts (NTSTATUS=" + ntStatus + ") to protect your Windows account from lockout. Re-verify your Microsoft password in Remote Unlock Setup.";
+                            AppLogger.Info("Unlock", "CIRCUIT BREAKER: Auto-disabled Remote Unlock after 3 failed auth results.");
+                            return r;
+                        }
                         r["status"] = "error"; r["unlocked"] = false;
-                        r["message"] = "Windows rejected unlock credentials (NTSTATUS=" + ntStatus + "). Update saved password in PC Controller Settings.";
+                        r["message"] = string.Format("Windows rejected unlock credentials (NTSTATUS={0}, Sub={1}, strike {2}/3). Check your Microsoft password.", ntStatus, ntSub, strikes);
                         return r;
                     }
-                    Thread.Sleep(180);
+                    Thread.Sleep(160);
                 }
 
                 string finalState = SessionStateHelper.GetSessionLockState();
                 bool okFinal = finalState == "unlocked";
+                if (okFinal) ResetFailureCounter();
                 r["status"] = okFinal ? "success" : "warning";
                 r["unlocked"] = okFinal;
                 r["message"] = okFinal
                     ? "PC unlocked remotely from phone!"
-                    : "Unlock ticket delivered to Lock Screen — waiting for Windows sign-in.";
+                    : "Unlock ticket delivered to Lock Screen — check credprov.log if it did not complete.";
                 return r;
             }
             catch (Exception ex)

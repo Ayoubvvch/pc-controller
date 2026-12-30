@@ -446,18 +446,22 @@ namespace PCControllerApp
                 return rc;
             }
 
+            private bool _disposed = false;
+
             public void Dispose()
             {
+                if (_disposed) return;
+                _disposed = true;
                 if (_registered)
                 {
                     _registered = false;
                     try { WSASetServiceW(ref _qs, RNRSERVICE_DELETE, 0); } catch { }
                 }
-                if (_namePtr != IntPtr.Zero) Marshal.FreeHGlobal(_namePtr);
-                if (_commentPtr != IntPtr.Zero) Marshal.FreeHGlobal(_commentPtr);
-                if (_uuidPtr != IntPtr.Zero) Marshal.FreeHGlobal(_uuidPtr);
-                if (_csAddrPtr != IntPtr.Zero) Marshal.FreeHGlobal(_csAddrPtr);
-                if (_sockAddrPtr != IntPtr.Zero) Marshal.FreeHGlobal(_sockAddrPtr);
+                if (_namePtr != IntPtr.Zero) { Marshal.FreeHGlobal(_namePtr); _namePtr = IntPtr.Zero; }
+                if (_commentPtr != IntPtr.Zero) { Marshal.FreeHGlobal(_commentPtr); _commentPtr = IntPtr.Zero; }
+                if (_uuidPtr != IntPtr.Zero) { Marshal.FreeHGlobal(_uuidPtr); _uuidPtr = IntPtr.Zero; }
+                if (_csAddrPtr != IntPtr.Zero) { Marshal.FreeHGlobal(_csAddrPtr); _csAddrPtr = IntPtr.Zero; }
+                if (_sockAddrPtr != IntPtr.Zero) { Marshal.FreeHGlobal(_sockAddrPtr); _sockAddrPtr = IntPtr.Zero; }
             }
         }
 
