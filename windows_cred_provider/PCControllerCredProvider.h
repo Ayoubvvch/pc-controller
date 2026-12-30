@@ -43,10 +43,16 @@ static const FIELD_STATE_PAIR s_rgFieldStatePairs[PFI_NUM_FIELDS] =
     { CPFS_DISPLAY_IN_SELECTED_TILE, CPFIS_NONE }
 };
 
+// Official Microsoft Credential Provider field type GUIDs (avoids header macro ordering issues)
+static const GUID PCC_CPFG_LOGO =
+{ 0x2d837775, 0xf6cd, 0x464e, { 0xa7, 0x45, 0x48, 0x2f, 0xd0, 0xb4, 0x74, 0x93 } };
+static const GUID PCC_CPFG_LABEL =
+{ 0x286bbff3, 0xbad4, 0x438f, { 0xb0, 0x07, 0x79, 0xb7, 0x26, 0x7c, 0x3d, 0x48 } };
+
 static const CREDENTIAL_PROVIDER_FIELD_DESCRIPTOR s_rgCredProvFieldDescriptors[PFI_NUM_FIELDS] =
 {
-    { PFI_TILEIMAGE, CPFT_TILE_IMAGE,    const_cast<LPWSTR>(L"Logo"),          CPFG_CREDENTIAL_PROVIDER_LOGO },
-    { PFI_LABEL,     CPFT_LARGE_TEXT,    const_cast<LPWSTR>(L"PC Controller"), CPFG_CREDENTIAL_PROVIDER_LABEL },
+    { PFI_TILEIMAGE, CPFT_TILE_IMAGE,    const_cast<LPWSTR>(L"Logo"),          PCC_CPFG_LOGO },
+    { PFI_LABEL,     CPFT_LARGE_TEXT,    const_cast<LPWSTR>(L"PC Controller"), PCC_CPFG_LABEL },
     { PFI_STATUS,    CPFT_SMALL_TEXT,    const_cast<LPWSTR>(L"Status"),        GUID_NULL },
     { PFI_SUBMIT,    CPFT_SUBMIT_BUTTON, const_cast<LPWSTR>(L"Unlock"),        GUID_NULL }
 };

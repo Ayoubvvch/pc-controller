@@ -74,7 +74,7 @@ jobs:
             $foArg /Fe:windows_app\PCControllerCredProvider.dll `
             windows_cred_provider\PCControllerCredProvider.cpp `
             /link /DEF:windows_cred_provider\PCControllerCredProvider.def `
-            /OPT:REF /OPT:ICF secur32.lib shlwapi.lib ole32.lib advapi32.lib user32.lib gdi32.lib
+            /OPT:REF /OPT:ICF secur32.lib shlwapi.lib ole32.lib uuid.lib advapi32.lib user32.lib gdi32.lib
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Get-Item "windows_app\PCControllerCredProvider.dll" | Format-List Name, Length
 
