@@ -399,11 +399,11 @@ namespace PCControllerApp
         private sealed class SdpRegistration : IDisposable
         {
             private readonly int _sockAddrSize;
-            private readonly IntPtr _sockAddrPtr;
-            private readonly IntPtr _csAddrPtr;
-            private readonly IntPtr _uuidPtr;
-            private readonly IntPtr _namePtr;
-            private readonly IntPtr _commentPtr;
+            private IntPtr _sockAddrPtr;
+            private IntPtr _csAddrPtr;
+            private IntPtr _uuidPtr;
+            private IntPtr _namePtr;
+            private IntPtr _commentPtr;
             private WSAQUERYSETW _qs;
             private bool _registered = false;
 
