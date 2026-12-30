@@ -1339,6 +1339,44 @@ namespace PCControllerApp
             }
         }
 
+        public static bool RunAsUserInActiveSession(string args, int timeoutMs)
+        {
+            if (!MachinePaths.IsRunningAsSystem()) return false;
+            string exe = GetCompanionExePath();
+            if (string.IsNullOrEmpty(exe)) return false;
+
+            uint sessionId = SessionStateHelper.WTSGetActiveConsoleSessionId();
+            if (sessionId == 0xFFFFFFFFu) return false;
+
+            IntPtr hUserTok = IntPtr.Zero;
+            IntPtr hEnv = IntPtr.Zero;
+            PROCESS_INFORMATION pi = new PROCESS_INFORMATION();
+            try
+            {
+                if (!WTSQueryUserToken(sessionId, out hUserTok)) return false;
+                CreateEnvironmentBlock(out hEnv, hUserTok, false);
+
+                STARTUPINFO si = new STARTUPINFO();
+                si.cb = Marshal.SizeOf(typeof(STARTUPINFO));
+                si.lpDesktop = @"WinSta0\Default";
+                StringBuilder cmd = new StringBuilder("\"" + exe + "\" " + args);
+                uint flags = CREATE_NO_WINDOW | (hEnv != IntPtr.Zero ? CREATE_UNICODE_ENVIRONMENT : 0u);
+                if (!CreateProcessAsUserW(hUserTok, exe, cmd, IntPtr.Zero, IntPtr.Zero, false, flags, hEnv, Path.GetDirectoryName(exe), ref si, out pi))
+                    return false;
+
+                if (timeoutMs > 0) WaitForSingleObject(pi.hProcess, (uint)timeoutMs);
+                return true;
+            }
+            catch { return false; }
+            finally
+            {
+                if (pi.hThread != IntPtr.Zero) CloseHandle(pi.hThread);
+                if (pi.hProcess != IntPtr.Zero) CloseHandle(pi.hProcess);
+                if (hEnv != IntPtr.Zero) DestroyEnvironmentBlock(hEnv);
+                if (hUserTok != IntPtr.Zero) CloseHandle(hUserTok);
+            }
+        }
+
         public static string GetActiveSessionDesktop()
         {
             return SessionStateHelper.IsLockedOrSignIn() ? @"WinSta0\Winlogon" : @"WinSta0\Default";

@@ -167,6 +167,21 @@ namespace PCControllerApp
                     try { InputEngine.SendCombo(0x20); } catch { } // VK_SPACE dismisses Win11 lock screen curtain
                     return;
                 }
+                if (args.Length >= 1 && string.Equals(args[0], "--lock-workstation", StringComparison.OrdinalIgnoreCase))
+                {
+                    try { PowerManager.LockWorkStationDirect(); } catch { }
+                    return;
+                }
+                if (args.Length >= 1 && string.Equals(args[0], "--monitor-off", StringComparison.OrdinalIgnoreCase))
+                {
+                    try { PowerManager.MonitorOffDirect(); } catch { }
+                    return;
+                }
+                if (args.Length >= 1 && string.Equals(args[0], "--monitor-on", StringComparison.OrdinalIgnoreCase))
+                {
+                    try { PowerManager.MonitorOnDirect(); } catch { }
+                    return;
+                }
                 if (args.Length >= 2 && string.Equals(args[0], "--session-input", StringComparison.OrdinalIgnoreCase))
                 {
                     try

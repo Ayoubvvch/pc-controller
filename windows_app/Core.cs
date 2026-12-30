@@ -21,7 +21,7 @@ namespace PCControllerApp
 {
     internal static class AppPaths
     {
-        public const string Version = "5.2.1";
+        public const string Version = "5.2.2";
         public const string RepoOwner = "Ayoubvvch";
         public const string RepoName = "pc-controller";
 
@@ -1306,17 +1306,17 @@ namespace PCControllerApp
         public static string PendingAction = "";
         public static DateTime PendingAt = DateTime.MinValue;
 
-        public static void LockScreen()
+        public static void LockWorkStationDirect()
         {
             try { LockWorkStation(); } catch { }
         }
 
-        public static void TurnMonitorsOff()
+        public static void MonitorOffDirect()
         {
             try { PostMessageW((IntPtr)0xFFFF, 0x0112, (IntPtr)0xF170, (IntPtr)2); } catch { }
         }
 
-        public static void TurnMonitorsOn()
+        public static void MonitorOnDirect()
         {
             try { SetThreadExecutionState(0x00000003u); } catch { }
             try { PostMessageW((IntPtr)0xFFFF, 0x0112, (IntPtr)0xF170, (IntPtr)(-1)); } catch { }
@@ -1327,6 +1327,40 @@ namespace PCControllerApp
                 InputEngine.HandleMouse("move", -1, 0, 0);
             }
             catch { }
+        }
+
+        public static void LockScreen()
+        {
+            if (MachinePaths.IsRunningAsSystem())
+            {
+                if (!WinlogonHelper.RunAsUserInActiveSession("--lock-workstation", 3000))
+                {
+                    WinlogonHelper.RunAsSystemOnDesktop(@"WinSta0\Default", "--lock-workstation", 3000);
+                }
+                return;
+            }
+            LockWorkStationDirect();
+        }
+
+        public static void TurnMonitorsOff()
+        {
+            if (MachinePaths.IsRunningAsSystem())
+            {
+                WinlogonHelper.RunAsSystemOnDesktop(WinlogonHelper.GetActiveSessionDesktop(), "--monitor-off", 2500);
+                return;
+            }
+            MonitorOffDirect();
+        }
+
+        public static void TurnMonitorsOn()
+        {
+            if (MachinePaths.IsRunningAsSystem())
+            {
+                try { SetThreadExecutionState(0x00000003u); } catch { }
+                WinlogonHelper.RunAsSystemOnDesktop(WinlogonHelper.GetActiveSessionDesktop(), "--monitor-on", 2500);
+                return;
+            }
+            MonitorOnDirect();
         }
 
         public static void InitOnStartup()
