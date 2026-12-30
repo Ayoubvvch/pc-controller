@@ -403,16 +403,6 @@ namespace PCControllerApp
             return SystemInformation.VirtualScreen;
         }
 
-        public static bool ExecuteRawClick(int absX, int absY, string action, int delta)
-        {
-            SetCursorPos(absX, absY);
-            Thread.Sleep(18);
-            if (action == "move" || action == "hover") return true;
-            if (action == "scroll_up") return HandleMouse("scroll", 0, 0, Math.Abs(delta) > 0 ? Math.Abs(delta) : 240);
-            if (action == "scroll_down") return HandleMouse("scroll", 0, 0, -(Math.Abs(delta) > 0 ? Math.Abs(delta) : 240));
-            return HandleMouse(action, 0, 0, delta);
-        }
-
         public static byte[] CaptureJpegBytes(string screenTarget, int quality, out int[] bounds, out int[] cursor)
         {
             bounds = null;
