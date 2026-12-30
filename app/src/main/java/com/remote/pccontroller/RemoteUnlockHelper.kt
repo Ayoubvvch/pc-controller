@@ -150,8 +150,10 @@ object RemoteUnlockHelper {
                 return@fetchStatus
             }
 
-            // Require Biometric / Device Credential verification before unlocking PC
-            verifyBiometricOrFallback(activity, onSuccess = {
+            val prefs = activity.getSharedPreferences("pc_remote_prefs", Context.MODE_PRIVATE)
+            val requireBiometric = prefs.getBoolean("unlock_require_biometric", false)
+
+            val proceedWithUnlock = {
                 if (status.configured) {
                     sendSignedUnlock(client, baseUrl, authToken, status, null, null, onDone)
                 } else {
@@ -161,9 +163,16 @@ object RemoteUnlockHelper {
                         }
                     }
                 }
-            }, onCancel = { msg ->
-                onDone(false, msg)
-            })
+            }
+
+            if (!requireBiometric) {
+                // Instant 1-tap unlock from paired phone (no phone PIN/fingerprint prompt)
+                proceedWithUnlock()
+            } else {
+                verifyBiometricOrFallback(activity, onSuccess = proceedWithUnlock, onCancel = { msg ->
+                    onDone(false, msg)
+                })
+            }
         }
     }
 
@@ -233,7 +242,7 @@ object RemoteUnlockHelper {
 
         AlertDialog.Builder(context)
             .setTitle("One-Time PC Unlock")
-            .setMessage("No password is saved on PC vault. Enter Windows password once (cleared from RAM immediately):")
+            .setMessage("Tip: Save your password once in PC Tray -> 'Remote Unlock Setup' for instant 1-tap unlock.\n\nIf you use a Microsoft Account + Windows Hello PIN, enter your Microsoft Account PASSWORD (not the PIN):")
             .setView(layout)
             .setPositiveButton("Unlock") { _, _ ->
                 callback(etPass.text.toString(), etUser.text.toString().trim())

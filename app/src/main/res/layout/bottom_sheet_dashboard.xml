@@ -273,7 +273,7 @@
                         android:clickable="true"
                         android:focusable="true"
                         android:gravity="center"
-                        android:text="🔓 Unlock PC (Fingerprint / Biometric)"
+                        android:text="🔓 Unlock PC (1-Tap Instant)"
                         android:textColor="@color/accent_emerald"
                         android:textSize="13sp"
                         android:textStyle="bold" />

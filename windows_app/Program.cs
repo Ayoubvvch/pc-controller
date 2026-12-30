@@ -162,6 +162,11 @@ namespace PCControllerApp
                     try { InputEngine.SendCombo(0x10); } catch { } // VK_SHIFT wake pulse on Winlogon desktop
                     return;
                 }
+                if (args.Length >= 1 && string.Equals(args[0], "--winlogon-dismiss", StringComparison.OrdinalIgnoreCase))
+                {
+                    try { InputEngine.SendCombo(0x20); } catch { } // VK_SPACE dismisses Win11 lock screen curtain
+                    return;
+                }
                 if (args.Length >= 2 && string.Equals(args[0], "--session-input", StringComparison.OrdinalIgnoreCase))
                 {
                     try

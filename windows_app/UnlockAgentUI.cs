@@ -201,10 +201,10 @@ namespace PCControllerApp
 
             Label note = new Label
             {
-                Location = new Point(22, 226), Size = new Size(402, 36),
-                Font = new Font("Segoe UI", 8.5f),
-                ForeColor = Color.FromArgb(100, 116, 139),
-                Text = "Never sent over Wi-Fi/BT. Stored ONLY as DPAPI LocalMachine ciphertext inside C:\\ProgramData\\PCController (SYSTEM + Administrators ACL only)."
+                Location = new Point(22, 224), Size = new Size(402, 40),
+                Font = new Font("Segoe UI", 8.2f),
+                ForeColor = Color.FromArgb(148, 163, 184),
+                Text = "Microsoft Account + Hello PIN users: enter your Microsoft Account PASSWORD (NOT your PIN). Stored ONLY as DPAPI LocalMachine ciphertext (SYSTEM + Admins ACL)."
             };
             Controls.Add(note);
 

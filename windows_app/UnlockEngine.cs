@@ -500,6 +500,7 @@ namespace PCControllerApp
         private static NamedPipeServerStream _activePipe = null;
         private static StreamWriter _activeWriter = null;
         private static readonly object PipeWriteLock = new object();
+        private static int _unlockInFlight = 0;
         private static volatile string _providerScenario = "";
         private static DateTime _lastProviderPingUtc = DateTime.MinValue;
         private static ManualResetEvent _providerConnectedEv = new ManualResetEvent(false);
@@ -755,6 +756,25 @@ namespace PCControllerApp
         public static Dictionary<string, object> ExecuteUnlock(string optionalOneTimePassword, string optionalUser, string optionalDomain)
         {
             Dictionary<string, object> r = new Dictionary<string, object>();
+            if (Interlocked.CompareExchange(ref _unlockInFlight, 1, 0) != 0)
+            {
+                r["status"] = "warning";
+                r["unlocked"] = false;
+                r["message"] = "An unlock attempt is already in progress — please wait 2 seconds.";
+                return r;
+            }
+            try
+            {
+                return ExecuteUnlockCore(optionalOneTimePassword, optionalUser, optionalDomain, r);
+            }
+            finally
+            {
+                Interlocked.Exchange(ref _unlockInFlight, 0);
+            }
+        }
+
+        private static Dictionary<string, object> ExecuteUnlockCore(string optionalOneTimePassword, string optionalUser, string optionalDomain, Dictionary<string, object> r)
+        {
             string lockState = SessionStateHelper.GetSessionLockState();
             if (lockState == "unlocked")
             {
@@ -865,6 +885,20 @@ namespace PCControllerApp
                 }
 
                 AppLogger.Info("Unlock", "Dispatched one-time unlock ticket " + ticketId + " for " + domain + "\\" + username);
+
+                // Dismiss Windows 11 Lock Screen clock curtain so LogonUI immediately calls GetSerialization()
+                ThreadPool.QueueUserWorkItem(delegate
+                {
+                    try
+                    {
+                        Thread.Sleep(220);
+                        if (SessionStateHelper.IsLockedOrSignIn())
+                        {
+                            WinlogonHelper.DismissLockCurtainPulse();
+                        }
+                    }
+                    catch { }
+                });
 
                 // Wait for unlock transition (LogonUI may disconnect right as session unlocks!)
                 DateTime deadline = DateTime.UtcNow.AddSeconds(10);
@@ -1059,6 +1093,14 @@ namespace PCControllerApp
                 InputEngine.HandleMouse("move", 1, 0, 0);
                 Thread.Sleep(30);
                 InputEngine.HandleMouse("move", -1, 0, 0);
+            }
+        }
+
+        public static void DismissLockCurtainPulse()
+        {
+            if (MachinePaths.IsRunningAsSystem())
+            {
+                RunAsSystemOnDesktop(@"WinSta0\Winlogon", "--winlogon-dismiss", 2000);
             }
         }
 

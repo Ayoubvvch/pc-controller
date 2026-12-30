@@ -33,18 +33,17 @@ static void CopyUnicodeStringToBuf(
     UNICODE_STRING& outUs)
 {
     const size_t byteLen = str.size() * sizeof(wchar_t);
+    const size_t allocLen = byteLen + sizeof(wchar_t); // null-terminated per official Microsoft sample
     outUs.Length = static_cast<USHORT>(byteLen);
-    outUs.MaximumLength = static_cast<USHORT>(byteLen);
+    outUs.MaximumLength = static_cast<USHORT>(allocLen);
     if (byteLen > 0)
     {
         memcpy(base + offset, str.data(), byteLen);
-        outUs.Buffer = reinterpret_cast<PWSTR>(offset); // relative offset per CredProvider contract
-        offset += byteLen;
     }
-    else
-    {
-        outUs.Buffer = nullptr;
-    }
+    base[offset + byteLen] = 0;
+    base[offset + byteLen + 1] = 0;
+    outUs.Buffer = reinterpret_cast<PWSTR>(offset); // relative offset per CredProvider contract
+    offset += allocLen;
 }
 
 static HRESULT RetrieveNegotiateAuthPackage(ULONG* pulAuthPackage)
@@ -82,9 +81,9 @@ static HRESULT PackKerbUnlockLogon(
         return HRESULT_FROM_WIN32(ERROR_INVALID_PARAMETER);
 
     const size_t headerSize = sizeof(KERB_INTERACTIVE_UNLOCK_LOGON);
-    const size_t domBytes = domain.size() * sizeof(wchar_t);
-    const size_t usrBytes = user.size() * sizeof(wchar_t);
-    const size_t pwdBytes = pass.size() * sizeof(wchar_t);
+    const size_t domBytes = (domain.size() + 1) * sizeof(wchar_t);
+    const size_t usrBytes = (user.size() + 1) * sizeof(wchar_t);
+    const size_t pwdBytes = (pass.size() + 1) * sizeof(wchar_t);
     const size_t totalSize = headerSize + domBytes + usrBytes + pwdBytes;
 
     BYTE* buf = static_cast<BYTE*>(CoTaskMemAlloc(totalSize));

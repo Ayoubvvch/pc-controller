@@ -80,7 +80,7 @@ class DashboardSheet(
                 return
             }
             if (locked) {
-                btnUnlock?.text = if (configured) "🔓 PC LOCKED — Tap to Unlock (Biometric)" else "🔓 PC LOCKED — Unlock with Password"
+                btnUnlock?.text = if (configured) "🔓 PC LOCKED — 1-Tap Instant Unlock" else "🔓 PC LOCKED — Unlock (Setup Vault for 1-Tap)"
                 btnUnlock?.setTextColor(android.graphics.Color.parseColor("#ECFDF5"))
                 val density = context.resources.displayMetrics.density
                 btnUnlock?.background = android.graphics.drawable.GradientDrawable().apply {
