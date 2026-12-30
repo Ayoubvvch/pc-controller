@@ -97,10 +97,10 @@ jobs:
           dotnet tool install --global wix --version 4.0.5
           wix extension add --global WixToolset.Util.wixext/4.0.5
           Push-Location windows_app
-          & wix build -arch x64 -ext WixToolset.Util.wixext -d AppVersion=5.0.0 -o dist\PCController-v5.0.0.msi PCController.wxs
+          & wix build -arch x64 -ext WixToolset.Util.wixext -d AppVersion=5.0.1 -o dist\PCController-v5.0.1.msi PCController.wxs
           if ($LASTEXITCODE -ne 0) { Pop-Location; exit $LASTEXITCODE }
           Pop-Location
-          Get-Item "windows_app\dist\PCController-v5.0.0.msi" | Format-List Name, Length
+          Get-Item "windows_app\dist\PCController-v5.0.1.msi" | Format-List Name, Length
 
       - name: Build All-in-One Windows Setup Wizard (Inno Setup 6)
         shell: pwsh
@@ -111,7 +111,7 @@ jobs:
             $iscc = @("C:\Program Files (x86)\Inno Setup 6\ISCC.exe", "C:\Program Files\Inno Setup 6\ISCC.exe") | Where-Object { Test-Path $_ } | Select-Object -First 1
           }
           if (-not $iscc) { throw "ISCC.exe not found!" }
-          & $iscc "/DAppVersion=5.0.0" "windows_app\installer.iss"
+          & $iscc "/DAppVersion=5.0.1" "windows_app\installer.iss"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Get-Item "windows_app\dist\PCControllerSetup.exe" | Format-List Name, Length
 
@@ -126,10 +126,10 @@ jobs:
           Copy-Item "windows_app\PCController.exe" -Destination $portableStage -Force
           Copy-Item "windows_app\win11_share\*" -Destination $shareDst -Force
           $readmeLines = @(
-            "PC Controller Portable v5.0.0",
+            "PC Controller Portable v5.0.1",
             "==============================",
             "For highest SYSTEM privileges, Lock-Screen control, Boot-before-login & Phone Remote Unlock,",
-            "install PCController-v5.0.0.msi (recommended)."
+            "install PCController-v5.0.1.msi (recommended)."
           )
           Set-Content -Path (Join-Path $portableStage "README.txt") -Value $readmeLines -Encoding UTF8
           Compress-Archive -Path "$portableStage\*" -DestinationPath "PCController-Portable.zip" -Force
@@ -138,7 +138,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: PC-Controller-Windows-MSI
-          path: windows_app\dist\PCController-v5.0.0.msi
+          path: windows_app\dist\PCController-v5.0.1.msi
 
       - name: Upload Windows Setup Installer
         uses: actions/upload-artifact@v4
@@ -173,16 +173,16 @@ jobs:
         run: ./gradlew assembleDebug --stacktrace
 
       - name: Rename APK for Release
-        run: cp app/build/outputs/apk/debug/app-debug.apk PCRemote-v5.0.0.apk
+        run: cp app/build/outputs/apk/debug/app-debug.apk PCRemote-v5.0.1.apk
 
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
           name: PCRemote-APK
-          path: PCRemote-v5.0.0.apk
+          path: PCRemote-v5.0.1.apk
 
   release:
-    name: Publish GitHub Release v5.0.0
+    name: Publish GitHub Release v5.0.1
     needs: [ build-windows, build-android ]
     runs-on: ubuntu-latest
     if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master'
@@ -213,12 +213,12 @@ jobs:
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v5.0.0
-          name: "PC Controller v5.0.0 — SYSTEM Service MSI, Lock-Screen Control & Phone Biometric Unlock"
+          tag_name: v5.0.1
+          name: "PC Controller v5.0.1 — SYSTEM Service MSI, Lock-Screen Control & Phone Biometric Unlock"
           body: |
-            ### 🚀 PC Controller v5.0.0 — Enterprise MSI, Lock-Screen Control & Revolutionary Phone Unlock
+            ### 🚀 PC Controller v5.0.1 — Enterprise MSI, Lock-Screen Control & Revolutionary Phone Unlock
 
-            * **New `PCController-v5.0.0.msi` (Per-Machine, `LocalSystem` Service):**
+            * **New `PCController-v5.0.1.msi` (Per-Machine, `LocalSystem` Service):**
               * Installs `PCControllerSvc` running as **`NT AUTHORITY\SYSTEM`** starting **immediately at first boot BEFORE sign-in**.
               * Survives Lock Screen, Sign-Out, Switch User, Sleep/Resume, and auto-restarts on failure (`5s` recovery).
               * Auto-launches `PCController.exe --agent` inside the active desktop session with zero port `5050` conflicts.
@@ -233,14 +233,14 @@ jobs:
               * Works over **Wi-Fi, Tailscale, and Router-Free Direct Bluetooth**!
 
             #### 📦 Downloads
-            1. **`PCController-v5.0.0.msi`** — Recommended Enterprise Installer (`SYSTEM` Service + Remote Unlock Credential Provider).
+            1. **`PCController-v5.0.1.msi`** — Recommended Enterprise Installer (`SYSTEM` Service + Remote Unlock Credential Provider).
             2. **`PCControllerSetup.exe`** — Standard user-mode Inno Setup Installer.
             3. **`PCController-Portable.zip`** — Portable bundle.
-            4. **`PCRemote-v5.0.0.apk`** — Android app (`versionCode 58`) with Biometric Unlock.
+            4. **`PCRemote-v5.0.1.apk`** — Android app (`versionCode 59`) with Biometric Unlock.
           files: |
-            PCController-v5.0.0.msi
+            PCController-v5.0.1.msi
             PCControllerSetup.exe
             PCController-Portable.zip
-            PCRemote-v5.0.0.apk
+            PCRemote-v5.0.1.apk
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

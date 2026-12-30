@@ -230,6 +230,14 @@ namespace PCControllerApp
 
         public static bool HandleMouse(string action, int dx, int dy, int delta)
         {
+#if SERVICE_HOST
+            if (MachinePaths.IsRunningAsSystem())
+            {
+                string payload = string.Format("M|{0}|{1}|{2}|{3}", action ?? "move", dx, dy, delta);
+                string b64 = Convert.ToBase64String(Encoding.UTF8.GetBytes(payload));
+                return WinlogonHelper.RunInputActionOnActiveDesktop(b64, 2500);
+            }
+#endif
             if (action == "move") mouse_event(MOUSEEVENTF_MOVE, dx, dy, 0, 0);
             else if (action == "left_click") mouse_event(MOUSEEVENTF_LEFTDOWN | MOUSEEVENTF_LEFTUP, 0, 0, 0, 0);
             else if (action == "double_click")
@@ -257,6 +265,15 @@ namespace PCControllerApp
             absX = b[0] + (int)Math.Round(nx * (b[2] - 1));
             absY = b[1] + (int)Math.Round(ny * (b[3] - 1));
 
+#if SERVICE_HOST
+            if (MachinePaths.IsRunningAsSystem())
+            {
+                string payload = string.Format("C|{0}|{1}|{2}|{3}", absX, absY, action ?? "left_click", delta);
+                string b64 = Convert.ToBase64String(Encoding.UTF8.GetBytes(payload));
+                return WinlogonHelper.RunInputActionOnActiveDesktop(b64, 2500);
+            }
+#endif
+
             SetCursorPos(absX, absY);
             Thread.Sleep(18);
 
@@ -270,12 +287,30 @@ namespace PCControllerApp
         {
             byte[] keys;
             if (!Shortcuts.TryGetValue((name ?? "").ToLower().Trim(), out keys)) return false;
+#if SERVICE_HOST
+            if (MachinePaths.IsRunningAsSystem())
+            {
+                string payload = "S|" + (name ?? "").ToLower().Trim();
+                string b64 = Convert.ToBase64String(Encoding.UTF8.GetBytes(payload));
+                return WinlogonHelper.RunInputActionOnActiveDesktop(b64, 2500);
+            }
+#endif
             SendCombo(keys);
             return true;
         }
 
         public static void SendCombo(params byte[] vks)
         {
+#if SERVICE_HOST
+            if (MachinePaths.IsRunningAsSystem())
+            {
+                StringBuilder sb = new StringBuilder("K|");
+                for (int i = 0; i < vks.Length; i++) { if (i > 0) sb.Append(","); sb.Append(vks[i]); }
+                string b64 = Convert.ToBase64String(Encoding.UTF8.GetBytes(sb.ToString()));
+                WinlogonHelper.RunInputActionOnActiveDesktop(b64, 2500);
+                return;
+            }
+#endif
             for (int i = 0; i < vks.Length; i++) keybd_event(vks[i], 0, 0, 0);
             Thread.Sleep(20);
             for (int i = vks.Length - 1; i >= 0; i--) keybd_event(vks[i], 0, 2, 0);
@@ -284,6 +319,15 @@ namespace PCControllerApp
         public static void SendUnicodeText(string text)
         {
             if (string.IsNullOrEmpty(text)) return;
+#if SERVICE_HOST
+            if (MachinePaths.IsRunningAsSystem())
+            {
+                string payload = "T|" + text;
+                string b64 = Convert.ToBase64String(Encoding.UTF8.GetBytes(payload));
+                WinlogonHelper.RunInputActionOnActiveDesktop(b64, 3000);
+                return;
+            }
+#endif
             List<INPUT> list = new List<INPUT>();
             for (int i = 0; i < text.Length; i++)
             {
@@ -359,14 +403,26 @@ namespace PCControllerApp
             return SystemInformation.VirtualScreen;
         }
 
+        public static bool ExecuteRawClick(int absX, int absY, string action, int delta)
+        {
+            SetCursorPos(absX, absY);
+            Thread.Sleep(18);
+            if (action == "move" || action == "hover") return true;
+            if (action == "scroll_up") return HandleMouse("scroll", 0, 0, Math.Abs(delta) > 0 ? Math.Abs(delta) : 240);
+            if (action == "scroll_down") return HandleMouse("scroll", 0, 0, -(Math.Abs(delta) > 0 ? Math.Abs(delta) : 240));
+            return HandleMouse(action, 0, 0, delta);
+        }
+
         public static byte[] CaptureJpegBytes(string screenTarget, int quality, out int[] bounds, out int[] cursor)
         {
             bounds = null;
             cursor = null;
+#if SERVICE_HOST
             if (MachinePaths.IsRunningAsSystem())
             {
                 return WinlogonHelper.CaptureWinlogonJpeg(screenTarget, quality, out bounds, out cursor);
             }
+#endif
             IntPtr hInput = IntPtr.Zero;
             IntPtr hPrevDesktop = IntPtr.Zero;
             try

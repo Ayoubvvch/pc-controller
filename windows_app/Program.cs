@@ -162,10 +162,51 @@ namespace PCControllerApp
                     try { InputEngine.SendCombo(0x10); } catch { } // VK_SHIFT wake pulse on Winlogon desktop
                     return;
                 }
+                if (args.Length >= 2 && string.Equals(args[0], "--session-input", StringComparison.OrdinalIgnoreCase))
+                {
+                    try
+                    {
+                        string raw = Encoding.UTF8.GetString(Convert.FromBase64String(args[1]));
+                        if (raw.StartsWith("T|")) InputEngine.SendUnicodeText(raw.Substring(2));
+                        else if (raw.StartsWith("S|")) InputEngine.SendShortcut(raw.Substring(2));
+                        else if (raw.StartsWith("K|"))
+                        {
+                            string[] ps = raw.Substring(2).Split(',');
+                            byte[] vks = new byte[ps.Length];
+                            for (int k = 0; k < ps.Length; k++) vks[k] = byte.Parse(ps[k]);
+                            InputEngine.SendCombo(vks);
+                        }
+                        else if (raw.StartsWith("M|"))
+                        {
+                            string[] ps = raw.Split('|');
+                            if (ps.Length >= 5) InputEngine.HandleMouse(ps[1], int.Parse(ps[2]), int.Parse(ps[3]), int.Parse(ps[4]));
+                        }
+                        else if (raw.StartsWith("C|"))
+                        {
+                            string[] ps = raw.Split('|');
+                            if (ps.Length >= 5)
+                            {
+                                int ax = int.Parse(ps[1]), ay = int.Parse(ps[2]), dlt = int.Parse(ps[4]);
+                                string act = ps[3];
+                                System.Windows.Forms.Cursor.Position = new System.Drawing.Point(ax, ay);
+                                Thread.Sleep(18);
+                                if (act != "move" && act != "hover")
+                                {
+                                    if (act == "scroll_up") InputEngine.HandleMouse("scroll", 0, 0, Math.Abs(dlt) > 0 ? Math.Abs(dlt) : 240);
+                                    else if (act == "scroll_down") InputEngine.HandleMouse("scroll", 0, 0, -(Math.Abs(dlt) > 0 ? Math.Abs(dlt) : 240));
+                                    else InputEngine.HandleMouse(act, 0, 0, dlt);
+                                }
+                            }
+                        }
+                    }
+                    catch { }
+                    return;
+                }
                 if (args.Length >= 4 && string.Equals(args[0], "--winlogon-capture", StringComparison.OrdinalIgnoreCase))
                 {
                     try
                     {
+                        SetProcessDPIAware();
                         string outImg = args[1];
                         string target = args[2];
                         int qual = 70; int.TryParse(args[3], out qual);

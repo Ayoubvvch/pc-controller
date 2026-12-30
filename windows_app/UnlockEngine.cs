@@ -994,7 +994,7 @@ namespace PCControllerApp
             return "";
         }
 
-        public static bool RunAsSystemOnWinlogon(string args, int timeoutMs)
+        public static bool RunAsSystemOnDesktop(string desktop, string args, int timeoutMs)
         {
             if (!MachinePaths.IsRunningAsSystem()) return false;
             string exe = GetCompanionExePath();
@@ -1015,7 +1015,7 @@ namespace PCControllerApp
 
                 STARTUPINFO si = new STARTUPINFO();
                 si.cb = Marshal.SizeOf(typeof(STARTUPINFO));
-                si.lpDesktop = @"WinSta0\Winlogon";
+                si.lpDesktop = string.IsNullOrEmpty(desktop) ? @"WinSta0\Default" : desktop;
                 StringBuilder cmd = new StringBuilder("\"" + exe + "\" " + args);
                 if (!CreateProcessAsUserW(hDupTok, exe, cmd, IntPtr.Zero, IntPtr.Zero, false, CREATE_NO_WINDOW, IntPtr.Zero, Path.GetDirectoryName(exe), ref si, out pi))
                     return false;
@@ -1033,11 +1033,26 @@ namespace PCControllerApp
             }
         }
 
+        public static string GetActiveSessionDesktop()
+        {
+            return SessionStateHelper.IsLockedOrSignIn() ? @"WinSta0\Winlogon" : @"WinSta0\Default";
+        }
+
+        public static bool RunAsSystemOnWinlogon(string args, int timeoutMs)
+        {
+            return RunAsSystemOnDesktop(GetActiveSessionDesktop(), args, timeoutMs);
+        }
+
+        public static bool RunInputActionOnActiveDesktop(string b64Payload, int timeoutMs)
+        {
+            return RunAsSystemOnDesktop(GetActiveSessionDesktop(), "--session-input \"" + b64Payload + "\"", timeoutMs);
+        }
+
         public static void SendWakeKeyPulse()
         {
             if (MachinePaths.IsRunningAsSystem())
             {
-                RunAsSystemOnWinlogon("--winlogon-wake", 2500);
+                RunAsSystemOnDesktop(@"WinSta0\Winlogon", "--winlogon-wake", 2500);
             }
             else
             {
