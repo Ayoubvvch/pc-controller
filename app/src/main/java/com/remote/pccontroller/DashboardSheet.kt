@@ -75,12 +75,12 @@ class DashboardSheet(
 
         fun renderUnlockButton(locked: Boolean, configured: Boolean, serviceMode: Boolean) {
             if (!serviceMode) {
-                btnUnlock?.text = "🔓 Unlock PC (Install v5.0 MSI to enable)"
+                btnUnlock?.text = "🔓 Unlock PC (Install PCController MSI)"
                 btnUnlock?.setTextColor(android.graphics.Color.parseColor("#94A3B8"))
                 return
             }
             if (locked) {
-                btnUnlock?.text = if (configured) "🔓 PC LOCKED — 1-Tap Instant Unlock" else "🔓 PC LOCKED — Unlock (Setup Vault for 1-Tap)"
+                btnUnlock?.text = if (configured) "🔓 PC LOCKED — Biometric Unlock" else "🔓 PC LOCKED — Unlock (Setup Vault for 1-Tap)"
                 btnUnlock?.setTextColor(android.graphics.Color.parseColor("#ECFDF5"))
                 val density = context.resources.displayMetrics.density
                 btnUnlock?.background = android.graphics.drawable.GradientDrawable().apply {

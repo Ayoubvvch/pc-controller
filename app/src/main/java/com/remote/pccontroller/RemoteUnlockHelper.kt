@@ -146,12 +146,12 @@ object RemoteUnlockHelper {
                 return@fetchStatus
             }
             if (!status.providerInstalled) {
-                onDone(false, "Windows Credential Provider DLL not installed (install PCController MSI v5.0).")
+                onDone(false, "Windows Credential Provider DLL not installed (install PCController MSI).");
                 return@fetchStatus
             }
 
             val prefs = activity.getSharedPreferences("pc_remote_prefs", Context.MODE_PRIVATE)
-            val requireBiometric = prefs.getBoolean("unlock_require_biometric", false)
+            val requireBiometric = prefs.getBoolean("unlock_require_biometric", true)
 
             val proceedWithUnlock = {
                 if (status.configured) {
@@ -166,7 +166,6 @@ object RemoteUnlockHelper {
             }
 
             if (!requireBiometric) {
-                // Instant 1-tap unlock from paired phone (no phone PIN/fingerprint prompt)
                 proceedWithUnlock()
             } else {
                 verifyBiometricOrFallback(activity, onSuccess = proceedWithUnlock, onCancel = { msg ->

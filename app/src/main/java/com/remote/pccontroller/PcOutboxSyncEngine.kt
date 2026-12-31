@@ -57,7 +57,6 @@ object PcOutboxSyncEngine {
     const val TRANSPORT_BLUETOOTH = "bluetooth"
     const val CHANNEL_PROGRESS_ID = "pc_remote_transfers_progress"
     const val CHANNEL_DONE_ID = "pc_remote_transfers_done"
-    private const val CHAT_HISTORY_KEY = "chat_history_v3"
 
     @Volatile
     private var activeTransport: String = TRANSPORT_WIFI
@@ -78,8 +77,6 @@ object PcOutboxSyncEngine {
     }
 
     private val mainHandler = Handler(Looper.getMainLooper())
-    private val historyLock = Any()
-    private val historyDirty = AtomicBoolean(false)
 
     @Volatile
     private var uiHooksRef: WeakReference<UiHooks>? = null
@@ -100,7 +97,7 @@ object PcOutboxSyncEngine {
 
     private fun getUiHooks(): UiHooks? = uiHooksRef?.get()
 
-    fun consumeHistoryDirty(): Boolean = historyDirty.getAndSet(false)
+    fun consumeHistoryDirty(): Boolean = false
 
     fun prefs(context: Context): SharedPreferences =
         context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -768,22 +765,7 @@ object PcOutboxSyncEngine {
     }
 
     private fun appendHistoryEntry(context: Context, text: String, timeStr: String, isSuccess: Boolean) {
-        try {
-            synchronized(historyLock) {
-                val p = prefs(context)
-                val raw = p.getString(CHAT_HISTORY_KEY, null)
-                val arr = if (!raw.isNullOrEmpty()) JSONArray(raw) else JSONArray()
-                val msg = ChatMessage(message = text, isUser = false, time = timeStr, isSuccess = isSuccess)
-                msg.toJson()?.let { arr.put(it) }
-                val trimmed = JSONArray()
-                val startIdx = (arr.length() - 60).coerceAtLeast(0)
-                for (i in startIdx until arr.length()) {
-                    trimmed.put(arr.get(i))
-                }
-                p.edit().putString(CHAT_HISTORY_KEY, trimmed.toString()).apply()
-                historyDirty.set(true)
-            }
-        } catch (_: Exception) {}
+        // v6.0.0: Conversation history removed — transfers notify via OS notifications & ephemeral UI cards only.
     }
 
     private fun ensureTransferChannels(nm: NotificationManager) {

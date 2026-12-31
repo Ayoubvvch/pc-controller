@@ -1605,11 +1605,6 @@ namespace PCControllerApp
         {
             string tok = "";
             if (headers.ContainsKey("X-Auth-Token")) tok = headers["X-Auth-Token"].Trim();
-            if (string.IsNullOrEmpty(tok))
-            {
-                Dictionary<string, string> q = ParseQuery(queryStr);
-                if (q.ContainsKey("token")) tok = q["token"].Trim();
-            }
             return AuthManager.IsTokenAuthorized(tok);
         }
 
@@ -1649,7 +1644,8 @@ namespace PCControllerApp
             if (path == "/api/auth/pair_status" && method == "GET")
             {
                 string devId = q.ContainsKey("device_id") ? q["device_id"].Trim() : "";
-                SendJson(ns, 200, AuthManager.GetPairStatus(devId), ser);
+                string pairNonce = q.ContainsKey("nonce") ? q["nonce"].Trim() : "";
+                SendJson(ns, 200, AuthManager.GetPairStatus(devId, pairNonce), ser);
                 return;
             }
             if (path == "/api/auth/pair_request" && method == "POST")
@@ -1657,27 +1653,34 @@ namespace PCControllerApp
                 Dictionary<string, object> p = SafeJson(ser, bodyText);
                 string devId = GetStr(p, "device_id", "");
                 string devName = GetStr(p, "device_name", "Mobile Device");
+                string providedTok = headers.ContainsKey("X-Auth-Token") ? headers["X-Auth-Token"].Trim() : "";
                 Dictionary<string, object> existing = AuthManager.GetById(devId);
-                if (existing != null && existing.ContainsKey("auth_token"))
+                if (existing != null && existing.ContainsKey("auth_token") && !string.IsNullOrEmpty(providedTok) &&
+                    AuthManager.IsTokenAuthorized(providedTok))
                 {
                     Dictionary<string, object> ok = new Dictionary<string, object>();
-                    ok["status"] = "approved"; ok["auth_token"] = existing["auth_token"];
+                    ok["status"] = "approved";
+                    ok["auth_token"] = existing["auth_token"];
                     SendJson(ns, 200, ok, ser);
                 }
                 else
                 {
-                    AuthManager.RequestPairing(devId, devName, remoteIp);
+                    string pairNonce;
+                    bool started = AuthManager.RequestPairing(devId, devName, remoteIp, out pairNonce);
                     Dictionary<string, object> pend = new Dictionary<string, object>();
-                    pend["status"] = "pending"; pend["message"] = "Pairing prompt displayed on PC";
-                    SendJson(ns, 200, pend, ser);
+                    pend["status"] = started ? "pending" : "busy";
+                    pend["message"] = started ? "Pairing prompt displayed on PC" : "Pairing prompt already active on PC";
+                    if (started) pend["pair_nonce"] = pairNonce;
+                    SendJson(ns, started ? 200 : 429, pend, ser);
                 }
                 return;
             }
             if (path == "/api/auth/unpair" && method == "POST")
             {
+                if (!CheckAuth(headers, queryStr)) { SendUnauthorized(ns); return; }
                 Dictionary<string, object> p = SafeJson(ser, bodyText);
                 string devId = GetStr(p, "device_id", "");
-                string tok = headers.ContainsKey("X-Auth-Token") ? headers["X-Auth-Token"] : "";
+                string tok = headers.ContainsKey("X-Auth-Token") ? headers["X-Auth-Token"].Trim() : "";
                 AuthManager.RevokeDevice(devId, tok);
                 Dictionary<string, object> r = new Dictionary<string, object>();
                 r["status"] = "success";
@@ -2065,7 +2068,6 @@ namespace PCControllerApp
                 {
                     string tok = "";
                     if (headers.ContainsKey("X-Auth-Token")) tok = headers["X-Auth-Token"].Trim();
-                    if (string.IsNullOrEmpty(tok) && q.ContainsKey("token")) tok = q["token"].Trim();
 
                     string nonce = GetStr(p, "nonce", "");
                     long ts = 0;

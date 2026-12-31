@@ -21,7 +21,7 @@ namespace PCControllerApp
 {
     internal static class AppPaths
     {
-        public const string Version = "5.2.2";
+        public const string Version = "6.0.0";
         public const string RepoOwner = "Ayoubvvch";
         public const string RepoName = "pc-controller";
 
@@ -655,8 +655,17 @@ namespace PCControllerApp
         private static readonly object AuthLock = new object();
         private static Dictionary<string, Dictionary<string, object>> _devices = new Dictionary<string, Dictionary<string, object>>();
         private static readonly Dictionary<string, Dictionary<string, object>> _pending = new Dictionary<string, Dictionary<string, object>>();
+        private static readonly Dictionary<string, string> _pendingNonces = new Dictionary<string, string>();
         private static readonly Dictionary<string, ManualResetEvent> _pendingEvents = new Dictionary<string, ManualResetEvent>();
         private static readonly HashSet<string> _activePrompts = new HashSet<string>();
+
+        private static bool FixedTimeEquals(string a, string b)
+        {
+            if (a == null || b == null || a.Length != b.Length) return false;
+            int diff = 0;
+            for (int i = 0; i < a.Length; i++) diff |= a[i] ^ b[i];
+            return diff == 0;
+        }
 
         static AuthManager()
         {
@@ -721,7 +730,7 @@ namespace PCControllerApp
             {
                 foreach (Dictionary<string, object> dev in _devices.Values)
                 {
-                    if (dev.ContainsKey("auth_token") && dev["auth_token"] != null && dev["auth_token"].ToString() == token)
+                    if (dev.ContainsKey("auth_token") && dev["auth_token"] != null && FixedTimeEquals(dev["auth_token"].ToString(), token))
                     {
                         return true;
                     }
@@ -795,39 +804,65 @@ namespace PCControllerApp
             if (changed) AppLogger.Info("AUTH", "Revoked paired device.");
         }
 
-        public static Dictionary<string, object> GetPairStatus(string deviceId)
+        public static Dictionary<string, object> GetPairStatus(string deviceId, string pairNonce)
         {
-            Dictionary<string, object> existing = GetById(deviceId);
-            if (existing != null && existing.ContainsKey("auth_token"))
+            Dictionary<string, object> r = new Dictionary<string, object>();
+            if (string.IsNullOrEmpty(deviceId))
             {
-                Dictionary<string, object> r = new Dictionary<string, object>();
-                r["status"] = "approved";
-                r["auth_token"] = existing["auth_token"];
-                r["device_name"] = existing.ContainsKey("device_name") ? existing["device_name"] : "";
+                r["status"] = "not_found";
                 return r;
             }
             lock (AuthLock)
             {
+                string expectedNonce;
                 Dictionary<string, object> p;
-                if (_pending.TryGetValue(deviceId, out p)) return p;
+                if (_pending.TryGetValue(deviceId, out p))
+                {
+                    if (!_pendingNonces.TryGetValue(deviceId, out expectedNonce) ||
+                        string.IsNullOrEmpty(pairNonce) ||
+                        !FixedTimeEquals(expectedNonce, pairNonce))
+                    {
+                        r["status"] = "unauthorized";
+                        return r;
+                    }
+                    string st = p.ContainsKey("status") && p["status"] != null ? p["status"].ToString() : "pending";
+                    if (st == "approved" || st == "rejected")
+                    {
+                        // One-time delivery: consume pending entry and nonce immediately
+                        _pending.Remove(deviceId);
+                        _pendingNonces.Remove(deviceId);
+                        _pendingEvents.Remove(deviceId);
+                    }
+                    return p;
+                }
             }
-            Dictionary<string, object> nf = new Dictionary<string, object>();
-            nf["status"] = "not_found";
-            return nf;
+            Dictionary<string, object> existing = GetById(deviceId);
+            if (existing != null && existing.ContainsKey("auth_token"))
+            {
+                // Never return auth_token for an already-paired device without a live approved nonce
+                r["status"] = "already_paired";
+                return r;
+            }
+            r["status"] = "not_found";
+            return r;
         }
 
-        public static void RequestPairing(string deviceId, string deviceName, string clientIp)
+        public static bool RequestPairing(string deviceId, string deviceName, string clientIp, out string pairNonce)
         {
+            pairNonce = "";
+            if (string.IsNullOrEmpty(deviceId)) return false;
             lock (AuthLock)
             {
-                if (_activePrompts.Contains(deviceId)) return;
+                if (_activePrompts.Contains(deviceId)) return false;
                 _activePrompts.Add(deviceId);
+                pairNonce = GenerateToken();
 
                 Dictionary<string, object> p = new Dictionary<string, object>();
                 p["status"] = "pending";
                 p["device_name"] = deviceName;
                 p["ip"] = clientIp;
                 _pending[deviceId] = p;
+                _pendingNonces[deviceId] = pairNonce;
                 _pendingEvents[deviceId] = new ManualResetEvent(false);
             }
 
@@ -840,6 +875,7 @@ namespace PCControllerApp
                     dlg.Activate();
                 });
             }
+            return true;
         }
 
         public static void ApplyPairDecision(string deviceId, bool approved)

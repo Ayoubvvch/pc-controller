@@ -1,4 +1,4 @@
-# 🎮 PC Controller (v4.11.0 — 1-Tap Bluetooth Speaker + Direct RFCOMM Mode)
+# 🎮 PC Controller (v6.0.0 — 4-Tab Dashboard UI, Biometric Unlock & Hardened Pairing)
 
 > Ultra-lightweight, zero-dependency command center to remotely control, monitor, and share files & links seamlessly between your Windows PC and Android phone over **Wi-Fi OR Direct Bluetooth RFCOMM (100% router-free)**.
 

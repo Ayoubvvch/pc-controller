@@ -112,22 +112,80 @@ class MainActivity : AppCompatActivity() {
             .build()
     }
 
-    private val messages = mutableListOf<ChatMessage>()
-    private lateinit var adapter: ChatAdapter
-    private lateinit var rvMessages: RecyclerView
-    private lateinit var etCommand: EditText
-    private lateinit var btnSend: ImageButton
-    private lateinit var btnAttach: ImageButton
-    private lateinit var btnClipboard: ImageButton
-    private lateinit var btnBrowseFiles: ImageButton
-    private lateinit var btnSettings: ImageButton
+    companion object {
+        private const val TAB_CONTROL = 0
+        private const val TAB_CLIPBOARD = 1
+        private const val TAB_FILES = 2
+        private const val TAB_SETTINGS = 3
+    }
+
+    // Active ephemeral transfers (Files tab — never saved as conversation)
+    private val activeTransfers = mutableListOf<ChatMessage>()
+    private lateinit var transferAdapter: TransferCardAdapter
+
+    // Navigation & Tab Views
+    private var currentTab = TAB_CONTROL
+    private lateinit var tabControl: View
+    private lateinit var tabClipboard: View
+    private lateinit var tabFiles: View
+    private lateinit var tabSettings: View
+    private lateinit var navControl: View
+    private lateinit var navClipboard: View
+    private lateinit var navFiles: View
+    private lateinit var navSettings: View
+    private lateinit var tvNavControl: TextView
+    private lateinit var tvNavClipboard: TextView
+    private lateinit var tvNavFiles: TextView
+    private lateinit var tvNavSettings: TextView
+
+    // Header Views
     private lateinit var btnRefresh: ImageButton
-    private lateinit var btnMore: ImageButton
-    private lateinit var btnDashboard: ImageButton
     private lateinit var tvConnectionStatus: TextView
     private lateinit var tvHeaderVersion: TextView
-    private lateinit var layoutTelemetryStrip: View
-    private lateinit var tvTelemetrySummary: TextView
+    private lateinit var tvTransportPill: TextView
+
+    // Ephemeral Feedback Banner
+    private lateinit var layoutFeedbackBanner: View
+    private lateinit var tvFeedbackText: TextView
+    private val feedbackHandler = Handler(Looper.getMainLooper())
+    private var hideFeedbackRunnable: Runnable? = null
+
+    // Control Tab Views
+    private var cardHeroUnlock: View? = null
+    private var tvHeroUnlockTitle: TextView? = null
+    private var tvHeroUnlockSub: TextView? = null
+    private var tvHeroUnlockBadge: TextView? = null
+    private var tvHomeHostTitle: TextView? = null
+    private var tvHomeBatteryBadge: TextView? = null
+    private var tvHomeCpu: TextView? = null
+    private var pbHomeCpu: ProgressBar? = null
+    private var tvHomeRam: TextView? = null
+    private var pbHomeRam: ProgressBar? = null
+    private var tvHomeDisk: TextView? = null
+    private var pbHomeDisk: ProgressBar? = null
+    private var tvHomeExtraInfo: TextView? = null
+    private var layoutHomeActiveTimer: View? = null
+    private var tvHomeTimerText: TextView? = null
+    private var tvTileVolumeIcon: TextView? = null
+    private var tvTileVolumeSub: TextView? = null
+    private var tileBtSpeaker: View? = null
+    private var tvTileBtSpeakerTitle: TextView? = null
+    private var tvTileBtSpeakerSub: TextView? = null
+    private var btnHomeDndToggle: TextView? = null
+    private var currentDndState = false
+
+    // Clipboard Tab Views
+    private var clipTabReloadFn: (() -> Unit)? = null
+
+    // Files Tab Views
+    private var layoutActiveTransfers: View? = null
+    private var rvActiveTransfers: RecyclerView? = null
+    private var tvFilesVaultTitle: TextView? = null
+    private var tvFilesVaultStatus: TextView? = null
+    private var swFilesVaultSync: SwitchCompat? = null
+
+    // Settings Tab refresh callback
+    private var refreshSettingsTabFn: (() -> Unit)? = null
 
     private val timeFormat = SimpleDateFormat("hh:mm a", Locale.getDefault())
 
@@ -183,7 +241,7 @@ class MainActivity : AppCompatActivity() {
                     state = state
                 )
                 if (state != null && state != "running") {
-                    saveChatHistory()
+                    scheduleTransferCardAutoRemove(cardId)
                 }
             }
         }
@@ -287,7 +345,6 @@ class MainActivity : AppCompatActivity() {
     private var isBtSpeakerActive: Boolean = false
     @Volatile
     private var isBtSpeakerBusy: Boolean = false
-    private var chipBtSpeaker: TextView? = null
     private var activeDashboardSheet: DashboardSheet? = null
     private val hudHandler = Handler(Looper.getMainLooper())
     private var hideHudRunnable: Runnable? = null
@@ -297,82 +354,56 @@ class MainActivity : AppCompatActivity() {
         setContentView(R.layout.activity_main)
 
         prefs = getSharedPreferences("pc_remote_prefs", Context.MODE_PRIVATE)
+        // v6.0.0: Permanently remove legacy saved conversation history
+        prefs.edit().remove("chat_history_v3").apply()
+        // v6.0.0: Enforce Biometric Unlock default = true once on upgrade
+        if (!prefs.getBoolean("biometric_v6_default_set", false)) {
+            prefs.edit()
+                .putBoolean("unlock_require_biometric", true)
+                .putBoolean("biometric_v6_default_set", true)
+                .apply()
+        }
 
-        rvMessages = findViewById(R.id.rvMessages)
-        etCommand = findViewById(R.id.etCommand)
-        btnSend = findViewById(R.id.btnSend)
-        btnAttach = findViewById(R.id.btnAttach)
-        btnClipboard = findViewById(R.id.btnClipboard)
-        btnBrowseFiles = findViewById(R.id.btnBrowseFiles)
-        btnSettings = findViewById(R.id.btnSettings)
+        // Header
         btnRefresh = findViewById(R.id.btnRefresh)
-        btnMore = findViewById(R.id.btnMore)
-        btnDashboard = findViewById(R.id.btnDashboard)
         tvConnectionStatus = findViewById(R.id.tvConnectionStatus)
         tvHeaderVersion = findViewById(R.id.tvHeaderVersion)
-        layoutTelemetryStrip = findViewById(R.id.layoutTelemetryStrip)
-        tvTelemetrySummary = findViewById(R.id.tvTelemetrySummary)
-
+        tvTransportPill = findViewById(R.id.tvTransportPill)
         tvHeaderVersion.text = "v${getAppVersionName()}"
 
-        adapter = ChatAdapter(
-            messages = messages,
-            client = client,
-            onImageClick = { imageUrl -> showFullscreenImage(imageUrl) },
-            onImageDownload = { imageUrl -> saveScreenshotToDevice(imageUrl) },
-            onImageGallery = { imageUrl -> openImageInGallery(imageUrl) },
-            onVolumeChanged = { newVolume -> sendVolumeUpdate(newVolume) },
-            onMuteClick = { sendCommand("mute") },
-            onCancelTransfer = { card -> cancelTransferCard(card) }
-        )
-        val layoutManager = LinearLayoutManager(this)
-        layoutManager.stackFromEnd = true
-        rvMessages.layoutManager = layoutManager
-        rvMessages.adapter = adapter
+        // Ephemeral Feedback Banner
+        layoutFeedbackBanner = findViewById(R.id.layoutFeedbackBanner)
+        tvFeedbackText = findViewById(R.id.tvFeedbackText)
 
-        loadChatHistory()
-        if (messages.isEmpty()) {
-            addPcMessage(
-                "👋 Welcome to PC Controller v${getAppVersionName()}!\n" +
-                "• ✨ Silent Windows Glass Notifications & Studio Chimes enabled.\n" +
-                "• 🖱️ Trackpad, Remote Keyboard & Media Deck ready.\n" +
-                "• 📁 Dual-Engine File Explorer (Silent SSH + Direct HTTP)."
-            )
-        }
+        // Tabs & Navigation
+        tabControl = findViewById(R.id.tabControl)
+        tabClipboard = findViewById(R.id.tabClipboard)
+        tabFiles = findViewById(R.id.tabFiles)
+        tabSettings = findViewById(R.id.tabSettings)
+        navControl = findViewById(R.id.navControl)
+        navClipboard = findViewById(R.id.navClipboard)
+        navFiles = findViewById(R.id.navFiles)
+        navSettings = findViewById(R.id.navSettings)
+        tvNavControl = findViewById(R.id.tvNavControl)
+        tvNavClipboard = findViewById(R.id.tvNavClipboard)
+        tvNavFiles = findViewById(R.id.tvNavFiles)
+        tvNavSettings = findViewById(R.id.tvNavSettings)
 
-        btnSend.setOnClickListener {
-            val text = etCommand.text.toString().trim()
-            if (text.isNotEmpty()) {
-                val lower = text.lowercase()
-                if (lower in listOf("loop upload", "upload video", "send video", "loop video upload")) {
-                    etCommand.text.clear()
-                    videoPickerLauncher.launch("video/*")
-                } else {
-                    sendCommand(text)
-                    etCommand.text.clear()
-                }
-            }
-        }
+        navControl.setOnClickListener { selectTab(TAB_CONTROL) }
+        navClipboard.setOnClickListener { selectTab(TAB_CLIPBOARD) }
+        navFiles.setOnClickListener { selectTab(TAB_FILES) }
+        navSettings.setOnClickListener { selectTab(TAB_SETTINGS) }
 
-        btnAttach.setOnClickListener { filePickerLauncher.launch("*/*") }
-        btnClipboard.setOnClickListener { showPasteToPcDialog() }
-        btnBrowseFiles.setOnClickListener { showFileBrowserDialog() }
-        btnDashboard.setOnClickListener { openDashboardSheet() }
-        layoutTelemetryStrip.setOnClickListener { openDashboardSheet() }
-
-        etCommand.setOnEditorActionListener { _, actionId, _ ->
-            if (actionId == EditorInfo.IME_ACTION_SEND) {
-                btnSend.performClick()
-                true
-            } else false
-        }
-
-        btnSettings.setOnClickListener { showSettingsDialog() }
         btnRefresh.setOnClickListener { checkConnection(autoDiscoverOnFail = true) }
-        btnMore.setOnClickListener { v -> showMoreMenu(v) }
         tvConnectionStatus.setOnClickListener { checkConnection(autoDiscoverOnFail = true) }
 
-        setupQuickChips()
+        setupControlTab()
+        setupClipboardTab()
+        setupFilesTab()
+        setupSettingsTab()
+        updateTransportPill()
+        selectTab(TAB_CONTROL)
+
         checkConnection()
         handleIncomingShareIntent(intent)
         PcOutboxSyncEngine.setUiHooks(outboxUiHooks)
@@ -393,6 +424,75 @@ class MainActivity : AppCompatActivity() {
                 requestNotificationPermissionLauncher.launch(android.Manifest.permission.POST_NOTIFICATIONS)
             }
         }
+    }
+
+    private fun selectTab(tab: Int) {
+        currentTab = tab
+        tabControl.visibility = if (tab == TAB_CONTROL) View.VISIBLE else View.GONE
+        tabClipboard.visibility = if (tab == TAB_CLIPBOARD) View.VISIBLE else View.GONE
+        tabFiles.visibility = if (tab == TAB_FILES) View.VISIBLE else View.GONE
+        tabSettings.visibility = if (tab == TAB_SETTINGS) View.VISIBLE else View.GONE
+
+        val navs = listOf(
+            Triple(navControl, tvNavControl, TAB_CONTROL),
+            Triple(navClipboard, tvNavClipboard, TAB_CLIPBOARD),
+            Triple(navFiles, tvNavFiles, TAB_FILES),
+            Triple(navSettings, tvNavSettings, TAB_SETTINGS)
+        )
+        for ((container, label, id) in navs) {
+            if (id == tab) {
+                container.setBackgroundResource(R.drawable.bg_nav_item_active)
+                label.setTextColor(Color.parseColor("#38BDF8"))
+            } else {
+                container.background = null
+                label.setTextColor(Color.parseColor("#64748B"))
+            }
+        }
+
+        when (tab) {
+            TAB_CONTROL -> if (isPcConnected) fetchHeaderTelemetry()
+            TAB_CLIPBOARD -> if (isPcConnected) clipTabReloadFn?.invoke()
+            TAB_FILES -> refreshFilesVaultCard()
+            TAB_SETTINGS -> refreshSettingsTabFn?.invoke()
+        }
+    }
+
+    private fun showFeedback(message: String, isError: Boolean = false) {
+        runOnUiThread {
+            if (isFinishing || isDestroyed) return@runOnUiThread
+            tvFeedbackText.text = message
+            tvFeedbackText.setTextColor(
+                Color.parseColor(if (isError) "#FDA4AF" else "#F8FAFC")
+            )
+            val d = resources.displayMetrics.density
+            layoutFeedbackBanner.background = android.graphics.drawable.GradientDrawable().apply {
+                shape = android.graphics.drawable.GradientDrawable.RECTANGLE
+                cornerRadius = 14f * d
+                setColor(Color.parseColor(if (isError) "#E63B121D" else "#E6162235"))
+                setStroke((1f * d).toInt().coerceAtLeast(1), Color.parseColor(if (isError) "#F43F5E" else "#38BDF8"))
+            }
+            hideFeedbackRunnable?.let { feedbackHandler.removeCallbacks(it) }
+            layoutFeedbackBanner.alpha = 1f
+            layoutFeedbackBanner.visibility = View.VISIBLE
+            hideFeedbackRunnable = Runnable {
+                layoutFeedbackBanner.animate().alpha(0f).setDuration(220).withEndAction {
+                    layoutFeedbackBanner.visibility = View.GONE
+                }.start()
+            }
+            feedbackHandler.postDelayed(hideFeedbackRunnable!!, 2400)
+        }
+    }
+
+    private fun updateTransportPill() {
+        val mode = PcOutboxSyncEngine.getConnectionMode(this)
+        val active = PcOutboxSyncEngine.getActiveTransport()
+        val label = when {
+            mode == PcOutboxSyncEngine.MODE_BLUETOOTH -> "ᛒ BT"
+            mode == PcOutboxSyncEngine.MODE_WIFI -> "WI-FI"
+            active == PcOutboxSyncEngine.TRANSPORT_BLUETOOTH -> "AUTO • BT"
+            else -> "AUTO • WI-FI"
+        }
+        tvTransportPill.text = label
     }
 
     private fun getAppVersionName(): String {
@@ -418,15 +518,11 @@ class MainActivity : AppCompatActivity() {
         isForeground = true
         PcOutboxSyncEngine.setUiHooks(outboxUiHooks)
         PhotoVaultSyncEngine.setPendingDeletesHook { maybePromptPendingVaultDeletes() }
-        if (PcOutboxSyncEngine.consumeHistoryDirty() && messages.none { it.isTransferCard && it.transferState == "running" }) {
-            messages.clear()
-            loadChatHistory()
-            adapter.notifyDataSetChanged()
-        }
         if (!isPcConnected && !isCheckingConnection) {
             checkConnection(autoDiscoverOnFail = true)
         } else {
             PcBackgroundService.nudge()
+            fetchHeaderTelemetry()
         }
         telemetryHandler.removeCallbacks(telemetryRunnable)
         telemetryHandler.postDelayed(telemetryRunnable, 1200)
@@ -440,7 +536,6 @@ class MainActivity : AppCompatActivity() {
         PhotoVaultSyncEngine.setPendingDeletesHook(null)
         telemetryHandler.removeCallbacks(telemetryRunnable)
         activeDashboardSheet?.setHostPaused(true)
-        saveChatHistory()
     }
 
     override fun onDestroy() {
@@ -449,6 +544,8 @@ class MainActivity : AppCompatActivity() {
         PhotoVaultSyncEngine.setPendingDeletesHook(null)
         connectionHandler.removeCallbacks(connectionTimeoutRunnable)
         telemetryHandler.removeCallbacks(telemetryRunnable)
+        feedbackHandler.removeCallbacksAndMessages(null)
+        hudHandler.removeCallbacksAndMessages(null)
     }
 
     private fun maybePromptPendingVaultDeletes() {
@@ -507,34 +604,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     // ==========================================
-    // Persistent Timeline History
-    // ==========================================
-    private fun saveChatHistory() {
-        try {
-            val arr = JSONArray()
-            val tail = messages.takeLast(60)
-            for (m in tail) {
-                val obj = m.toJson()
-                if (obj != null) arr.put(obj)
-            }
-            prefs.edit().putString("chat_history_v3", arr.toString()).apply()
-        } catch (_: Exception) {}
-    }
-
-    private fun loadChatHistory() {
-        try {
-            val raw = prefs.getString("chat_history_v3", null) ?: return
-            val arr = JSONArray(raw)
-            for (i in 0 until arr.length()) {
-                messages.add(ChatMessage.fromJson(arr.getJSONObject(i)))
-            }
-            adapter.notifyDataSetChanged()
-            if (messages.isNotEmpty()) rvMessages.scrollToPosition(messages.size - 1)
-        } catch (_: Exception) {}
-    }
-
-    // ==========================================
-    // Header Telemetry
+    // Live Dashboard Telemetry
     // ==========================================
     private fun fetchHeaderTelemetry() {
         val reqTransport = PcOutboxSyncEngine.getActiveTransport()
@@ -544,31 +614,80 @@ class MainActivity : AppCompatActivity() {
             override fun onFailure(call: Call, e: IOException) {}
             override fun onResponse(call: Call, response: Response) {
                 val body = response.body?.string() ?: ""
+                val code = response.code
                 response.close()
-                if (reqGen != connectionGeneration.get() || reqTransport != PcOutboxSyncEngine.getActiveTransport()) return
+                if (code == 401 || reqGen != connectionGeneration.get() || reqTransport != PcOutboxSyncEngine.getActiveTransport()) return
                 try {
                     val j = JSONObject(body)
                     if (j.optString("status") == "success") {
                         val host = j.optString("hostname", "PC")
                         val cpu = j.optDouble("cpu_percent", 0.0)
                         val ramPct = j.optInt("ram_percent", 0)
+                        val ramUsed = j.optDouble("ram_used_gb", 0.0)
+                        val ramTot = j.optDouble("ram_total_gb", 0.0)
+                        val diskFree = j.optDouble("disk_free_gb", 0.0)
+                        val diskPct = j.optInt("disk_percent", 0)
+                        val uptime = j.optString("uptime_human", "")
+                        val win = j.optString("active_window", "")
                         val vol = j.optInt("volume", cachedPcVolume)
                         val muted = j.optBoolean("muted", false)
+                        val dndOn = j.optBoolean("dnd", j.optBoolean("silent_mode", false))
+                        val isLocked = j.optBoolean("locked", false)
+                        val unlockCfg = j.optBoolean("unlock_configured", false)
+                        val svcMode = j.optBoolean("service_mode", false)
                         val batObj = j.optJSONObject("battery")
+                        val timerObj = j.optJSONObject("power_timer")
                         cachedPcVolume = vol
                         connectedHostname = host
-
-                        val batStr = if (batObj != null) "  •  🔋 ${batObj.optInt("percent")}%" else ""
-                        val volIcon = if (muted || vol == 0) "🔇" else "🔊"
-                        val summary = "⚡ CPU ${cpu}%  •  🧠 RAM ${ramPct}%  •  $volIcon ${vol}%$batStr"
+                        currentDndState = dndOn
                         val outboxPending = j.optInt("outbox_pending", 0)
 
                         runOnUiThread {
                             if (reqGen != connectionGeneration.get()) return@runOnUiThread
-                            layoutTelemetryStrip.visibility = View.VISIBLE
-                            tvTelemetrySummary.text = summary
+                            tvHomeHostTitle?.text = host
+                            tvHomeCpu?.text = "${cpu.toInt()}%"
+                            pbHomeCpu?.progress = cpu.toInt().coerceIn(0, 100)
+                            tvHomeRam?.text = "$ramPct%"
+                            pbHomeRam?.progress = ramPct.coerceIn(0, 100)
+                            tvHomeDisk?.text = "${diskFree.toInt()}G"
+                            pbHomeDisk?.progress = diskPct.coerceIn(0, 100)
+
+                            if (batObj != null) {
+                                val bp = batObj.optInt("percent", 0)
+                                val plugged = batObj.optBoolean("plugged", false)
+                                tvHomeBatteryBadge?.visibility = View.VISIBLE
+                                tvHomeBatteryBadge?.text = "🔋 $bp%${if (plugged) " ⚡" else ""}"
+                            } else {
+                                tvHomeBatteryBadge?.visibility = View.GONE
+                            }
+
+                            val extra = StringBuilder()
+                            if (uptime.isNotEmpty()) extra.append("🕒 $uptime")
+                            if (ramTot > 0) extra.append("  •  RAM $ramUsed/$ramTot GB")
+                            if (win.isNotEmpty()) extra.append("\n🪟 $win")
+                            tvHomeExtraInfo?.text = extra.toString().ifEmpty { "Online & ready" }
+
+                            tvTileVolumeIcon?.text = if (muted || vol == 0) "🔇" else if (vol < 35) "🔉" else "🔊"
+                            tvTileVolumeSub?.text = if (muted) "Muted • Tap slider" else "Volume $vol% • Slider"
+
+                            renderDndToggle(dndOn)
+                            renderHeroUnlock(isLocked, unlockCfg, svcMode)
+
+                            if (timerObj != null) {
+                                val act = timerObj.optString("action", "Timer").replaceFirstChar { it.uppercase() }
+                                val rem = timerObj.optString("remaining_human", "")
+                                layoutHomeActiveTimer?.visibility = View.VISIBLE
+                                tvHomeTimerText?.text = "⏱️ $act in $rem"
+                            } else {
+                                layoutHomeActiveTimer?.visibility = View.GONE
+                            }
+
+                            updateTransportPill()
                             if (isPcConnected) {
                                 tvConnectionStatus.text = formatConnectedStatus(host)
+                            }
+                            if (currentTab == TAB_FILES) {
+                                refreshFilesVaultCard()
                             }
                         }
                         if (outboxPending > 0) {
@@ -640,20 +759,197 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun setupQuickChips() {
-        findViewById<TextView>(R.id.chipScreenControl)?.setOnClickListener { openScreenControlDialog() }
-        findViewById<TextView>(R.id.chipUnlockPc)?.setOnClickListener { triggerRemoteUnlock() }
-        chipBtSpeaker = findViewById(R.id.chipBtSpeaker)
-        chipBtSpeaker?.setOnClickListener { toggleBtSpeakerMode() }
+    private fun setupControlTab() {
+        cardHeroUnlock = findViewById(R.id.cardHeroUnlock)
+        tvHeroUnlockTitle = findViewById(R.id.tvHeroUnlockTitle)
+        tvHeroUnlockSub = findViewById(R.id.tvHeroUnlockSub)
+        tvHeroUnlockBadge = findViewById(R.id.tvHeroUnlockBadge)
+        tvHomeHostTitle = findViewById(R.id.tvHomeHostTitle)
+        tvHomeBatteryBadge = findViewById(R.id.tvHomeBatteryBadge)
+        tvHomeCpu = findViewById(R.id.tvHomeCpu)
+        pbHomeCpu = findViewById(R.id.pbHomeCpu)
+        tvHomeRam = findViewById(R.id.tvHomeRam)
+        pbHomeRam = findViewById(R.id.pbHomeRam)
+        tvHomeDisk = findViewById(R.id.tvHomeDisk)
+        pbHomeDisk = findViewById(R.id.pbHomeDisk)
+        tvHomeExtraInfo = findViewById(R.id.tvHomeExtraInfo)
+        layoutHomeActiveTimer = findViewById(R.id.layoutHomeActiveTimer)
+        tvHomeTimerText = findViewById(R.id.tvHomeTimerText)
+        tvTileVolumeIcon = findViewById(R.id.tvTileVolumeIcon)
+        tvTileVolumeSub = findViewById(R.id.tvTileVolumeSub)
+        tileBtSpeaker = findViewById(R.id.tileBtSpeaker)
+        tvTileBtSpeakerTitle = findViewById(R.id.tvTileBtSpeakerTitle)
+        tvTileBtSpeakerSub = findViewById(R.id.tvTileBtSpeakerSub)
+        btnHomeDndToggle = findViewById(R.id.btnHomeDndToggle)
+
+        cardHeroUnlock?.setOnClickListener { triggerRemoteUnlock() }
+        renderHeroUnlock(locked = false, configured = false, serviceMode = false)
+
+        findViewById<View>(R.id.tileScreenControl)?.setOnClickListener { openScreenControlDialog() }
+        findViewById<View>(R.id.tileTrackpad)?.setOnClickListener { openTrackpadDialog() }
+        findViewById<View>(R.id.tileVolume)?.setOnClickListener {
+            fetchCurrentPcVolume()
+            showVolumeBottomSheet(cachedPcVolume)
+        }
+        tileBtSpeaker?.setOnClickListener { toggleBtSpeakerMode() }
         renderBtSpeakerChip()
-        findViewById<TextView>(R.id.chipTrackpad)?.setOnClickListener { openTrackpadDialog() }
-        findViewById<TextView>(R.id.chipBrowseFiles)?.setOnClickListener { showFileBrowserDialog() }
-        findViewById<TextView>(R.id.chipClipboardHistory)?.setOnClickListener { showClipboardHistoryDialog() }
-        findViewById<TextView>(R.id.chipScreenshotHub)?.setOnClickListener { showScreenshotHubDialog() }
-        findViewById<TextView>(R.id.chipSoundSlider)?.setOnClickListener { sendCommand("sound") }
-        findViewById<TextView>(R.id.chipLoopVideo)?.setOnClickListener { showLoopVideoOptionsDialog() }
-        findViewById<TextView>(R.id.chipPowerHub)?.setOnClickListener { openDashboardSheet() }
-        findViewById<TextView>(R.id.chipStatus)?.setOnClickListener { sendCommand("status") }
+        findViewById<View>(R.id.tileLooper)?.setOnClickListener { showLoopVideoOptionsDialog() }
+        findViewById<View>(R.id.tileScreenshot)?.setOnClickListener { showScreenshotHubDialog() }
+
+        findViewById<View>(R.id.btnHomeScreenOff)?.setOnClickListener { sendCommand("screen off") }
+        findViewById<View>(R.id.btnHomeScreenOn)?.setOnClickListener { sendCommand("screen on") }
+        findViewById<View>(R.id.btnHomeLock)?.setOnClickListener { sendCommand("lock") }
+        findViewById<View>(R.id.btnHomeSleep)?.setOnClickListener {
+            AlertDialog.Builder(this)
+                .setTitle("Sleep PC")
+                .setMessage("Put PC to Sleep now?")
+                .setPositiveButton("Yes") { _, _ -> sendCommand("sleep") }
+                .setNegativeButton("Cancel", null)
+                .show()
+        }
+        findViewById<View>(R.id.btnHomeSleep15)?.setOnClickListener { sendCommand("sleep 15m") }
+        findViewById<View>(R.id.btnHomeSleep30)?.setOnClickListener { sendCommand("sleep 30m") }
+        findViewById<View>(R.id.btnHomeSleep60)?.setOnClickListener { sendCommand("sleep 1h") }
+        findViewById<View>(R.id.btnHomeRain15)?.setOnClickListener { sendCommand("sleep rain 15m") }
+        findViewById<View>(R.id.btnHomeCancelTimer)?.setOnClickListener {
+            sendCommand("cancel")
+            layoutHomeActiveTimer?.visibility = View.GONE
+        }
+        btnHomeDndToggle?.setOnClickListener { toggleDndMode() }
+        findViewById<View>(R.id.btnHomeRestart)?.setOnClickListener {
+            AlertDialog.Builder(this)
+                .setTitle("Restart PC")
+                .setMessage("Are you sure you want to restart the PC?")
+                .setPositiveButton("Yes") { _, _ -> sendCommand("restart") }
+                .setNegativeButton("Cancel", null)
+                .show()
+        }
+        findViewById<View>(R.id.btnHomeShutdown)?.setOnClickListener {
+            AlertDialog.Builder(this)
+                .setTitle("Shutdown PC")
+                .setMessage("Are you sure you want to shut down the PC?")
+                .setPositiveButton("Yes") { _, _ -> sendCommand("shutdown") }
+                .setNegativeButton("Cancel", null)
+                .show()
+        }
+    }
+
+    private fun renderHeroUnlock(locked: Boolean, configured: Boolean, serviceMode: Boolean) {
+        val bioOn = prefs.getBoolean("unlock_require_biometric", true)
+        tvHeroUnlockBadge?.text = if (bioOn) "BIOMETRIC" else "1-TAP"
+        if (!serviceMode) {
+            cardHeroUnlock?.setBackgroundResource(R.drawable.bg_card_hero_idle)
+            tvHeroUnlockTitle?.text = "Unlock PC"
+            tvHeroUnlockSub?.text = if (isPcConnected) "Install PCController MSI to enable" else "Waiting for PC connection..."
+            return
+        }
+        if (locked) {
+            cardHeroUnlock?.setBackgroundResource(R.drawable.bg_card_hero_emerald)
+            tvHeroUnlockTitle?.text = "PC Locked — Unlock Now"
+            tvHeroUnlockSub?.text = if (configured) {
+                if (bioOn) "Tap & verify fingerprint to unlock" else "Tap to unlock immediately"
+            } else {
+                "Tap to unlock (one-time password)"
+            }
+        } else {
+            cardHeroUnlock?.setBackgroundResource(R.drawable.bg_card_hero_idle)
+            tvHeroUnlockTitle?.text = "Remote Unlock Ready"
+            tvHeroUnlockSub?.text = if (bioOn) "PC is currently unlocked • Biometric ON" else "PC is currently unlocked"
+        }
+    }
+
+    private fun renderDndToggle(on: Boolean) {
+        currentDndState = on
+        val btn = btnHomeDndToggle ?: return
+        btn.text = if (on) "🌙 PC Focus Mode (DND): ON — Zero Popups" else "🌙 PC Focus Mode (DND): OFF"
+        btn.setTextColor(Color.parseColor(if (on) "#DDD6FE" else "#94A3B8"))
+        if (on) {
+            val d = resources.displayMetrics.density
+            btn.background = android.graphics.drawable.GradientDrawable().apply {
+                shape = android.graphics.drawable.GradientDrawable.RECTANGLE
+                cornerRadius = 20f * d
+                setColor(Color.parseColor("#2E1065"))
+                setStroke((1f * d).toInt().coerceAtLeast(1), Color.parseColor("#8B5CF6"))
+            }
+        } else {
+            btn.setBackgroundResource(R.drawable.bg_chip)
+        }
+    }
+
+    private fun toggleDndMode() {
+        val next = !currentDndState
+        val body = JSONObject().put("enabled", next).toString().toRequestBody("application/json".toMediaType())
+        val req = Request.Builder().url("${getBaseUrl()}/api/dnd").post(body).build()
+        client.newCall(req).enqueue(object : Callback {
+            override fun onFailure(call: Call, e: IOException) {
+                showFeedback("❌ Could not toggle Focus Mode", isError = true)
+            }
+            override fun onResponse(call: Call, response: Response) {
+                val respText = response.body?.string() ?: ""
+                val ok = response.isSuccessful
+                response.close()
+                if (!ok) {
+                    showFeedback("❌ Focus Mode error (HTTP ${response.code})", isError = true)
+                    return
+                }
+                try {
+                    val state = JSONObject(respText).optBoolean("enabled", next)
+                    runOnUiThread { renderDndToggle(state) }
+                    showFeedback(if (state) "🌙 Focus Mode ON" else "☀️ Focus Mode OFF")
+                } catch (_: Exception) {}
+            }
+        })
+    }
+
+    private fun setupFilesTab() {
+        layoutActiveTransfers = findViewById(R.id.layoutActiveTransfers)
+        rvActiveTransfers = findViewById(R.id.rvActiveTransfers)
+        tvFilesVaultTitle = findViewById(R.id.tvFilesVaultTitle)
+        tvFilesVaultStatus = findViewById(R.id.tvFilesVaultStatus)
+        swFilesVaultSync = findViewById(R.id.swFilesVaultSync)
+
+        transferAdapter = TransferCardAdapter(activeTransfers) { card -> cancelTransferCard(card) }
+        rvActiveTransfers?.layoutManager = LinearLayoutManager(this)
+        rvActiveTransfers?.adapter = transferAdapter
+
+        findViewById<View>(R.id.cardOpenFileExplorer)?.setOnClickListener { showFileBrowserDialog() }
+        findViewById<View>(R.id.btnFilesSendAny)?.setOnClickListener { filePickerLauncher.launch("*/*") }
+        findViewById<View>(R.id.btnFilesLoopVideo)?.setOnClickListener { videoPickerLauncher.launch("video/*") }
+
+        swFilesVaultSync?.setOnCheckedChangeListener { _, isChecked ->
+            if (isChecked) {
+                handleVaultSyncRequest(false)
+            } else {
+                PhotoVaultSyncEngine.setAutoSyncEnabled(this, false)
+                tvFilesVaultStatus?.text = "Auto-backup paused"
+            }
+        }
+        findViewById<View>(R.id.btnFilesVaultSyncNow)?.setOnClickListener {
+            handleVaultSyncRequest(true)
+            val letter = PhotoVaultSyncEngine.getCachedDriveLetter(this)
+            tvFilesVaultStatus?.text = "Starting backup to Drive $letter:..."
+        }
+        refreshFilesVaultCard()
+    }
+
+    private fun refreshFilesVaultCard() {
+        val letter = PhotoVaultSyncEngine.getCachedDriveLetter(this)
+        tvFilesVaultTitle?.text = "📸 Photo Vault (Drive $letter:)"
+        tvFilesVaultStatus?.text = PhotoVaultSyncEngine.getLastStatusText(this)
+        val sw = swFilesVaultSync ?: return
+        val enabled = PhotoVaultSyncEngine.isAutoSyncEnabled(this)
+        if (sw.isChecked != enabled) {
+            sw.setOnCheckedChangeListener(null)
+            sw.isChecked = enabled
+            sw.setOnCheckedChangeListener { _, isChecked ->
+                if (isChecked) {
+                    handleVaultSyncRequest(false)
+                } else {
+                    PhotoVaultSyncEngine.setAutoSyncEnabled(this, false)
+                    tvFilesVaultStatus?.text = "Auto-backup paused"
+                }
+            }
+        }
     }
 
     private fun openScreenControlDialog(screen: String = "all") {
@@ -683,22 +979,25 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun renderBtSpeakerChip() {
-        val chip = chipBtSpeaker ?: return
+        val tile = tileBtSpeaker ?: return
         if (isBtSpeakerActive) {
-            chip.text = "🔊 BT Speaker ON"
-            chip.setTextColor(Color.parseColor("#CFFAFE"))
+            tvTileBtSpeakerTitle?.text = "BT Speaker ON"
+            tvTileBtSpeakerTitle?.setTextColor(Color.parseColor("#CFFAFE"))
+            tvTileBtSpeakerSub?.text = "Audio routed to phone"
+            tvTileBtSpeakerSub?.setTextColor(Color.parseColor("#7DD3FC"))
             val density = resources.displayMetrics.density
-            val bg = android.graphics.drawable.GradientDrawable().apply {
+            tile.background = android.graphics.drawable.GradientDrawable().apply {
                 shape = android.graphics.drawable.GradientDrawable.RECTANGLE
-                cornerRadius = 20f * density
+                cornerRadius = 16f * density
                 setColor(Color.parseColor("#083344"))
                 setStroke((1.5f * density).toInt().coerceAtLeast(1), Color.parseColor("#38BDF8"))
             }
-            chip.background = bg
         } else {
-            chip.text = "🔊 BT Speaker"
-            chip.setTextColor(resources.getColor(R.color.text_primary, null))
-            chip.setBackgroundResource(R.drawable.bg_chip)
+            tvTileBtSpeakerTitle?.text = "BT Speaker"
+            tvTileBtSpeakerTitle?.setTextColor(resources.getColor(R.color.text_primary, null))
+            tvTileBtSpeakerSub?.text = "Phone audio • OFF"
+            tvTileBtSpeakerSub?.setTextColor(resources.getColor(R.color.text_muted, null))
+            tile.setBackgroundResource(R.drawable.bg_card_interactive)
         }
     }
 
@@ -727,7 +1026,7 @@ class MainActivity : AppCompatActivity() {
         }
         runWhenConnected(description = if (want) "enable PC BT Speaker" else "disable PC BT Speaker") {
             isBtSpeakerBusy = true
-            chipBtSpeaker?.text = if (want) "⏳ Connecting..." else "⏳ Stopping..."
+            tvTileBtSpeakerSub?.text = if (want) "Connecting..." else "Stopping..."
             val payload = JSONObject().apply {
                 put("enabled", want)
                 val mac = BluetoothTunnelManager.getSavedMac(this@MainActivity)
@@ -740,7 +1039,7 @@ class MainActivity : AppCompatActivity() {
                     isBtSpeakerBusy = false
                     runOnUiThread {
                         renderBtSpeakerChip()
-                        Toast.makeText(this@MainActivity, "❌ BT Speaker error: ${e.message}", Toast.LENGTH_LONG).show()
+                        showFeedback("❌ BT Speaker error: ${e.message}", isError = true)
                     }
                 }
                 override fun onResponse(call: Call, response: Response) {
@@ -756,8 +1055,7 @@ class MainActivity : AppCompatActivity() {
                     } catch (_: Exception) {}
                     runOnUiThread {
                         renderBtSpeakerChip()
-                        addPcMessage(msg)
-                        Toast.makeText(this@MainActivity, msg, Toast.LENGTH_LONG).show()
+                        showFeedback(msg, isError = !ok)
                         fetchCurrentPcVolume()
                     }
                 }
@@ -769,8 +1067,8 @@ class MainActivity : AppCompatActivity() {
         val token = prefs.getString("auth_token", "") ?: ""
         RemoteUnlockHelper.startUnlockFlow(this, client, getBaseUrl(), token) { ok, msg ->
             runOnUiThread {
-                Toast.makeText(this, (if (ok) "🔓 " else "⚠️ ") + msg, Toast.LENGTH_LONG).show()
-                addPcMessage((if (ok) "🔓 " else "⚠️ ") + msg)
+                showFeedback((if (ok) "🔓 " else "⚠️ ") + msg, isError = !ok)
+                if (ok) fetchHeaderTelemetry()
             }
         }
     }
@@ -794,7 +1092,7 @@ class MainActivity : AppCompatActivity() {
     private fun showScreenshotHubDialog() {
         val options = arrayOf(
             "🎯 Live Screen Clicker (Aim & Tap + Auto-Refresh)",
-            "📸 Capture All Displays (to Chat)",
+            "📸 Capture All Displays (Preview)",
             "🖥️ Capture Display 1 (Primary)",
             "🖥️ Capture Display 2 (Secondary)"
         )
@@ -887,8 +1185,7 @@ class MainActivity : AppCompatActivity() {
                 val baseUrl = getBaseUrl()
                 tvConnectionStatus.text = "🔴 Connection Timeout (${PcOutboxSyncEngine.getTransportDisplayBadge(this)})"
                 tvConnectionStatus.setTextColor(Color.parseColor("#EF4444"))
-                addPcMessage("⏳ Timed out waiting for PC connection ($baseUrl).")
-                Toast.makeText(this, "❌ Timed out waiting for PC", Toast.LENGTH_LONG).show()
+                showFeedback("⏳ Timed out waiting for PC ($baseUrl)", isError = true)
             }
         }
     }
@@ -899,6 +1196,10 @@ class MainActivity : AppCompatActivity() {
         connectionHandler.removeCallbacks(connectionTimeoutRunnable)
         tvConnectionStatus.text = formatConnectedStatus(connectedHostname)
         tvConnectionStatus.setTextColor(Color.parseColor("#10B981"))
+        updateTransportPill()
+        fetchHeaderTelemetry()
+        fetchBtSpeakerState()
+        if (currentTab == TAB_CLIPBOARD) clipTabReloadFn?.invoke()
 
         val actionsToRun: List<() -> Unit>
         synchronized(pendingConnectionActions) {
@@ -919,7 +1220,8 @@ class MainActivity : AppCompatActivity() {
         connectionHandler.removeCallbacks(connectionTimeoutRunnable)
         tvConnectionStatus.text = formatDisconnectedStatus(baseUrl)
         tvConnectionStatus.setTextColor(Color.parseColor("#EF4444"))
-        layoutTelemetryStrip.visibility = View.GONE
+        updateTransportPill()
+        tvHomeExtraInfo?.text = "PC offline — waiting to reconnect"
 
         val hadPendingActions: Boolean
         synchronized(pendingConnectionActions) {
@@ -927,8 +1229,7 @@ class MainActivity : AppCompatActivity() {
             pendingConnectionActions.clear()
         }
         if (hadPendingActions) {
-            addPcMessage(errorMessage ?: "❌ Could not connect to PC (${PcOutboxSyncEngine.getTransportDisplayBadge(this)}).")
-            Toast.makeText(this, "❌ Could not connect to PC", Toast.LENGTH_LONG).show()
+            showFeedback(errorMessage ?: "❌ Could not connect to PC", isError = true)
         }
     }
 
@@ -1269,19 +1570,33 @@ class MainActivity : AppCompatActivity() {
                 response.close()
                 try {
                     val json = JSONObject(respStr)
-                    if (json.optString("status") == "approved") {
+                    val status = json.optString("status")
+                    if (status == "approved" && json.has("auth_token")) {
                         runOnUiThread { onPairingApproved(json.getString("auth_token")) }
+                    } else if (status == "busy") {
+                        runOnUiThread {
+                            if (!isPairingCancelled) {
+                                pairingDialog?.dismiss()
+                                showFeedback("⏳ Pairing prompt already active on PC", isError = true)
+                            }
+                        }
                     } else {
-                        startPollingPairStatus(baseUrl, deviceId, 0)
+                        val pairNonce = json.optString("pair_nonce", "")
+                        startPollingPairStatus(baseUrl, deviceId, pairNonce, 0)
                     }
                 } catch (_: Exception) {
-                    startPollingPairStatus(baseUrl, deviceId, 0)
+                    runOnUiThread {
+                        if (!isPairingCancelled) {
+                            pairingDialog?.dismiss()
+                            showFeedback("❌ Invalid pairing response from PC", isError = true)
+                        }
+                    }
                 }
             }
         })
     }
 
-    private fun startPollingPairStatus(baseUrl: String, deviceId: String, attempt: Int) {
+    private fun startPollingPairStatus(baseUrl: String, deviceId: String, pairNonce: String, attempt: Int) {
         if (isPairingCancelled || attempt > 42) {
             if (attempt > 42) {
                 runOnUiThread {
@@ -1295,26 +1610,41 @@ class MainActivity : AppCompatActivity() {
         }
         pairingHandler.postDelayed({
             if (isPairingCancelled) return@postDelayed
-            val req = Request.Builder().url("$baseUrl/api/auth/pair_status?device_id=$deviceId").get().build()
+            val qs = "device_id=${URLEncoder.encode(deviceId, "UTF-8")}&nonce=${URLEncoder.encode(pairNonce, "UTF-8")}"
+            val req = Request.Builder().url("$baseUrl/api/auth/pair_status?$qs").get().build()
             client.newCall(req).enqueue(object : Callback {
-                override fun onFailure(call: Call, e: IOException) = startPollingPairStatus(baseUrl, deviceId, attempt + 1)
+                override fun onFailure(call: Call, e: IOException) = startPollingPairStatus(baseUrl, deviceId, pairNonce, attempt + 1)
                 override fun onResponse(call: Call, response: Response) {
                     val str = response.body?.string() ?: ""
                     response.close()
                     try {
                         val json = JSONObject(str)
                         when (json.optString("status")) {
-                            "approved" -> runOnUiThread { onPairingApproved(json.getString("auth_token")) }
+                            "approved" -> {
+                                val tok = json.optString("auth_token", "")
+                                if (tok.isNotEmpty()) {
+                                    runOnUiThread { onPairingApproved(tok) }
+                                } else {
+                                    runOnUiThread {
+                                        pairingDialog?.dismiss()
+                                        showFeedback("❌ Pairing token missing — please try again", isError = true)
+                                    }
+                                }
+                            }
                             "rejected" -> runOnUiThread {
                                 pairingDialog?.dismiss()
                                 Toast.makeText(this@MainActivity, "❌ Pairing declined on PC", Toast.LENGTH_LONG).show()
                                 tvConnectionStatus.text = "❌ Pairing Declined"
                                 tvConnectionStatus.setTextColor(Color.parseColor("#EF4444"))
                             }
-                            else -> startPollingPairStatus(baseUrl, deviceId, attempt + 1)
+                            "unauthorized", "already_paired", "not_found" -> runOnUiThread {
+                                pairingDialog?.dismiss()
+                                showFeedback("🔒 Pairing session expired — tap Refresh to retry", isError = true)
+                            }
+                            else -> startPollingPairStatus(baseUrl, deviceId, pairNonce, attempt + 1)
                         }
                     } catch (_: Exception) {
-                        startPollingPairStatus(baseUrl, deviceId, attempt + 1)
+                        startPollingPairStatus(baseUrl, deviceId, pairNonce, attempt + 1)
                     }
                 }
             })
@@ -1464,11 +1794,12 @@ class MainActivity : AppCompatActivity() {
             override fun onFailure(call: Call, e: IOException) {
                 runOnUiThread {
                     if (expectedGen != connectionGeneration.get()) return@runOnUiThread
-                    markConnected(baseUrl)
+                    markDisconnected(baseUrl, "🔴 Auth check failed ($baseUrl)")
                 }
             }
             override fun onResponse(call: Call, response: Response) {
                 val code = response.code
+                val ok = response.isSuccessful
                 response.close()
                 runOnUiThread {
                     if (expectedGen != connectionGeneration.get()) return@runOnUiThread
@@ -1479,9 +1810,11 @@ class MainActivity : AppCompatActivity() {
                         tvConnectionStatus.text = "🔒 Pairing Required ($baseUrl)"
                         tvConnectionStatus.setTextColor(Color.parseColor("#F59E0B"))
                         startDevicePairingFlow()
-                    } else {
+                    } else if (ok) {
                         markConnected(baseUrl)
                         fetchCurrentPcVolume()
+                    } else {
+                        markDisconnected(baseUrl, "🔴 PC error (HTTP $code)")
                     }
                 }
             }
@@ -1489,10 +1822,9 @@ class MainActivity : AppCompatActivity() {
     }
 
     // ==========================================
-    // Commands Execution
+    // Commands Execution (Zero Chat Clutter)
     // ==========================================
     private fun sendCommand(command: String, isRetry: Boolean = false) {
-        if (!isRetry) addUserMessage(command)
         val baseUrl = getBaseUrl()
         val jsonPayload = JSONObject().put("command", command).toString()
         val request = Request.Builder()
@@ -1507,12 +1839,12 @@ class MainActivity : AppCompatActivity() {
                         tryFallbackOrDiscover(
                             onSuccess = { sendCommand(command, isRetry = true) },
                             onFailed = {
-                                addPcMessage("❌ Could not connect to PC (${PcOutboxSyncEngine.getTransportDisplayBadge(this@MainActivity)}).")
+                                showFeedback("❌ PC unreachable (${PcOutboxSyncEngine.getTransportDisplayBadge(this@MainActivity)})", isError = true)
                                 markDisconnected(baseUrl)
                             }
                         )
                     } else {
-                        addPcMessage("❌ Could not connect to PC (${PcOutboxSyncEngine.getTransportDisplayBadge(this@MainActivity)}).")
+                        showFeedback("❌ Could not connect to PC", isError = true)
                         markDisconnected(baseUrl)
                     }
                 }
@@ -1520,11 +1852,30 @@ class MainActivity : AppCompatActivity() {
 
             override fun onResponse(call: Call, response: Response) {
                 val body = response.body?.string() ?: ""
+                val code = response.code
+                val ok = response.isSuccessful
                 response.close()
-                var reply = body
+
+                if (code == 401) {
+                    runOnUiThread {
+                        prefs.edit().remove("auth_token").apply()
+                        isPcConnected = false
+                        showFeedback("🔒 Pairing required", isError = true)
+                        startDevicePairingFlow()
+                    }
+                    return
+                }
+                if (!ok) {
+                    var errMsg = "Server error (HTTP $code)"
+                    try { errMsg = JSONObject(body).optString("message", errMsg) } catch (_: Exception) {}
+                    showFeedback("❌ $errMsg", isError = true)
+                    return
+                }
+
+                var reply = ""
                 var imageUrl: String? = null
                 var isVolumeControl = false
-                var volumeLevel = 50
+                var volumeLevel = cachedPcVolume
                 val cmdClean = command.trim().lowercase()
                 val isSoundCmd = cmdClean in listOf("sound", "vol", "volume", "صوت", "s", "mute", "كتم") ||
                         cmdClean.startsWith("sound") || cmdClean.startsWith("vol") || cmdClean.startsWith("s ")
@@ -1537,7 +1888,7 @@ class MainActivity : AppCompatActivity() {
                     }
                     if (isSoundCmd || json.optString("type") == "volume" || json.has("volume")) {
                         isVolumeControl = true
-                        volumeLevel = json.optInt("volume", 50)
+                        volumeLevel = json.optInt("volume", cachedPcVolume)
                         cachedPcVolume = volumeLevel
                     }
                 } catch (_: Exception) {
@@ -1545,14 +1896,17 @@ class MainActivity : AppCompatActivity() {
                 }
 
                 runOnUiThread {
-                    markConnected(baseUrl)
-                    addPcMessage(
-                        if (reply.isNotEmpty()) reply else "✅ Command executed.",
-                        imageUrl = imageUrl,
-                        isVolumeControl = isVolumeControl,
-                        volumeLevel = volumeLevel
-                    )
-                    if (isVolumeControl) showVolumeBottomSheet(volumeLevel)
+                    if (!isPcConnected) markConnected(baseUrl)
+                    if (!imageUrl.isNullOrEmpty()) {
+                        showFullscreenImage(imageUrl)
+                    }
+                    if (isVolumeControl) {
+                        tvTileVolumeSub?.text = "Volume $volumeLevel% • Slider"
+                        showVolumeBottomSheet(volumeLevel)
+                    }
+                    val concise = reply.lineSequence().firstOrNull()?.take(90) ?: "✅ Done"
+                    showFeedback(concise)
+                    fetchHeaderTelemetry()
                 }
             }
         })
@@ -1602,7 +1956,8 @@ class MainActivity : AppCompatActivity() {
         val sizeFormatted = formatFileSize(fileSize)
         val localCardId = UUID.randomUUID().toString()
         if (!isRetry) {
-            addUserMessage(if (playLoop) "🎬 Uploading & Looping: $fileName ($sizeFormatted)" else "📎 Sending: $fileName ($sizeFormatted)")
+            runOnUiThread { selectTab(TAB_FILES) }
+            showFeedback(if (playLoop) "🎬 Uploading & Looping: $fileName" else "📤 Sending: $fileName")
         }
 
         val card = ChatMessage(
@@ -1733,9 +2088,15 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun addOrUpdateTransferCard(card: ChatMessage) {
-        messages.add(card)
-        adapter.notifyItemInserted(messages.size - 1)
-        rvMessages.smoothScrollToPosition(messages.size - 1)
+        val existingIdx = activeTransfers.indexOfFirst { it.id == card.id }
+        if (existingIdx != -1) {
+            activeTransfers[existingIdx] = card
+            transferAdapter.notifyItemChanged(existingIdx)
+        } else {
+            activeTransfers.add(0, card)
+            transferAdapter.notifyItemInserted(0)
+        }
+        layoutActiveTransfers?.visibility = View.VISIBLE
     }
 
     private fun updateTransferCard(
@@ -1747,16 +2108,32 @@ class MainActivity : AppCompatActivity() {
         canCancel: Boolean? = null,
         state: String? = null
     ) {
-        val idx = messages.indexOfFirst { it.id == cardId }
+        val idx = activeTransfers.indexOfFirst { it.id == cardId }
         if (idx == -1) return
-        val m = messages[idx]
+        val m = activeTransfers[idx]
         if (title != null) m.transferTitle = title
         if (detail != null) m.transferDetail = detail
         if (progress != null) m.transferProgress = progress
         if (badge != null) m.transferBadge = badge
         if (canCancel != null) m.transferCanCancel = canCancel
         if (state != null) m.transferState = state
-        adapter.notifyItemChanged(idx, ChatAdapter.PAYLOAD_TRANSFER_PROGRESS)
+        transferAdapter.notifyItemChanged(idx, TransferCardAdapter.PAYLOAD_PROGRESS)
+        if (state != null && state != "running") {
+            scheduleTransferCardAutoRemove(cardId)
+        }
+    }
+
+    private fun scheduleTransferCardAutoRemove(cardId: String) {
+        Handler(Looper.getMainLooper()).postDelayed({
+            val idx = activeTransfers.indexOfFirst { it.id == cardId && it.transferState != "running" }
+            if (idx != -1) {
+                activeTransfers.removeAt(idx)
+                transferAdapter.notifyItemRemoved(idx)
+            }
+            if (activeTransfers.isEmpty()) {
+                layoutActiveTransfers?.visibility = View.GONE
+            }
+        }, 5500L)
     }
 
     // ==========================================
@@ -2157,8 +2534,8 @@ class MainActivity : AppCompatActivity() {
                     if (json.optString("status") == "success") {
                         val jobId = json.optString("job_id", "")
                         runOnUiThread {
-                            val idx = messages.indexOfFirst { it.id == cardId }
-                            if (idx != -1 && jobId.isNotEmpty()) messages[idx].transferJobId = jobId
+                            val idx = activeTransfers.indexOfFirst { it.id == cardId }
+                            if (idx != -1 && jobId.isNotEmpty()) activeTransfers[idx].transferJobId = jobId
                             Toast.makeText(this@MainActivity, "✨ Smooth transfer started on PC!", Toast.LENGTH_SHORT).show()
                         }
                         if (jobId.isNotEmpty()) {
@@ -2188,7 +2565,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         connectionHandler.postDelayed({
-            val card = messages.firstOrNull { it.id == cardId } ?: return@postDelayed
+            val card = activeTransfers.firstOrNull { it.id == cardId } ?: return@postDelayed
             if (card.transferState != "running") return@postDelayed
 
             val req = Request.Builder().url("${getBaseUrl()}/api/transfers?id=$jobId").get().build()
@@ -2398,18 +2775,6 @@ class MainActivity : AppCompatActivity() {
         return "$bytes B"
     }
 
-    private fun addUserMessage(text: String) {
-        messages.add(ChatMessage(text, isUser = true, time = timeFormat.format(Date())))
-        adapter.notifyItemInserted(messages.size - 1)
-        rvMessages.smoothScrollToPosition(messages.size - 1)
-    }
-
-    private fun addPcMessage(text: String, imageUrl: String? = null, isVolumeControl: Boolean = false, volumeLevel: Int = 50) {
-        messages.add(ChatMessage(text, isUser = false, time = timeFormat.format(Date()), imageUrl = imageUrl, isVolumeControl = isVolumeControl, volumeLevel = volumeLevel))
-        adapter.notifyItemInserted(messages.size - 1)
-        rvMessages.smoothScrollToPosition(messages.size - 1)
-    }
-
     private var lastVolumeSendTime = 0L
     private var pendingVolumeRunnable: Runnable? = null
     private val volumeHandler = Handler(Looper.getMainLooper())
@@ -2535,13 +2900,10 @@ class MainActivity : AppCompatActivity() {
     }
 
     // ==========================================
-    // Settings, Updates (SemVer) & More Menu
+    // Settings Tab (Inline — v6.0.0) & Updates
     // ==========================================
-    private fun showSettingsDialog() {
-        val dialog = BottomSheetDialog(this)
-        val view = LayoutInflater.from(this).inflate(R.layout.bottom_sheet_settings, null)
-        dialog.setContentView(view)
-
+    private fun setupSettingsTab() {
+        val view = tabSettings
         val btnModeAuto = view.findViewById<TextView>(R.id.btnModeAuto)
         val btnModeWifi = view.findViewById<TextView>(R.id.btnModeWifi)
         val btnModeBluetooth = view.findViewById<TextView>(R.id.btnModeBluetooth)
@@ -2555,19 +2917,23 @@ class MainActivity : AppCompatActivity() {
         val etPort = view.findViewById<EditText>(R.id.etPort)
         val btnAutoDiscover = view.findViewById<View>(R.id.btnAutoDiscover)
         val tvAutoDiscoverText = view.findViewById<TextView>(R.id.tvAutoDiscoverText)
+        val switchBiometricUnlock = view.findViewById<SwitchCompat>(R.id.switchBiometricUnlock)
         val switchKeepBackground = view.findViewById<SwitchCompat>(R.id.switchKeepBackground)
         val switchHwVolume = view.findViewById<SwitchCompat>(R.id.switchHwVolume)
         val switchPreferSsh = view.findViewById<SwitchCompat>(R.id.switchPreferSsh)
         val btnTestPcToast = view.findViewById<View>(R.id.btnTestPcToast)
         val btnCheckUpdates = view.findViewById<View>(R.id.btnCheckUpdates)
         val tvCheckUpdatesText = view.findViewById<TextView>(R.id.tvCheckUpdatesText)
-        val btnCloseSettings = view.findViewById<ImageButton>(R.id.btnCloseSettings)
         val btnSaveSettings = view.findViewById<View>(R.id.btnSaveSettings)
+        val btnRePair = view.findViewById<View>(R.id.btnRePair)
+        val tvPairStatusText = view.findViewById<TextView>(R.id.tvPairStatusText)
         val tvPairBadge = view.findViewById<TextView>(R.id.tvPairBadge)
         val tvVersionBadge = view.findViewById<TextView>(R.id.tvVersionBadge)
 
         var selectedMode = PcOutboxSyncEngine.getConnectionMode(this)
+
         fun renderModeUi() {
+            selectedMode = PcOutboxSyncEngine.getConnectionMode(this)
             val pills = listOf(
                 Pair(btnModeAuto, PcOutboxSyncEngine.MODE_AUTO),
                 Pair(btnModeWifi, PcOutboxSyncEngine.MODE_WIFI),
@@ -2593,10 +2959,29 @@ class MainActivity : AppCompatActivity() {
                 val activeMark = if (BluetoothTunnelManager.isConnected()) "  •  Connected ✅" else ""
                 "Paired PC: ${savedName.ifEmpty { savedMac }} ($savedMac)$activeMark"
             } else {
-                "Paired PC: Not selected yet (tap 'Select Paired PC')"
+                "Paired PC: Not selected yet (tap 'Pick Paired PC')"
             }
+            updateTransportPill()
         }
-        renderModeUi()
+
+        fun refreshAll() {
+            renderModeUi()
+            tvVersionBadge?.text = "v${getAppVersionName()}"
+            etIp.setText(prefs.getString("pc_ip", "192.168.11.110"))
+            etPort.setText(prefs.getString("pc_port", "5050"))
+            switchBiometricUnlock?.isChecked = prefs.getBoolean("unlock_require_biometric", true)
+            switchKeepBackground?.isChecked = prefs.getBoolean("keep_background", true)
+            switchHwVolume?.isChecked = prefs.getBoolean("hw_volume_control", true)
+            switchPreferSsh?.isChecked = prefs.getBoolean("prefer_ssh", true)
+
+            val hasToken = !prefs.getString("auth_token", null).isNullOrEmpty()
+            tvPairStatusText?.text = if (hasToken) "🛡️ Re-pair Device with PC" else "🛡️ Pair Device with PC"
+            tvPairBadge?.text = if (hasToken) "Paired ✅" else "Unpaired ⚠️"
+            tvPairBadge?.setTextColor(Color.parseColor(if (hasToken) "#10B981" else "#F59E0B"))
+        }
+
+        refreshSettingsTabFn = { refreshAll() }
+        refreshAll()
 
         fun applyModeImmediately(newMode: String) {
             selectedMode = newMode
@@ -2608,7 +2993,7 @@ class MainActivity : AppCompatActivity() {
                 PcOutboxSyncEngine.MODE_WIFI -> "📶 Wi-Fi Only enabled"
                 else -> "⚡ Auto mode enabled (Wi-Fi ⇄ BT)"
             }
-            Toast.makeText(this, label, Toast.LENGTH_SHORT).show()
+            showFeedback(label)
             checkConnection(autoDiscoverOnFail = true)
         }
 
@@ -2625,23 +3010,21 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        btnPickBtDevice?.setOnClickListener {
-            openBluetoothDevicePicker { renderModeUi() }
-        }
+        btnPickBtDevice?.setOnClickListener { openBluetoothDevicePicker { renderModeUi() } }
 
         btnTestBtLink?.setOnClickListener {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && !BluetoothTunnelManager.hasConnectPermission(this)) {
-                pendingBtPermissionAction = { btnTestBtLink?.performClick() }
+                pendingBtPermissionAction = { btnTestBtLink.performClick() }
                 requestBluetoothPermissionLauncher.launch(android.Manifest.permission.BLUETOOTH_CONNECT)
                 return@setOnClickListener
             }
             if (!BluetoothTunnelManager.isConfigured(this)) {
-                Toast.makeText(this, "Pick your paired Bluetooth PC first", Toast.LENGTH_SHORT).show()
+                showFeedback("Pick your paired Bluetooth PC first", isError = true)
                 openBluetoothDevicePicker { renderModeUi() }
                 return@setOnClickListener
             }
             if (!BluetoothTunnelManager.isAdapterEnabled(this)) {
-                Toast.makeText(this, "Turn phone Bluetooth ON first", Toast.LENGTH_SHORT).show()
+                showFeedback("Turn phone Bluetooth ON first", isError = true)
                 return@setOnClickListener
             }
             tvTestBtLinkText?.text = "⏳ Connecting..."
@@ -2649,41 +3032,40 @@ class MainActivity : AppCompatActivity() {
                 onSuccess = {
                     tvTestBtLinkText?.text = "✅ BT OK"
                     renderModeUi()
-                    Toast.makeText(this@MainActivity, "✅ Connected to $connectedHostname over Bluetooth!", Toast.LENGTH_SHORT).show()
+                    showFeedback("✅ Connected to $connectedHostname over Bluetooth!")
                 },
                 onFailed = { err ->
                     tvTestBtLinkText?.text = "❌ BT Failed"
                     renderModeUi()
-                    Toast.makeText(this@MainActivity, "❌ $err", Toast.LENGTH_LONG).show()
+                    showFeedback("❌ $err", isError = true)
                 }
             )
         }
 
-        tvVersionBadge?.text = "v${getAppVersionName()}"
-        etIp.setText(prefs.getString("pc_ip", "192.168.11.110"))
-        etPort.setText(prefs.getString("pc_port", "5050"))
-        switchKeepBackground?.isChecked = prefs.getBoolean("keep_background", true)
-        switchHwVolume?.isChecked = prefs.getBoolean("hw_volume_control", true)
-        switchPreferSsh?.isChecked = prefs.getBoolean("prefer_ssh", true)
+        switchBiometricUnlock?.setOnCheckedChangeListener { _, isChecked ->
+            prefs.edit().putBoolean("unlock_require_biometric", isChecked).apply()
+            fetchHeaderTelemetry()
+            showFeedback(if (isChecked) "🔐 Biometric Unlock enabled" else "⚡ 1-Tap Unlock enabled")
+        }
 
         btnAutoDiscover?.setOnClickListener {
             tvAutoDiscoverText?.text = "⏳ Searching network..."
             discoverPcServer(
-                onSuccess = { foundIp -> etIp.setText(foundIp); tvAutoDiscoverText?.text = "✅ Found PC: $foundIp" },
-                onFailed = { tvAutoDiscoverText?.text = "❌ PC not found." }
+                onSuccess = { foundIp ->
+                    etIp.setText(foundIp)
+                    tvAutoDiscoverText?.text = "✅ Found PC: $foundIp"
+                    showFeedback("🔍 Found PC: $foundIp")
+                },
+                onFailed = {
+                    tvAutoDiscoverText?.text = "❌ PC not found."
+                    showFeedback("❌ PC not found on Wi-Fi", isError = true)
+                }
             )
         }
 
-        val btnRePair = view.findViewById<View>(R.id.btnRePair)
-        val tvPairStatusText = view.findViewById<TextView>(R.id.tvPairStatusText)
-        val hasToken = !prefs.getString("auth_token", null).isNullOrEmpty()
-        tvPairStatusText?.text = if (hasToken) "🛡️ Re-pair Device with PC" else "🛡️ Pair Device with PC"
-        tvPairBadge?.text = if (hasToken) "Paired ✅" else "Unpaired ⚠️"
-        if (!hasToken) tvPairBadge?.setTextColor(Color.parseColor("#F59E0B"))
-
         btnRePair?.setOnClickListener {
             prefs.edit().remove("auth_token").apply()
-            dialog.dismiss()
+            refreshAll()
             startDevicePairingFlow()
         }
 
@@ -2694,20 +3076,17 @@ class MainActivity : AppCompatActivity() {
                 .build()
             client.newCall(req).enqueue(object : Callback {
                 override fun onFailure(call: Call, e: IOException) {
-                    runOnUiThread { Toast.makeText(this@MainActivity, "❌ Could not reach PC", Toast.LENGTH_SHORT).show() }
+                    showFeedback("❌ Could not reach PC", isError = true)
                 }
                 override fun onResponse(call: Call, response: Response) {
                     val ok = response.isSuccessful
                     response.close()
-                    runOnUiThread {
-                        Toast.makeText(this@MainActivity, if (ok) "✨ Check your Windows PC screen!" else "⚠️ Auth required", Toast.LENGTH_SHORT).show()
-                    }
+                    showFeedback(if (ok) "✨ Check your Windows PC screen!" else "⚠️ Auth required", isError = !ok)
                 }
             })
         }
 
         btnCheckUpdates?.setOnClickListener { checkForUpdates(tvCheckUpdatesText) }
-        btnCloseSettings?.setOnClickListener { dialog.dismiss() }
 
         btnSaveSettings?.setOnClickListener {
             val newIp = etIp.text.toString().trim()
@@ -2715,10 +3094,12 @@ class MainActivity : AppCompatActivity() {
             val isBgEnabled = switchKeepBackground?.isChecked ?: true
             val isHwVolEnabled = switchHwVolume?.isChecked ?: true
             val isPreferSsh = switchPreferSsh?.isChecked ?: true
+            val isBioEnabled = switchBiometricUnlock?.isChecked ?: true
 
             prefs.edit()
                 .putBoolean("hw_volume_control", isHwVolEnabled)
                 .putBoolean("prefer_ssh", isPreferSsh)
+                .putBoolean("unlock_require_biometric", isBioEnabled)
                 .apply()
 
             PcOutboxSyncEngine.setConnectionMode(this, selectedMode)
@@ -2726,7 +3107,7 @@ class MainActivity : AppCompatActivity() {
             if (newIp.isNotEmpty()) {
                 prefs.edit().putString("pc_ip", newIp).putString("pc_port", newPort.ifEmpty { "5050" }).apply()
             }
-            Toast.makeText(this, "Settings saved", Toast.LENGTH_SHORT).show()
+            showFeedback("✅ Settings saved")
             PcBackgroundService.nudge()
             checkConnection(autoDiscoverOnFail = true)
 
@@ -2745,9 +3126,11 @@ class MainActivity : AppCompatActivity() {
                     prefs.edit().putBoolean("keep_background", false).apply()
                 }
             }
-            dialog.dismiss()
         }
-        dialog.show()
+    }
+
+    private fun showSettingsDialog() {
+        selectTab(TAB_SETTINGS)
     }
 
     private fun openBluetoothDevicePicker(onSelected: () -> Unit) {
@@ -2971,31 +3354,193 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun showMoreMenu(anchor: View) {
-        val dialog = BottomSheetDialog(this)
-        val view = LayoutInflater.from(this).inflate(R.layout.bottom_sheet_more_menu, null)
-        dialog.setContentView(view)
+    private fun setupClipboardTab() {
+        val btnSendPhone = findViewById<View>(R.id.btnClipSendPhone)
+        val btnGetPc = findViewById<View>(R.id.btnClipGetPc)
+        val btnCompose = findViewById<View>(R.id.btnClipCompose)
+        val etSearch = findViewById<EditText>(R.id.etClipTabSearch)
+        val btnRefreshClip = findViewById<ImageButton>(R.id.btnClipTabRefresh)
+        val btnClearClip = findViewById<ImageButton>(R.id.btnClipTabClear)
+        val layoutImgBanner = findViewById<View>(R.id.layoutClipTabImageBanner)
+        val tvCount = findViewById<TextView>(R.id.tvClipTabCount)
+        val pbLoading = findViewById<ProgressBar>(R.id.pbClipTabLoading)
+        val tvEmpty = findViewById<TextView>(R.id.tvClipTabEmpty)
+        val rvHistory = findViewById<RecyclerView>(R.id.rvClipTabHistory)
 
-        view.findViewById<ImageButton>(R.id.btnCloseMoreMenu)?.setOnClickListener { dialog.dismiss() }
-        view.findViewById<View>(R.id.itemMenuScreenControl)?.setOnClickListener { dialog.dismiss(); openScreenControlDialog() }
-        view.findViewById<View>(R.id.itemMenuTrackpad)?.setOnClickListener { dialog.dismiss(); openTrackpadDialog() }
-        view.findViewById<View>(R.id.itemMenuDashboard)?.setOnClickListener { dialog.dismiss(); openDashboardSheet() }
-        view.findViewById<View>(R.id.itemMenuClipboard)?.setOnClickListener { dialog.dismiss(); showClipboardHistoryDialog() }
-        view.findViewById<View>(R.id.itemMenuFiles)?.setOnClickListener { dialog.dismiss(); showFileBrowserDialog() }
-        view.findViewById<View>(R.id.itemMenuLoop)?.setOnClickListener { dialog.dismiss(); showLoopVideoOptionsDialog() }
-        view.findViewById<View>(R.id.itemMenuSettings)?.setOnClickListener { dialog.dismiss(); showSettingsDialog() }
-        view.findViewById<View>(R.id.itemMenuClearChat)?.setOnClickListener {
-            dialog.dismiss()
-            messages.clear()
-            adapter.notifyDataSetChanged()
-            prefs.edit().remove("chat_history_v3").apply()
-            addPcMessage("🧹 Activity timeline cleared.")
+        rvHistory.layoutManager = LinearLayoutManager(this)
+        var allItems = listOf<PcClipboardHistoryItem>()
+        lateinit var loadHistory: () -> Unit
+
+        val clipAdapter = ClipboardHistoryAdapter(
+            items = emptyList(),
+            onCopyPhone = { item ->
+                val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                cm?.setPrimaryClip(ClipData.newPlainText("PC Clipboard", item.text))
+                showFeedback("📋 Copied to phone!")
+            },
+            onSetPc = { item ->
+                sendClipboardToPc(item.text)
+            },
+            onPin = { item ->
+                val body = JSONObject().put("id", item.id).put("text", item.text).toString()
+                    .toRequestBody("application/json".toMediaType())
+                client.newCall(Request.Builder().url("${getBaseUrl()}/api/clipboard/pin").post(body).build()).enqueue(object : Callback {
+                    override fun onFailure(call: Call, e: IOException) {}
+                    override fun onResponse(call: Call, response: Response) {
+                        response.close()
+                        runOnUiThread { loadHistory() }
+                    }
+                })
+            },
+            onDelete = { item ->
+                val body = JSONObject().put("id", item.id).put("text", item.text).toString()
+                    .toRequestBody("application/json".toMediaType())
+                client.newCall(Request.Builder().url("${getBaseUrl()}/api/clipboard/delete").post(body).build()).enqueue(object : Callback {
+                    override fun onFailure(call: Call, e: IOException) {}
+                    override fun onResponse(call: Call, response: Response) {
+                        response.close()
+                        runOnUiThread { loadHistory() }
+                    }
+                })
+            }
+        )
+        rvHistory.adapter = clipAdapter
+
+        fun applyFilter(query: String) {
+            val q = query.trim().lowercase()
+            val filtered = if (q.isEmpty()) allItems else allItems.filter { it.text.lowercase().contains(q) }
+            clipAdapter.updateList(filtered)
+            tvCount.text = "${filtered.size} item${if (filtered.size == 1) "" else "s"}"
+            tvEmpty.visibility = if (filtered.isEmpty()) View.VISIBLE else View.GONE
         }
-        view.findViewById<View>(R.id.itemMenuRefresh)?.setOnClickListener {
-            dialog.dismiss()
-            checkConnection(autoDiscoverOnFail = true)
+
+        loadHistory = {
+            pbLoading.visibility = View.VISIBLE
+            tvEmpty.visibility = View.GONE
+            client.newCall(Request.Builder().url("${getBaseUrl()}/api/clipboard/history").get().build()).enqueue(object : Callback {
+                override fun onFailure(call: Call, e: IOException) {
+                    runOnUiThread {
+                        pbLoading.visibility = View.GONE
+                        tvEmpty.visibility = View.VISIBLE
+                        tvEmpty.text = "PC offline — connect to load Win+V history."
+                    }
+                }
+                override fun onResponse(call: Call, response: Response) {
+                    val body = response.body?.string() ?: ""
+                    val ok = response.isSuccessful
+                    val code = response.code
+                    response.close()
+                    val list = mutableListOf<PcClipboardHistoryItem>()
+                    var hasImg = false
+                    if (ok) {
+                        try {
+                            val json = JSONObject(body)
+                            hasImg = json.optBoolean("has_image", false)
+                            val arr = json.optJSONArray("history") ?: JSONArray()
+                            for (i in 0 until arr.length()) {
+                                val o = arr.getJSONObject(i)
+                                list.add(
+                                    PcClipboardHistoryItem(
+                                        id = o.optString("id", ""),
+                                        text = o.optString("text", ""),
+                                        time = o.optString("time", ""),
+                                        timestamp = o.optDouble("timestamp", 0.0),
+                                        length = o.optInt("len", 0),
+                                        pinned = o.optBoolean("pinned", false)
+                                    )
+                                )
+                            }
+                        } catch (_: Exception) {}
+                    }
+                    runOnUiThread {
+                        pbLoading.visibility = View.GONE
+                        layoutImgBanner.visibility = if (hasImg) View.VISIBLE else View.GONE
+                        allItems = list
+                        tvEmpty.text = if (ok) "No clipboard items yet." else "Could not load clipboard (HTTP $code)."
+                        applyFilter(etSearch.text?.toString() ?: "")
+                    }
+                }
+            })
         }
-        dialog.show()
+
+        clipTabReloadFn = { loadHistory() }
+
+        btnSendPhone.setOnClickListener {
+            val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+            val text = cm?.primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.coerceToText(this)?.toString() ?: ""
+            if (text.isBlank()) {
+                showFeedback("⚠️ Phone clipboard is empty", isError = true)
+            } else {
+                sendClipboardToPc(text)
+            }
+        }
+
+        btnGetPc.setOnClickListener {
+            client.newCall(Request.Builder().url("${getBaseUrl()}/api/clipboard").get().build()).enqueue(object : Callback {
+                override fun onFailure(call: Call, e: IOException) {
+                    showFeedback("❌ Failed to get PC clipboard", isError = true)
+                }
+                override fun onResponse(call: Call, response: Response) {
+                    val body = response.body?.string() ?: ""
+                    val ok = response.isSuccessful
+                    val code = response.code
+                    response.close()
+                    if (!ok) {
+                        showFeedback("❌ PC clipboard error (HTTP $code)", isError = true)
+                        return
+                    }
+                    try {
+                        val txt = JSONObject(body).optString("text", "")
+                        if (txt.isBlank()) {
+                            showFeedback("ℹ️ PC clipboard is empty")
+                        } else {
+                            runOnUiThread {
+                                val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                cm?.setPrimaryClip(ClipData.newPlainText("PC Clipboard", txt))
+                            }
+                            showFeedback("📥 Copied PC clip to phone!")
+                        }
+                    } catch (_: Exception) {
+                        showFeedback("❌ Invalid clipboard response", isError = true)
+                    }
+                }
+            })
+        }
+
+        btnCompose.setOnClickListener { showPasteToPcDialog() }
+
+        layoutImgBanner.setOnClickListener {
+            showFullscreenImage("${getBaseUrl()}/api/clipboard/image?t=${System.currentTimeMillis()}")
+        }
+
+        etSearch.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) { applyFilter(s?.toString() ?: "") }
+            override fun afterTextChanged(s: Editable?) {}
+        })
+
+        btnRefreshClip.setOnClickListener { loadHistory() }
+        btnClearClip.setOnClickListener {
+            AlertDialog.Builder(this)
+                .setTitle("Clear Clipboard History")
+                .setMessage("Clear unpinned items or everything?")
+                .setPositiveButton("Clear Unpinned") { _, _ ->
+                    client.newCall(Request.Builder().url("${getBaseUrl()}/api/clipboard/clear").post("".toRequestBody("application/json".toMediaTypeOrNull())).build())
+                        .enqueue(object : Callback {
+                            override fun onFailure(call: Call, e: IOException) {}
+                            override fun onResponse(call: Call, response: Response) { response.close(); runOnUiThread { loadHistory() } }
+                        })
+                }
+                .setNeutralButton("Clear ALL") { _, _ ->
+                    client.newCall(Request.Builder().url("${getBaseUrl()}/api/clipboard/clear?all=1").post("".toRequestBody("application/json".toMediaTypeOrNull())).build())
+                        .enqueue(object : Callback {
+                            override fun onFailure(call: Call, e: IOException) {}
+                            override fun onResponse(call: Call, response: Response) { response.close(); runOnUiThread { loadHistory() } }
+                        })
+                }
+                .setNegativeButton("Cancel", null)
+                .show()
+        }
     }
 
     // ==========================================
@@ -3047,9 +3592,6 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun sendClipboardToPc(text: String, isRetry: Boolean = false) {
-        val preview = if (text.length > 80) text.take(80) + "..." else text
-        if (!isRetry) addUserMessage("📋 [Sent to PC Clipboard]:\n$preview")
-
         val baseUrl = getBaseUrl()
         val req = Request.Builder()
             .url("$baseUrl/api/clipboard")
@@ -3062,10 +3604,13 @@ class MainActivity : AppCompatActivity() {
                     if (!isRetry) {
                         tryFallbackOrDiscover(
                             onSuccess = { sendClipboardToPc(text, isRetry = true) },
-                            onFailed = { addPcMessage("❌ Failed to send clipboard (${PcOutboxSyncEngine.getTransportDisplayBadge(this@MainActivity)})."); markDisconnected(baseUrl) }
+                            onFailed = {
+                                showFeedback("❌ Failed to send clipboard", isError = true)
+                                markDisconnected(baseUrl)
+                            }
                         )
                     } else {
-                        addPcMessage("❌ Failed to send clipboard (${PcOutboxSyncEngine.getTransportDisplayBadge(this@MainActivity)}).")
+                        showFeedback("❌ Failed to send clipboard", isError = true)
                         markDisconnected(baseUrl)
                     }
                 }
@@ -3073,15 +3618,23 @@ class MainActivity : AppCompatActivity() {
             override fun onResponse(call: Call, response: Response) {
                 val body = response.body?.string() ?: ""
                 val ok = response.isSuccessful
+                val code = response.code
                 response.close()
                 var msg = "📋 Copied to PC clipboard!"
                 try { msg = JSONObject(body).optString("message", msg) } catch (_: Exception) {}
                 runOnUiThread {
-                    markConnected(baseUrl)
+                    if (code == 401) {
+                        prefs.edit().remove("auth_token").apply()
+                        startDevicePairingFlow()
+                        return@runOnUiThread
+                    }
                     if (ok) {
-                        addPcMessage("$msg\n\nPreview: \"$preview\"\n💡 Smooth notification shown on PC — press Ctrl + V!")
-                        Toast.makeText(this@MainActivity, "📋 Copied to PC!", Toast.LENGTH_SHORT).show()
-                    } else addPcMessage("❌ $msg")
+                        if (!isPcConnected) markConnected(baseUrl)
+                        showFeedback(msg)
+                        if (currentTab == TAB_CLIPBOARD) clipTabReloadFn?.invoke()
+                    } else {
+                        showFeedback("❌ $msg", isError = true)
+                    }
                 }
             }
         })
