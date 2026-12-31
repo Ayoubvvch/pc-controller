@@ -97,10 +97,10 @@ jobs:
           dotnet tool install --global wix --version 4.0.5
           wix extension add --global WixToolset.Util.wixext/4.0.5
           Push-Location windows_app
-          & wix build -arch x64 -ext WixToolset.Util.wixext -d AppVersion=6.0.0 -o dist\PCController-v6.0.0.msi PCController.wxs
+          & wix build -arch x64 -ext WixToolset.Util.wixext -d AppVersion=6.0.1 -o dist\PCController-v6.0.1.msi PCController.wxs
           if ($LASTEXITCODE -ne 0) { Pop-Location; exit $LASTEXITCODE }
           Pop-Location
-          Get-Item "windows_app\dist\PCController-v6.0.0.msi" | Format-List Name, Length
+          Get-Item "windows_app\dist\PCController-v6.0.1.msi" | Format-List Name, Length
 
       - name: Build All-in-One Windows Setup Wizard (Inno Setup 6)
         shell: pwsh
@@ -111,7 +111,7 @@ jobs:
             $iscc = @("C:\Program Files (x86)\Inno Setup 6\ISCC.exe", "C:\Program Files\Inno Setup 6\ISCC.exe") | Where-Object { Test-Path $_ } | Select-Object -First 1
           }
           if (-not $iscc) { throw "ISCC.exe not found!" }
-          & $iscc "/DAppVersion=6.0.0" "windows_app\installer.iss"
+          & $iscc "/DAppVersion=6.0.1" "windows_app\installer.iss"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Get-Item "windows_app\dist\PCControllerSetup.exe" | Format-List Name, Length
 
@@ -126,10 +126,10 @@ jobs:
           Copy-Item "windows_app\PCController.exe" -Destination $portableStage -Force
           Copy-Item "windows_app\win11_share\*" -Destination $shareDst -Force
           $readmeLines = @(
-            "PC Controller Portable v6.0.0",
+            "PC Controller Portable v6.0.1",
             "==============================",
             "For highest SYSTEM privileges, Lock-Screen control, Boot-before-login & Phone Remote Unlock,",
-            "install PCController-v6.0.0.msi (recommended)."
+            "install PCController-v6.0.1.msi (recommended)."
           )
           Set-Content -Path (Join-Path $portableStage "README.txt") -Value $readmeLines -Encoding UTF8
           Compress-Archive -Path "$portableStage\*" -DestinationPath "PCController-Portable.zip" -Force
@@ -138,7 +138,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: PC-Controller-Windows-MSI
-          path: windows_app\dist\PCController-v6.0.0.msi
+          path: windows_app\dist\PCController-v6.0.1.msi
 
       - name: Upload Windows Setup Installer
         uses: actions/upload-artifact@v4
@@ -173,16 +173,16 @@ jobs:
         run: ./gradlew assembleDebug --stacktrace
 
       - name: Rename APK for Release
-        run: cp app/build/outputs/apk/debug/app-debug.apk PCRemote-v6.0.0.apk
+        run: cp app/build/outputs/apk/debug/app-debug.apk PCRemote-v6.0.1.apk
 
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
           name: PCRemote-APK
-          path: PCRemote-v6.0.0.apk
+          path: PCRemote-v6.0.1.apk
 
   release:
-    name: Publish GitHub Release v6.0.0
+    name: Publish GitHub Release v6.0.1
     needs: [ build-windows, build-android ]
     runs-on: ubuntu-latest
     if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master'
@@ -213,34 +213,33 @@ jobs:
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v6.0.0
-          name: "PC Controller v6.0.0 — 4-Tab Dashboard UI, Biometric Unlock & Security Hardening"
+          tag_name: v6.0.1
+          name: "PC Controller v6.0.1 — Fix MSI Auto-Updater, PC→Phone Outbox & Clipboard Sync"
           body: |
-            ### 🚀 PC Controller v6.0.0 — Dashboard-First Redesign, Biometric Unlock & Hardened Pairing
+            ### 🛠️ PC Controller v6.0.1 — Critical Service-Mode Fixes
 
-            * **New 4-Tab Dashboard UI (No Chat / No Command Bar):**
-              * Permanently removed the chat conversation screen (`rvMessages` / `chat_history_v3`) and bottom command input bar.
-              * Replaced with a sleek **Midnight Cyber 4-Tab Command Center**: **`Control` • `Clipboard` • `Files` • `Settings`**.
-              * Ephemeral feedback pill (auto-hides in ~2.4s), fullscreen instant screenshot preview, inline `Win+V` clipboard history, and ephemeral transfer progress cards in the `Files` tab.
-            * **Biometric Unlock ON by Default:**
-              * `Unlock PC` now requires Android Fingerprint / Face / Device Credential (`BiometricPrompt`) by default, with a toggle in `Settings → Security & Unlock`.
-              * Hero `Unlock PC` card on the Home tab adapts live to PC Lock state.
-            * **Security & Reliability Fixes:**
-              * Fixed unauthenticated `auth_token` disclosure in `/api/auth/pair_status` & `/api/auth/pair_request` via one-time cryptographic `pair_nonce` + constant-time token comparison (`FixedTimeEquals`).
-              * Protected `POST /api/auth/unpair` with `CheckAuth`.
-              * Removed query-string `?token=` acceptance from `CheckAuth` & `/api/unlock/request`.
-              * Set `android:allowBackup="false"` in `AndroidManifest.xml`.
-              * Fixed false `markConnected()` on auth failure in `verifyAuthentication()` and added proper HTTP `401` / error handling in `sendCommand()`.
+            * **Fixed PC Update Loop & Added Native MSI Auto-Updater:**
+              * `UpdateManager` now detects `PCController-v*.msi` releases and detects Service Mode (`IsInstalledViaMsi()`).
+              * Stopped the 30-second kill/relaunch loop caused by `PortableZip` trying to overwrite `C:\Program Files\PC Controller\` without elevation.
+              * Added elevated `SYSTEM` service MSI self-updater (`install_msi_update`) with strict GitHub URL, size, and OLE/MSI magic header (`D0 CF 11 E0`) verification.
+              * Fixed `PCController.wxs` so MSI upgrades **preserve `DisableCredentialProvider`** (Remote Unlock stays ON across upgrades!).
+            * **Fixed PC → Phone File Sending (`OutboxManager` IPC Bridge):**
+              * In Service Mode (`AgentMode`), `OutboxManager.EnqueuePaths()` now forwards all files/folders (Drag & Drop, Tray, Dashboard, Right-Click Send To, Windows 11 Share, `--send`) over IPC to `PCControllerService` (Session 0 `SYSTEM`) where TCP `5050` and Bluetooth RFCOMM actually run.
+              * Fixed `PCControllerSvcIpc` pipe ACL (`InteractiveSid`) so the Session 1 interactive agent can communicate with `PCControllerService`, while keeping privileged `unlock_*` commands strictly gated to `SYSTEM` / elevated `Administrators`.
+            * **Fixed PC → Phone Clipboard Sync in Service Mode:**
+              * Added `clipboard_update` IPC bridge so Session 1 clipboard changes sync reliably into `PCControllerService` and `Win+V` history.
+            * **Agent Log Fallback:**
+              * Added `%LOCALAPPDATA%\PCController\agent.log` fallback when unelevated Session 1 agent cannot write to `ProgramData`.
 
             #### 📦 Downloads
-            1. **`PCController-v6.0.0.msi`** — Recommended Enterprise Installer (`SYSTEM` Service + Remote Unlock Credential Provider).
+            1. **`PCController-v6.0.1.msi`** — Recommended Enterprise Installer (`SYSTEM` Service + Remote Unlock Credential Provider).
             2. **`PCControllerSetup.exe`** — Standard user-mode Inno Setup Installer.
             3. **`PCController-Portable.zip`** — Portable bundle.
-            4. **`PCRemote-v6.0.0.apk`** — Android app (`versionCode 64`) with 4-Tab Dashboard UI & Biometric Unlock.
+            4. **`PCRemote-v6.0.1.apk`** — Android app (`versionCode 65`).
           files: |
-            PCController-v6.0.0.msi
+            PCController-v6.0.1.msi
             PCControllerSetup.exe
             PCController-Portable.zip
-            PCRemote-v6.0.0.apk
+            PCRemote-v6.0.1.apk
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

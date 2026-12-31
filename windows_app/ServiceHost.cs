@@ -162,9 +162,181 @@ namespace PCControllerApp
             PipeSecurity ps = new PipeSecurity();
             SecurityIdentifier sysSid = new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null);
             SecurityIdentifier adminSid = new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null);
+            SecurityIdentifier interactiveSid = new SecurityIdentifier(WellKnownSidType.InteractiveSid, null);
             ps.AddAccessRule(new PipeAccessRule(sysSid, PipeAccessRights.FullControl, AccessControlType.Allow));
             ps.AddAccessRule(new PipeAccessRule(adminSid, PipeAccessRights.FullControl, AccessControlType.Allow));
+            // Allow interactive desktop user (UAC-filtered Session 1 agent) to connect; privileged unlock commands verify elevation per call.
+            ps.AddAccessRule(new PipeAccessRule(interactiveSid, PipeAccessRights.ReadWrite, AccessControlType.Allow));
             return ps;
+        }
+
+        private static bool IsCallerAdminOrSystem(NamedPipeServerStream pipe)
+        {
+            bool allowed = false;
+            try
+            {
+                pipe.RunAsClient(delegate
+                {
+                    using (WindowsIdentity id = WindowsIdentity.GetCurrent())
+                    {
+                        if (id != null)
+                        {
+                            if (id.IsSystem) { allowed = true; return; }
+                            WindowsPrincipal wp = new WindowsPrincipal(id);
+                            if (wp.IsInRole(WindowsBuiltInRole.Administrator)) { allowed = true; }
+                        }
+                    }
+                });
+            }
+            catch { allowed = false; }
+            return allowed;
+        }
+
+        private static int _msiUpdating = 0;
+
+        private static void RunMsiSelfUpdateAsync()
+        {
+            if (Interlocked.CompareExchange(ref _msiUpdating, 1, 0) != 0) return;
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                string partPath = "";
+                try
+                {
+                    ServicePointManager.SecurityProtocol = (SecurityProtocolType)3072 | SecurityProtocolType.Tls | (SecurityProtocolType)768;
+                    string apiUrl = string.Format("https://api.github.com/repos/{0}/{1}/releases/latest", AppPaths.RepoOwner, AppPaths.RepoName);
+                    HttpWebRequest req = (HttpWebRequest)WebRequest.Create(apiUrl);
+                    req.Method = "GET";
+                    req.UserAgent = "PCController-Service/" + AppPaths.Version;
+                    req.Accept = "application/vnd.github+json";
+                    req.Timeout = 15000;
+                    req.ReadWriteTimeout = 15000;
+
+                    string json;
+                    using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
+                    using (StreamReader sr = new StreamReader(resp.GetResponseStream(), Encoding.UTF8))
+                    {
+                        json = sr.ReadToEnd();
+                    }
+
+                    JavaScriptSerializer jss = new JavaScriptSerializer();
+                    jss.MaxJsonLength = 1024 * 1024 * 4;
+                    Dictionary<string, object> root = jss.Deserialize<Dictionary<string, object>>(json);
+                    if (root == null) throw new InvalidOperationException("Empty release metadata.");
+
+                    string tag = root.ContainsKey("tag_name") && root["tag_name"] != null ? root["tag_name"].ToString().Trim() : "";
+                    if (tag.StartsWith("v", StringComparison.OrdinalIgnoreCase)) tag = tag.Substring(1);
+                    string msiName = "";
+                    string msiUrl = "";
+                    object assetsObj;
+                    if (root.TryGetValue("assets", out assetsObj) && assetsObj is System.Collections.ArrayList)
+                    {
+                        System.Collections.ArrayList arr = (System.Collections.ArrayList)assetsObj;
+                        for (int i = 0; i < arr.Count; i++)
+                        {
+                            Dictionary<string, object> item = arr[i] as Dictionary<string, object>;
+                            if (item == null) continue;
+                            string n = item.ContainsKey("name") && item["name"] != null ? item["name"].ToString() : "";
+                            string u = item.ContainsKey("browser_download_url") && item["browser_download_url"] != null ? item["browser_download_url"].ToString() : "";
+                            if (n.EndsWith(".msi", StringComparison.OrdinalIgnoreCase) && !string.IsNullOrEmpty(u))
+                            {
+                                msiName = Path.GetFileName(n);
+                                msiUrl = u;
+                                break;
+                            }
+                        }
+                    }
+
+                    string expectedPrefix = string.Format("https://github.com/{0}/{1}/releases/download/", AppPaths.RepoOwner, AppPaths.RepoName);
+                    if (string.IsNullOrEmpty(msiUrl) || !msiUrl.StartsWith(expectedPrefix, StringComparison.OrdinalIgnoreCase))
+                    {
+                        throw new InvalidOperationException("No valid GitHub MSI asset found for update.");
+                    }
+
+                    string updDir = Path.Combine(MachinePaths.ProgramDataDir, "updates");
+                    if (!Directory.Exists(updDir)) Directory.CreateDirectory(updDir);
+                    string msiPath = Path.Combine(updDir, msiName);
+                    partPath = msiPath + ".part";
+                    if (File.Exists(partPath)) File.Delete(partPath);
+                    if (File.Exists(msiPath)) File.Delete(msiPath);
+
+                    AppLogger.Info("Updater", "Service downloading MSI v" + tag + ": " + msiUrl);
+                    HttpWebRequest dreq = (HttpWebRequest)WebRequest.Create(msiUrl);
+                    dreq.Method = "GET";
+                    dreq.UserAgent = "PCController-Service/" + AppPaths.Version;
+                    dreq.AllowAutoRedirect = true;
+                    dreq.Timeout = 45000;
+                    using (HttpWebResponse dresp = (HttpWebResponse)dreq.GetResponse())
+                    using (Stream ins = dresp.GetResponseStream())
+                    using (FileStream outs = new FileStream(partPath, FileMode.Create, FileAccess.Write, FileShare.None))
+                    {
+                        byte[] buf = new byte[65536];
+                        int read;
+                        while ((read = ins.Read(buf, 0, buf.Length)) > 0) outs.Write(buf, 0, read);
+                    }
+
+                    FileInfo fi = new FileInfo(partPath);
+                    if (!fi.Exists || fi.Length < 100 * 1024)
+                        throw new InvalidOperationException("Downloaded MSI failed size check.");
+                    byte[] hdr = new byte[4];
+                    using (FileStream fs = new FileStream(partPath, FileMode.Open, FileAccess.Read, FileShare.Read))
+                    {
+                        if (fs.Read(hdr, 0, 4) < 4 || hdr[0] != 0xD0 || hdr[1] != 0xCF || hdr[2] != 0x11 || hdr[3] != 0xE0)
+                            throw new InvalidOperationException("Downloaded MSI failed header integrity check.");
+                    }
+                    if (File.Exists(msiPath)) File.Delete(msiPath);
+                    File.Move(partPath, msiPath);
+                    partPath = "";
+
+                    string logPath = Path.Combine(MachinePaths.ProgramDataDir, "msi_update.log");
+                    string cmdPath = Path.Combine(updDir, "apply_msi_update.cmd");
+                    StringBuilder sb = new StringBuilder();
+                    sb.AppendLine("@echo off");
+                    sb.AppendLine("timeout /t 2 /nobreak >NUL");
+                    sb.AppendLine("taskkill /F /IM PCController.exe >NUL 2>&1");
+                    sb.AppendLine("timeout /t 1 /nobreak >NUL");
+                    sb.AppendLine(string.Format("msiexec.exe /i \"{0}\" /qn /norestart /l*v \"{1}\"", msiPath, logPath));
+                    sb.AppendLine("del /f /q \"%~f0\" >NUL 2>&1");
+                    File.WriteAllText(cmdPath, sb.ToString(), Encoding.Default);
+
+                    AppLogger.Info("Updater", "Launching silent MSI upgrade to v" + tag + " from SYSTEM service.");
+                    ToastManager.ShowOrUpdate(new ToastPayload
+                    {
+                        id = "app_update",
+                        kind = "success",
+                        title = "Installing v" + tag,
+                        subtitle = "Upgrading PC Controller Service automatically...",
+                        badge = "MSI",
+                        progress = 100,
+                        duration_ms = 4000,
+                        sound = "done"
+                    });
+
+                    ProcessStartInfo psi = new ProcessStartInfo("cmd.exe", "/c \"" + cmdPath + "\"");
+                    psi.UseShellExecute = true;
+                    psi.WindowStyle = ProcessWindowStyle.Hidden;
+                    Process.Start(psi);
+                }
+                catch (Exception ex)
+                {
+                    if (!string.IsNullOrEmpty(partPath)) { try { if (File.Exists(partPath)) File.Delete(partPath); } catch { } }
+                    AppLogger.Info("Updater", "Service MSI update failed: " + ex.Message);
+                    ToastManager.ShowOrUpdate(new ToastPayload
+                    {
+                        id = "app_update",
+                        kind = "error",
+                        title = "Update Failed",
+                        subtitle = ex.Message,
+                        badge = "ERROR",
+                        progress = -1,
+                        duration_ms = 6000,
+                        sound = "error"
+                    });
+                }
+                finally
+                {
+                    Interlocked.Exchange(ref _msiUpdating, 0);
+                }
+            });
         }
 
         private static void AcceptLoop()
@@ -223,7 +395,7 @@ namespace PCControllerApp
                             continue;
                         }
 
-                        Dictionary<string, object> resp = ProcessIpcCommand(cmd, req);
+                        Dictionary<string, object> resp = ProcessIpcCommand(cmd, req, pipe);
                         if (resp != null)
                         {
                             sw.WriteLine(ser.Serialize(resp));
@@ -241,7 +413,7 @@ namespace PCControllerApp
             }
         }
 
-        private static Dictionary<string, object> ProcessIpcCommand(string cmd, Dictionary<string, object> req)
+        private static Dictionary<string, object> ProcessIpcCommand(string cmd, Dictionary<string, object> req, NamedPipeServerStream pipe)
         {
             Dictionary<string, object> r = new Dictionary<string, object>();
             try
@@ -283,11 +455,13 @@ namespace PCControllerApp
                 }
                 else if (cmd == "unlock_clear")
                 {
+                    if (!IsCallerAdminOrSystem(pipe)) { r["status"] = "error"; r["message"] = "Administrator privileges required."; return r; }
                     bool ok = UnlockVault.ClearCredentials();
                     r["status"] = ok ? "success" : "error";
                 }
                 else if (cmd == "unlock_save")
                 {
+                    if (!IsCallerAdminOrSystem(pipe)) { r["status"] = "error"; r["message"] = "Administrator privileges required."; return r; }
                     string domain = req.ContainsKey("domain") && req["domain"] != null ? req["domain"].ToString() : ".";
                     string user = req.ContainsKey("username") && req["username"] != null ? req["username"].ToString() : "";
                     string pass = req.ContainsKey("password") && req["password"] != null ? req["password"].ToString() : "";
@@ -307,6 +481,7 @@ namespace PCControllerApp
                 }
                 else if (cmd == "unlock_enable")
                 {
+                    if (!IsCallerAdminOrSystem(pipe)) { r["status"] = "error"; r["message"] = "Administrator privileges required."; return r; }
                     string err;
                     bool ok = MachinePaths.EnableRemoteUnlock(out err);
                     r["status"] = ok ? "success" : "error";
@@ -314,9 +489,30 @@ namespace PCControllerApp
                 }
                 else if (cmd == "unlock_disable")
                 {
+                    if (!IsCallerAdminOrSystem(pipe)) { r["status"] = "error"; r["message"] = "Administrator privileges required."; return r; }
                     bool ok = MachinePaths.DisableRemoteUnlock(true);
                     r["status"] = ok ? "success" : "error";
                     r["message"] = ok ? "Remote Unlock disabled & unregistered safely." : "Failed to disable Remote Unlock.";
+                }
+                else if (cmd == "clipboard_update")
+                {
+                    string txt = req.ContainsKey("text") && req["text"] != null ? req["text"].ToString() : null;
+                    if (txt != null) ClipboardManagerService.UpdateFromAgent(txt);
+                    r["status"] = "success";
+                }
+                else if (cmd == "install_msi_update")
+                {
+                    if (Interlocked.CompareExchange(ref _msiUpdating, 0, 0) != 0)
+                    {
+                        r["status"] = "started";
+                        r["message"] = "MSI update already in progress.";
+                    }
+                    else
+                    {
+                        RunMsiSelfUpdateAsync();
+                        r["status"] = "started";
+                        r["message"] = "Service MSI update started.";
+                    }
                 }
                 else if (cmd == "enqueue_paths")
                 {

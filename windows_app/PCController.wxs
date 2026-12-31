@@ -22,6 +22,13 @@
     <Property Id="ARPURLINFOABOUT" Value="https://github.com/Ayoubvvch/pc-controller" />
     <Property Id="ARPNOREPAIR" Value="yes" />
     <Property Id="MSIFASTINSTALL" Value="7" />
+    <Property Id="EXISTING_DISABLE_CREDPROV">
+      <RegistrySearch Id="SearchDisableCredProv"
+                      Root="HKLM"
+                      Key="SOFTWARE\PCController"
+                      Name="DisableCredentialProvider"
+                      Type="raw" />
+    </Property>
 
     <StandardDirectory Id="ProgramFiles64Folder">
       <Directory Id="INSTALLFOLDER" Name="PC Controller">
@@ -72,8 +79,15 @@
         <RegistryValue Type="string" Name="ExePath" Value="[INSTALLFOLDER]PCController.exe" />
         <RegistryValue Type="string" Name="Version" Value="$(var.AppVersion)" />
         <RegistryValue Type="integer" Name="ServiceMode" Value="1" />
-        <RegistryValue Type="integer" Name="DisableCredentialProvider" Value="1" />
       </RegistryKey>
+    </Component>
+
+    <!-- Default Remote Unlock OFF on fresh installs; preserve existing 0/1 choice across MSI upgrades -->
+    <Component Id="CredProvFlagEnabled" Directory="INSTALLFOLDER" Guid="F46B9C75-BE8D-42D7-AE6F-8DA0C172DF66" Bitness="always64" Condition="EXISTING_DISABLE_CREDPROV=&quot;#0&quot;">
+      <RegistryValue Root="HKLM" Key="SOFTWARE\PCController" Name="DisableCredentialProvider" Type="integer" Value="0" KeyPath="yes" />
+    </Component>
+    <Component Id="CredProvFlagDisabled" Directory="INSTALLFOLDER" Guid="0A7C8D96-CF9E-43E8-BF70-9EB1D283EF77" Bitness="always64" Condition="EXISTING_DISABLE_CREDPROV&lt;&gt;&quot;#0&quot;">
+      <RegistryValue Root="HKLM" Key="SOFTWARE\PCController" Name="DisableCredentialProvider" Type="integer" Value="1" KeyPath="yes" />
     </Component>
 
     <!-- Native x64 Windows Credential Provider COM DLL (Installed safely OFF by default; opt-in after verified password) -->
@@ -149,6 +163,8 @@
     <Feature Id="ProductFeature" Title="PC Controller" Level="1">
       <ComponentRef Id="ServiceComponent" />
       <ComponentRef Id="DesktopAppComponent" />
+      <ComponentRef Id="CredProvFlagEnabled" />
+      <ComponentRef Id="CredProvFlagDisabled" />
       <ComponentRef Id="CredProviderComponent" />
       <ComponentRef Id="Win11ShareComponent" />
       <ComponentRef Id="StartMenuShortcuts" />

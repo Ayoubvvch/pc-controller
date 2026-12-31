@@ -21,7 +21,7 @@ namespace PCControllerApp
 {
     internal static class AppPaths
     {
-        public const string Version = "6.0.0";
+        public const string Version = "6.0.1";
         public const string RepoOwner = "Ayoubvvch";
         public const string RepoName = "pc-controller";
 
@@ -258,14 +258,25 @@ namespace PCControllerApp
                 if (Ring.Count > 150) Ring.RemoveAt(0);
                 try
                 {
-                    FileInfo fi = new FileInfo(AppPaths.LogFile);
-                    if (fi.Exists && fi.Length > 2 * 1024 * 1024)
+                    string logPath = AppPaths.LogFile;
+                    try
                     {
-                        string backup = AppPaths.LogFile + ".old";
-                        try { if (File.Exists(backup)) File.Delete(backup); } catch { }
-                        File.Move(AppPaths.LogFile, backup);
+                        FileInfo fi = new FileInfo(logPath);
+                        if (fi.Exists && fi.Length > 2 * 1024 * 1024)
+                        {
+                            string backup = logPath + ".old";
+                            try { if (File.Exists(backup)) File.Delete(backup); } catch { }
+                            File.Move(logPath, backup);
+                        }
+                        File.AppendAllText(logPath, DateTime.Now.ToString("yyyy-MM-dd ") + line + Environment.NewLine, Encoding.UTF8);
                     }
-                    File.AppendAllText(AppPaths.LogFile, DateTime.Now.ToString("yyyy-MM-dd ") + line + Environment.NewLine, Encoding.UTF8);
+                    catch
+                    {
+                        string fbDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "PCController");
+                        if (!Directory.Exists(fbDir)) Directory.CreateDirectory(fbDir);
+                        string fbLog = Path.Combine(fbDir, "agent.log");
+                        File.AppendAllText(fbLog, DateTime.Now.ToString("yyyy-MM-dd ") + line + Environment.NewLine, Encoding.UTF8);
+                    }
                 }
                 catch { }
             }
@@ -997,9 +1008,41 @@ namespace PCControllerApp
                             if (!string.IsNullOrWhiteSpace(txt)) AddHistoryItem(txt);
                         }
                     }
+#if !SERVICE_HOST
+                    if (Program.AgentMode)
+                    {
+                        string syncedText = txt;
+                        ThreadPool.QueueUserWorkItem(delegate
+                        {
+                            try
+                            {
+                                Dictionary<string, object> req = new Dictionary<string, object>();
+                                req["cmd"] = "clipboard_update";
+                                req["text"] = syncedText;
+                                ServiceAgentBridge.SendCommand(req, 2000);
+                            }
+                            catch { }
+                        });
+                    }
+#endif
                 }
             }
             catch { }
+        }
+
+        public static void UpdateFromAgent(string text)
+        {
+            if (text == null) return;
+            lock (CondLock)
+            {
+                if (text != _currentText)
+                {
+                    _currentText = text;
+                    _version++;
+                    Monitor.PulseAll(CondLock);
+                    if (!string.IsNullOrWhiteSpace(text)) AddHistoryItem(text);
+                }
+            }
         }
 
         public static void Start()

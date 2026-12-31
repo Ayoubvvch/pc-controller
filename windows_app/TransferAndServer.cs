@@ -283,6 +283,57 @@ namespace PCControllerApp
         public static int EnqueuePaths(string[] rawPaths)
         {
             if (rawPaths == null || rawPaths.Length == 0) return 0;
+#if !SERVICE_HOST
+            if (Program.AgentMode)
+            {
+                List<string> validPaths = new List<string>();
+                for (int i = 0; i < rawPaths.Length; i++)
+                {
+                    string raw = rawPaths[i] != null ? rawPaths[i].Trim().Trim('"') : "";
+                    if (string.IsNullOrEmpty(raw)) continue;
+                    try
+                    {
+                        string full = Path.GetFullPath(raw);
+                        bool isDir = Directory.Exists(full);
+                        bool isFile = !isDir && File.Exists(full);
+                        if (!isDir && !isFile) continue;
+                        if (isDir && FileBrowserEngine.IsDriveRoot(full)) continue;
+                        validPaths.Add(full);
+                    }
+                    catch { }
+                }
+                if (validPaths.Count == 0) return 0;
+
+                Dictionary<string, object> req = new Dictionary<string, object>();
+                req["cmd"] = "enqueue_paths";
+                req["paths"] = validPaths.ToArray();
+                Dictionary<string, object> resp = ServiceAgentBridge.SendCommand(req, 8000);
+                if (resp != null && resp.ContainsKey("status") &&
+                    string.Equals(Convert.ToString(resp["status"]), "success", StringComparison.OrdinalIgnoreCase))
+                {
+                    int forwarded = resp.ContainsKey("added") ? Convert.ToInt32(resp["added"]) : validPaths.Count;
+                    AppLogger.Info("Outbox", string.Format("Forwarded {0} item(s) to PCControllerService.", forwarded));
+                    return forwarded;
+                }
+
+                string errMsg = (resp != null && resp.ContainsKey("message") && resp["message"] != null)
+                    ? resp["message"].ToString()
+                    : "PC Controller Service unreachable.";
+                AppLogger.Info("Outbox", "Failed to forward item(s) to PCControllerService: " + errMsg);
+                ToastManager.ShowOrUpdate(new ToastPayload
+                {
+                    id = "outbox_ipc_err",
+                    kind = "error",
+                    title = "Send to Phone Failed",
+                    subtitle = errMsg,
+                    badge = "ERROR",
+                    progress = -1,
+                    duration_ms = 5500,
+                    sound = "error"
+                });
+                return 0;
+            }
+#endif
             int added = 0;
             string firstName = "";
             string firstSize = "";

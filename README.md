@@ -1,4 +1,4 @@
-# 🎮 PC Controller (v6.0.0 — 4-Tab Dashboard UI, Biometric Unlock & Hardened Pairing)
+# 🎮 PC Controller (v6.0.1 — MSI Auto-Updater, IPC Outbox & Clipboard Sync Fix)
 
 > Ultra-lightweight, zero-dependency command center to remotely control, monitor, and share files & links seamlessly between your Windows PC and Android phone over **Wi-Fi OR Direct Bluetooth RFCOMM (100% router-free)**.
 

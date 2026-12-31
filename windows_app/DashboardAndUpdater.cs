@@ -29,6 +29,7 @@ namespace PCControllerApp
         public bool UpdateAvailable = false;
         public string ReleaseNotes = "";
         public string ReleaseHtmlUrl = "";
+        public ReleaseAssetInfo MsiInstallerAsset = null;
         public ReleaseAssetInfo PreferredInstallerAsset = null;
         public ReleaseAssetInfo PortableZipAsset = null;
         public ReleaseAssetInfo PortableExeAsset = null;
@@ -80,15 +81,29 @@ namespace PCControllerApp
         {
             try
             {
-                byte[] hdr = new byte[2];
+                byte[] hdr = new byte[4];
                 using (FileStream fs = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.Read))
                 {
-                    if (fs.Read(hdr, 0, 2) < 2) return false;
+                    int n = fs.Read(hdr, 0, 4);
+                    if (n < 2) return false;
+                    if (updateMode == "Msi") return n >= 4 && hdr[0] == 0xD0 && hdr[1] == 0xCF && hdr[2] == 0x11 && hdr[3] == 0xE0;
                 }
                 if (updateMode == "PortableZip") return hdr[0] == 0x50 && hdr[1] == 0x4B; // PK
                 return hdr[0] == 0x4D && hdr[1] == 0x5A; // MZ
             }
             catch { return false; }
+        }
+
+        public static bool IsInstalledViaMsi()
+        {
+            try
+            {
+                return MachinePaths.IsServiceModeEnabled();
+            }
+            catch
+            {
+                return false;
+            }
         }
 
         public static bool IsInstalledViaSetup()
@@ -204,7 +219,11 @@ namespace PCControllerApp
                             if (long.TryParse(item["size"].ToString(), out sz)) asset.SizeBytes = sz;
                         }
 
-                        if (asset.Name.Equals("PCControllerSetup.exe", StringComparison.OrdinalIgnoreCase))
+                        if (asset.Name.EndsWith(".msi", StringComparison.OrdinalIgnoreCase))
+                        {
+                            res.MsiInstallerAsset = asset;
+                        }
+                        else if (asset.Name.Equals("PCControllerSetup.exe", StringComparison.OrdinalIgnoreCase))
                         {
                             res.PreferredInstallerAsset = asset;
                         }
@@ -268,11 +287,56 @@ namespace PCControllerApp
                         throw new InvalidOperationException("No valid release metadata found.");
                     }
 
+                    bool isMsi = IsInstalledViaMsi();
                     bool isInstalled = IsInstalledViaSetup();
                     ReleaseAssetInfo targetAsset = null;
                     string updateMode = "";
 
-                    if (isInstalled && release.PreferredInstallerAsset != null)
+                    if (isMsi)
+                    {
+                        if (release.MsiInstallerAsset == null || string.IsNullOrEmpty(release.MsiInstallerAsset.DownloadUrl))
+                        {
+                            throw new InvalidOperationException("No Windows MSI installer asset found for Service Mode update.");
+                        }
+                        if (Program.AgentMode)
+                        {
+                            RaiseLiveStatus(10, string.Format("{0}Upgrading PC Controller Service to v{1}...", isAuto ? "Auto-updating: " : "", release.LatestVersion), false);
+                            Dictionary<string, object> reqIpc = new Dictionary<string, object>();
+                            reqIpc["cmd"] = "install_msi_update";
+                            Dictionary<string, object> ipcResp = ServiceAgentBridge.SendCommand(reqIpc, 8000);
+                            if (ipcResp != null && ipcResp.ContainsKey("status") &&
+                                (string.Equals(Convert.ToString(ipcResp["status"]), "started", StringComparison.OrdinalIgnoreCase) ||
+                                 string.Equals(Convert.ToString(ipcResp["status"]), "success", StringComparison.OrdinalIgnoreCase)))
+                            {
+                                lock (_sync)
+                                {
+                                    _lastAutoFailedVersion = release.LatestVersion;
+                                    _lastAutoFailedUtc = DateTime.UtcNow;
+                                }
+                                ToastManager.ShowOrUpdate(new ToastPayload
+                                {
+                                    id = "app_update",
+                                    kind = "info",
+                                    title = "Upgrading to v" + release.LatestVersion,
+                                    subtitle = "Service is downloading & installing MSI silently...",
+                                    badge = "MSI",
+                                    progress = -2,
+                                    duration_ms = 6000,
+                                    sound = "start"
+                                });
+                                RaiseLiveStatus(50, "Service is downloading & installing v" + release.LatestVersion + " MSI...", false);
+                                if (onProgress != null)
+                                {
+                                    DispatchToUi(delegate { onProgress(50, "Service is downloading & installing MSI..."); });
+                                }
+                                return;
+                            }
+                            throw new InvalidOperationException("Could not reach PC Controller Service to run MSI upgrade.");
+                        }
+                        targetAsset = release.MsiInstallerAsset;
+                        updateMode = "Msi";
+                    }
+                    else if (isInstalled && release.PreferredInstallerAsset != null)
                     {
                         targetAsset = release.PreferredInstallerAsset;
                         updateMode = "SetupExe";
@@ -506,7 +570,14 @@ namespace PCControllerApp
             sb.AppendLine(":afterwait");
             sb.AppendLine("timeout /t 1 /nobreak >NUL");
 
-            if (updateMode == "SetupExe")
+            if (updateMode == "Msi")
+            {
+                string logPath = Path.Combine(tempDir, "msi_update.log");
+                sb.AppendLine(string.Format("start /wait \"\" msiexec.exe /i \"{0}\" /qn /norestart /l*v \"{1}\"", downloadedFile, logPath));
+                sb.AppendLine("timeout /t 1 /nobreak >NUL");
+                sb.AppendLine(string.Format("if exist \"{0}\" start \"\" \"{0}\" {1}", currentExe, restartArgs));
+            }
+            else if (updateMode == "SetupExe")
             {
                 string installedExe = Path.Combine(
                     Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
@@ -557,6 +628,7 @@ namespace PCControllerApp
             // UseShellExecute = true launches via ShellExecuteEx so ZERO socket/pipe handles are inherited!
             ProcessStartInfo psi = new ProcessStartInfo("cmd.exe", "/c \"" + cmdPath + "\"");
             psi.UseShellExecute = true;
+            if (updateMode == "Msi") psi.Verb = "runas";
             psi.WindowStyle = ProcessWindowStyle.Hidden;
             Process.Start(psi);
         }
