@@ -21,7 +21,7 @@ namespace PCControllerApp
 {
     internal static class AppPaths
     {
-        public const string Version = "6.1.0";
+        public const string Version = "6.1.1";
         public const string RepoOwner = "Ayoubvvch";
         public const string RepoName = "pc-controller";
 
@@ -1594,8 +1594,12 @@ namespace PCControllerApp
             else if (action == "hibernate") RunHidden("shutdown", "/h");
             else if (action == "sleep")
             {
-                try { SetSuspendState(false, true, false); } catch { }
-                try { Application.SetSuspendState(PowerState.Suspend, true, false); } catch { }
+                bool ok = false;
+                try { ok = SetSuspendState(false, false, false); } catch { }
+                if (!ok)
+                {
+                    try { Application.SetSuspendState(PowerState.Suspend, false, false); } catch { }
+                }
             }
         }
 

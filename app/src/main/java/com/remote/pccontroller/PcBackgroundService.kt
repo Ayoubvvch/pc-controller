@@ -346,7 +346,9 @@ class PcBackgroundService : Service() {
                         continue
                     }
                 } else if (activeLoopTransport == PcOutboxSyncEngine.TRANSPORT_BLUETOOTH) {
-                    BluetoothTunnelManager.disconnect()
+                    if (!BluetoothTunnelManager.isConnected() || consecutiveFailures >= 1) {
+                        BluetoothTunnelManager.disconnect()
+                    }
                     if (mode == PcOutboxSyncEngine.MODE_AUTO && wifiReady && System.currentTimeMillis() >= wifiCooldownUntilMs) {
                         continue
                     }

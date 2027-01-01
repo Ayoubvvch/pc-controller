@@ -1027,6 +1027,11 @@ namespace PCControllerApp
     {
         public static Dictionary<string, object> Execute(string rawAction)
         {
+            return Execute(rawAction, false);
+        }
+
+        public static Dictionary<string, object> Execute(string rawAction, bool confirmed)
+        {
             string actionType = (rawAction ?? "").Trim();
             string cmd = actionType.ToLower();
 
@@ -1072,28 +1077,60 @@ namespace PCControllerApp
 
             if (cmd == "sleep" || cmd == "نوم" || cmd == "سكون" || cmd == "suspend")
             {
+                if (confirmed)
+                {
+                    PowerManager.PendingAction = "";
+                    RunDelayed(delegate { PowerManager.ExecuteNow("sleep"); }, 650);
+                    return MakeMsg("success", "😴 Putting PC to sleep...");
+                }
                 PowerManager.PendingAction = "sleep"; PowerManager.PendingAt = DateTime.UtcNow;
-                return MakeMsg("warning", "⚠️ Safety Confirmation: Put PC to Sleep now?\nSend 'yes' to confirm or 'no' to cancel.");
+                Dictionary<string, object> w = MakeMsg("warning", "⚠️ Safety Confirmation: Put PC to Sleep now?\nSend 'yes' to confirm or 'no' to cancel.");
+                w["requires_confirmation"] = true; w["pending_action"] = "sleep";
+                return w;
             }
             if (cmd == "shutdown" || cmd == "طفي" || cmd == "إيقاف" || cmd == "إطفاء")
             {
+                if (confirmed)
+                {
+                    PowerManager.PendingAction = "";
+                    RunDelayed(delegate { PowerManager.ExecuteNow("shutdown"); }, 650);
+                    return MakeMsg("success", "⏻ Shutting down PC...");
+                }
                 PowerManager.PendingAction = "shutdown"; PowerManager.PendingAt = DateTime.UtcNow;
-                return MakeMsg("warning", "⚠️ Safety Confirmation: Shut down PC completely?\nSend 'yes' to confirm or 'no' to cancel.");
+                Dictionary<string, object> w = MakeMsg("warning", "⚠️ Safety Confirmation: Shut down PC completely?\nSend 'yes' to confirm or 'no' to cancel.");
+                w["requires_confirmation"] = true; w["pending_action"] = "shutdown";
+                return w;
             }
             if (cmd == "restart" || cmd == "reboot" || cmd == "إعادة تشغيل")
             {
+                if (confirmed)
+                {
+                    PowerManager.PendingAction = "";
+                    RunDelayed(delegate { PowerManager.ExecuteNow("restart"); }, 650);
+                    return MakeMsg("success", "🔄 Restarting PC...");
+                }
                 PowerManager.PendingAction = "restart"; PowerManager.PendingAt = DateTime.UtcNow;
-                return MakeMsg("warning", "⚠️ Safety Confirmation: Restart PC now?\nSend 'yes' to confirm or 'no' to cancel.");
+                Dictionary<string, object> w = MakeMsg("warning", "⚠️ Safety Confirmation: Restart PC now?\nSend 'yes' to confirm or 'no' to cancel.");
+                w["requires_confirmation"] = true; w["pending_action"] = "restart";
+                return w;
             }
             if (cmd == "hibernate" || cmd == "سبات")
             {
+                if (confirmed)
+                {
+                    PowerManager.PendingAction = "";
+                    RunDelayed(delegate { PowerManager.ExecuteNow("hibernate"); }, 650);
+                    return MakeMsg("success", "💤 Putting PC into Hibernate...");
+                }
                 PowerManager.PendingAction = "hibernate"; PowerManager.PendingAt = DateTime.UtcNow;
-                return MakeMsg("warning", "⚠️ Safety Confirmation: Put PC into Hibernate mode?\nSend 'yes' to confirm or 'no' to cancel.");
+                Dictionary<string, object> w = MakeMsg("warning", "⚠️ Safety Confirmation: Put PC into Hibernate mode?\nSend 'yes' to confirm or 'no' to cancel.");
+                w["requires_confirmation"] = true; w["pending_action"] = "hibernate";
+                return w;
             }
 
             if (cmd.StartsWith("sleep rain") || cmd.StartsWith("rain") || cmd.StartsWith("sr ") || cmd == "sr" || cmd.StartsWith("srm ") || cmd == "srm")
             {
-                bool isMin = cmd.Contains("min") || cmd.Contains("مصغر") || cmd.Contains("مخفي") || cmd.StartsWith("srm");
+                bool isMin = Regex.IsMatch(cmd, @"\b(min|minimize|minimized)\b") || cmd.Contains("مصغر") || cmd.Contains("مخفي") || cmd.StartsWith("srm");
                 string cleaned = cmd;
                 string[] words = new string[] { "sleep rain", "rain", "srm", "sr", "minimized", "minimize", "min", "مصغر", "مخفي" };
                 for (int i = 0; i < words.Length; i++) cleaned = cleaned.Replace(words[i], "");
@@ -1694,6 +1731,7 @@ namespace PCControllerApp
                 r["status"] = "success"; r["message"] = "pong"; r["version"] = AppPaths.Version; r["hostname"] = Environment.MachineName;
                 r["bluetooth_listening"] = BluetoothServerEngine.IsListening;
                 r["bluetooth_uuid"] = BluetoothServerEngine.ServiceUuidString;
+                r["bluetooth_channel"] = BluetoothServerEngine.AssignedChannel;
                 r["transport"] = (!string.IsNullOrEmpty(remoteIp) && remoteIp.StartsWith("bt://")) ? "bluetooth" : "wifi";
                 SendJson(ns, 200, r, ser);
                 return;
@@ -1984,8 +2022,9 @@ namespace PCControllerApp
                 if (path == "/command" || path == "/api/command" || path == "/")
                 {
                     string cmd = GetStr(p, "command", GetStr(p, "action", GetStr(p, "msg", GetStr(p, "text", bodyText))));
-                    AppLogger.Info("CMD", cmd + " (from " + remoteIp + ")");
-                    SendJson(ns, 200, CommandDispatcher.Execute(cmd), ser);
+                    bool confirmed = p.ContainsKey("confirmed") && GetBool(p, "confirmed", false);
+                    AppLogger.Info("CMD", cmd + (confirmed ? " [confirmed]" : "") + " (from " + remoteIp + ")");
+                    SendJson(ns, 200, CommandDispatcher.Execute(cmd, confirmed), ser);
                 }
                 else if (path == "/api/clipboard" || path == "/clipboard")
                 {
@@ -2854,6 +2893,17 @@ namespace PCControllerApp
         private static string GetStr(Dictionary<string, object> d, string k, string defVal)
         {
             return (d != null && d.ContainsKey(k) && d[k] != null) ? d[k].ToString() : defVal;
+        }
+
+        private static bool GetBool(Dictionary<string, object> d, string k, bool defVal)
+        {
+            if (d == null || !d.ContainsKey(k) || d[k] == null) return defVal;
+            object v = d[k];
+            if (v is bool) return (bool)v;
+            string s = v.ToString().Trim().ToLowerInvariant();
+            if (s == "true" || s == "1" || s == "yes") return true;
+            if (s == "false" || s == "0" || s == "no") return false;
+            return defVal;
         }
 
         private static Dictionary<string, object> MakeStatus(string st, string msg)

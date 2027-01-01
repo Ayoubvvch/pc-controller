@@ -38,6 +38,7 @@ object BluetoothTunnelManager {
 
     const val PREF_BT_MAC = "bt_pc_mac"
     const val PREF_BT_NAME = "bt_pc_name"
+    const val PREF_BT_CHANNEL = "bt_pc_channel"
 
     private val HANDSHAKE_MAGIC = byteArrayOf(0x50, 0x43, 0x42, 0x01)
     private const val FRAME_OPEN: Byte = 1
@@ -54,6 +55,7 @@ object BluetoothTunnelManager {
     private const val WINDOW_UPDATE_THRESHOLD = 16384
     private const val MAX_FRAME_LEN = 65536
     private const val CONNECT_TIMEOUT_MS = 10_000L
+    private const val ATTEMPT_TIMEOUT_MS = 6_500L
 
     private val proxyLock = Any()
     private val connectLock = Any()
@@ -84,6 +86,20 @@ object BluetoothTunnelManager {
     fun getSavedName(context: Context): String =
         PcOutboxSyncEngine.prefs(context).getString(PREF_BT_NAME, "") ?: ""
 
+    fun getSavedChannel(context: Context): Int =
+        PcOutboxSyncEngine.prefs(context).getInt(PREF_BT_CHANNEL, 0)
+
+    fun saveLastChannel(context: Context, channel: Int) {
+        if (channel in 1..30) {
+            val prev = getSavedChannel(context)
+            if (prev != channel) {
+                PcOutboxSyncEngine.prefs(context).edit()
+                    .putInt(PREF_BT_CHANNEL, channel)
+                    .apply()
+            }
+        }
+    }
+
     fun saveTargetDevice(context: Context, mac: String, name: String) {
         val prev = getSavedMac(context)
         PcOutboxSyncEngine.prefs(context).edit()
@@ -99,6 +115,7 @@ object BluetoothTunnelManager {
         PcOutboxSyncEngine.prefs(context).edit()
             .remove(PREF_BT_MAC)
             .remove(PREF_BT_NAME)
+            .remove(PREF_BT_CHANNEL)
             .apply()
         disconnect()
     }
@@ -322,74 +339,116 @@ object BluetoothTunnelManager {
                 throw IOException(lastError, e)
             }
 
-            val socket = try {
-                device.createRfcommSocketToServiceRecord(SERVICE_UUID)
-            } catch (e: SecurityException) {
-                lastError = "Bluetooth connect permission denied"
-                lastConnectFailMs = System.currentTimeMillis()
-                throw IOException(lastError, e)
-            } catch (e: Exception) {
-                lastError = "RFCOMM socket error: ${e.message}"
-                lastConnectFailMs = System.currentTimeMillis()
-                throw IOException(lastError, e)
-            }
-
-            val connectDone = AtomicBoolean(false)
-            val watchdog = Thread({
-                try {
-                    Thread.sleep(CONNECT_TIMEOUT_MS)
-                    if (!connectDone.get()) {
-                        try { socket.close() } catch (_: Exception) {}
-                    }
-                } catch (_: InterruptedException) {}
-            }, "BtConnectWatchdog").apply {
-                isDaemon = true
-                start()
-            }
-
             try {
-                socket.connect()
-                connectDone.set(true)
-                watchdog.interrupt()
+                adapter.cancelDiscovery()
+            } catch (_: SecurityException) {
+            } catch (_: Exception) {}
 
-                val out = socket.outputStream
-                val inp = socket.inputStream
-                out.write(HANDSHAKE_MAGIC)
-                out.flush()
-
-                val reply = ByteArray(4)
-                if (!readExact(inp, reply, 0, 4) ||
-                    reply[0] != HANDSHAKE_MAGIC[0] || reply[1] != HANDSHAKE_MAGIC[1] ||
-                    reply[2] != HANDSHAKE_MAGIC[2] || reply[3] != HANDSHAKE_MAGIC[3]
-                ) {
-                    throw IOException("PC did not answer with PC Controller BT handshake")
-                }
-
-                val session = BtMuxSession(socket, inp, out, mac) { dead ->
-                    if (activeSession === dead) {
-                        activeSession = null
-                    }
-                }
-                activeSession = session
-                lastError = ""
-                lastConnectFailMs = 0L
-                session.startReader()
-                return session
-            } catch (e: Exception) {
-                connectDone.set(true)
-                watchdog.interrupt()
-                try { socket.close() } catch (_: Exception) {}
-                val msg = e.message ?: "Could not connect over Bluetooth"
-                lastError = if (msg.contains("read failed", ignoreCase = true) ||
-                    msg.contains("Service discovery failed", ignoreCase = true)
-                ) {
-                    "PC Bluetooth service unreachable (is PC Controller running?)"
-                } else {
-                    msg
-                }
-                lastConnectFailMs = System.currentTimeMillis()
-                throw IOException(lastError, e)
+            val cachedChannel = getSavedChannel(appCtx)
+            val attempts = mutableListOf<Pair<String, () -> BluetoothSocket>>()
+            attempts.add("secure-uuid" to { device.createRfcommSocketToServiceRecord(SERVICE_UUID) })
+            attempts.add("insecure-uuid" to { device.createInsecureRfcommSocketToServiceRecord(SERVICE_UUID) })
+            if (cachedChannel in 1..30) {
+                attempts.add("secure-ch$cachedChannel" to {
+                    val m = device.javaClass.getMethod("createRfcommSocket", Int::class.javaPrimitiveType)
+                    m.invoke(device, cachedChannel) as BluetoothSocket
+                })
+                attempts.add("insecure-ch$cachedChannel" to {
+                    val m = device.javaClass.getMethod("createInsecureRfcommSocket", Int::class.javaPrimitiveType)
+                    m.invoke(device, cachedChannel) as BluetoothSocket
+                })
             }
+
+            var lastEx: Exception? = null
+            var handshakeMismatch = false
+            var sawUnreachable = false
+            for ((label, factory) in attempts) {
+                var socket: BluetoothSocket? = null
+                val connectDone = AtomicBoolean(false)
+                var watchdog: Thread? = null
+                try {
+                    socket = factory()
+                    val sockRef = socket
+                    watchdog = Thread({
+                        try {
+                            Thread.sleep(ATTEMPT_TIMEOUT_MS)
+                            if (!connectDone.get()) {
+                                try { sockRef.close() } catch (_: Exception) {}
+                            }
+                        } catch (_: InterruptedException) {}
+                    }, "BtConnectWatchdog-$label").apply {
+                        isDaemon = true
+                        start()
+                    }
+
+                    sockRef.connect()
+                    connectDone.set(true)
+                    watchdog.interrupt()
+
+                    val out = sockRef.outputStream
+                    val inp = sockRef.inputStream
+                    out.write(HANDSHAKE_MAGIC)
+                    out.flush()
+
+                    val reply = ByteArray(4)
+                    if (!readExact(inp, reply, 0, 4) ||
+                        reply[0] != HANDSHAKE_MAGIC[0] || reply[1] != HANDSHAKE_MAGIC[1] ||
+                        reply[2] != HANDSHAKE_MAGIC[2] || reply[3] != HANDSHAKE_MAGIC[3]
+                    ) {
+                        handshakeMismatch = true
+                        throw IOException("PC did not answer with PC Controller BT handshake")
+                    }
+
+                    val session = BtMuxSession(sockRef, inp, out, mac) { dead ->
+                        if (activeSession === dead) {
+                            activeSession = null
+                        }
+                    }
+                    activeSession = session
+                    lastError = ""
+                    lastConnectFailMs = 0L
+                    session.startReader()
+                    android.util.Log.i("BluetoothTunnel", "Connected to $mac via $label")
+                    return session
+                } catch (e: SecurityException) {
+                    connectDone.set(true)
+                    watchdog?.interrupt()
+                    try { socket?.close() } catch (_: Exception) {}
+                    lastError = "Bluetooth connect permission denied"
+                    lastConnectFailMs = System.currentTimeMillis()
+                    throw IOException(lastError, e)
+                } catch (e: Exception) {
+                    connectDone.set(true)
+                    watchdog?.interrupt()
+                    try { socket?.close() } catch (_: Exception) {}
+                    lastEx = e
+                    val msg = e.message ?: ""
+                    if (msg.contains("read failed", ignoreCase = true) ||
+                        msg.contains("Service discovery failed", ignoreCase = true) ||
+                        msg.contains("socket closed", ignoreCase = true)
+                    ) {
+                        sawUnreachable = true
+                    }
+                    android.util.Log.w("BluetoothTunnel", "Attempt '$label' to $mac failed: $msg")
+                }
+            }
+
+            if (sawUnreachable) {
+                try { device.fetchUuidsWithSdp() } catch (_: SecurityException) {} catch (_: Exception) {}
+            }
+
+            val finalMsg = lastEx?.message ?: "Could not connect over Bluetooth"
+            lastError = when {
+                handshakeMismatch -> "PC did not answer with PC Controller BT handshake"
+                sawUnreachable -> if (cachedChannel in 1..30) {
+                    "PC Bluetooth unreachable (tried UUID + Ch $cachedChannel — verify PC BT is ON & paired)"
+                } else {
+                    "PC Bluetooth service unreachable (connect once on Wi-Fi to cache BT channel, or check PC BT)"
+                }
+                else -> finalMsg
+            }
+            lastConnectFailMs = System.currentTimeMillis()
+            throw IOException(lastError, lastEx)
         }
     }
 

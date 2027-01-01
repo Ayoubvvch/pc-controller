@@ -103,6 +103,15 @@ class MainActivity : AppCompatActivity() {
             .build()
     }
 
+    private val btPingClient: OkHttpClient by lazy {
+        OkHttpClient.Builder()
+            .connectTimeout(5, TimeUnit.SECONDS)
+            .readTimeout(8, TimeUnit.SECONDS)
+            .writeTimeout(8, TimeUnit.SECONDS)
+            .addInterceptor(authInterceptor)
+            .build()
+    }
+
     private val transferClient: OkHttpClient by lazy {
         OkHttpClient.Builder()
             .connectTimeout(15, TimeUnit.SECONDS)
@@ -803,7 +812,7 @@ class MainActivity : AppCompatActivity() {
             AlertDialog.Builder(this)
                 .setTitle("Sleep PC")
                 .setMessage("Put PC to Sleep now?")
-                .setPositiveButton("Yes") { _, _ -> sendCommand("sleep") }
+                .setPositiveButton("Yes") { _, _ -> sendCommand("sleep", confirmed = true) }
                 .setNegativeButton("Cancel", null)
                 .show()
         }
@@ -820,7 +829,7 @@ class MainActivity : AppCompatActivity() {
             AlertDialog.Builder(this)
                 .setTitle("Restart PC")
                 .setMessage("Are you sure you want to restart the PC?")
-                .setPositiveButton("Yes") { _, _ -> sendCommand("restart") }
+                .setPositiveButton("Yes") { _, _ -> sendCommand("restart", confirmed = true) }
                 .setNegativeButton("Cancel", null)
                 .show()
         }
@@ -828,7 +837,7 @@ class MainActivity : AppCompatActivity() {
             AlertDialog.Builder(this)
                 .setTitle("Shutdown PC")
                 .setMessage("Are you sure you want to shut down the PC?")
-                .setPositiveButton("Yes") { _, _ -> sendCommand("shutdown") }
+                .setPositiveButton("Yes") { _, _ -> sendCommand("shutdown", confirmed = true) }
                 .setNegativeButton("Cancel", null)
                 .show()
         }
@@ -1084,7 +1093,7 @@ class MainActivity : AppCompatActivity() {
                 runOnUiThread { renderBtSpeakerChip() }
             },
             { triggerRemoteUnlock() }
-        ) { cmd -> sendCommand(cmd) }
+        ) { cmd, confirmed -> sendCommand(cmd, confirmed = confirmed) }
         activeDashboardSheet = sheet
         sheet.show()
     }
@@ -1125,7 +1134,7 @@ class MainActivity : AppCompatActivity() {
                 when (which) {
                     0 -> showFileBrowserDialog()
                     1 -> videoPickerLauncher.launch("video/*")
-                    2 -> sendCommand("sleep rain 15min")
+                    2 -> sendCommand("sleep rain 15m")
                     3 -> sendCommand("sleep rain 15m min")
                     4 -> sendCommand("loop")
                     5 -> sendCommand("stop")
@@ -1235,29 +1244,43 @@ class MainActivity : AppCompatActivity() {
 
     private fun attemptBluetoothPing(onSuccess: (String) -> Unit, onFailed: (String) -> Unit) {
         Thread {
-            try {
-                BluetoothTunnelManager.ensureConnectedSync(this@MainActivity, forceRetry = true)
-                val btBase = BluetoothTunnelManager.getProxyBaseUrl(this@MainActivity)
-                val req = Request.Builder().url("$btBase/ping").get().build()
-                pingClient.newCall(req).execute().use { resp ->
-                    if (!resp.isSuccessful) {
-                        val err = "Bluetooth HTTP ${resp.code}"
-                        runOnUiThread { onFailed(err) }
-                        return@Thread
+            var lastErr = ""
+            for (attempt in 0..1) {
+                try {
+                    BluetoothTunnelManager.ensureConnectedSync(this@MainActivity, forceRetry = true)
+                    val btBase = BluetoothTunnelManager.getProxyBaseUrl(this@MainActivity)
+                    val req = Request.Builder().url("$btBase/ping").get().build()
+                    btPingClient.newCall(req).execute().use { resp ->
+                        if (!resp.isSuccessful) {
+                            val err = "Bluetooth HTTP ${resp.code}"
+                            runOnUiThread { onFailed(err) }
+                            return@Thread
+                        }
+                        val body = resp.body?.string() ?: ""
+                        try {
+                            val j = JSONObject(body)
+                            if (j.has("hostname")) connectedHostname = j.optString("hostname", "PC")
+                            val btCh = j.optInt("bluetooth_channel", 0)
+                            if (btCh in 1..30) BluetoothTunnelManager.saveLastChannel(this@MainActivity, btCh)
+                        } catch (_: Exception) {}
                     }
-                    val body = resp.body?.string() ?: ""
-                    try {
-                        val j = JSONObject(body)
-                        if (j.has("hostname")) connectedHostname = j.optString("hostname", "PC")
-                    } catch (_: Exception) {}
+                    PcOutboxSyncEngine.setActiveTransport(PcOutboxSyncEngine.TRANSPORT_BLUETOOTH)
+                    runOnUiThread { onSuccess(btBase) }
+                    return@Thread
+                } catch (e: Exception) {
+                    BluetoothTunnelManager.disconnect()
+                    lastErr = BluetoothTunnelManager.getLastError().ifEmpty { e.message ?: "Bluetooth unreachable" }
+                    if (attempt == 0 && e is IOException &&
+                        (e.message?.contains("reset", ignoreCase = true) == true ||
+                            e.message?.contains("closed", ignoreCase = true) == true ||
+                            e.message?.contains("timeout", ignoreCase = true) == true)
+                    ) {
+                        continue
+                    }
+                    break
                 }
-                PcOutboxSyncEngine.setActiveTransport(PcOutboxSyncEngine.TRANSPORT_BLUETOOTH)
-                runOnUiThread { onSuccess(btBase) }
-            } catch (e: Exception) {
-                BluetoothTunnelManager.disconnect()
-                val err = BluetoothTunnelManager.getLastError().ifEmpty { e.message ?: "Bluetooth unreachable" }
-                runOnUiThread { onFailed(err) }
             }
+            runOnUiThread { onFailed(lastErr.ifEmpty { "Bluetooth unreachable" }) }
         }.start()
     }
 
@@ -1762,6 +1785,8 @@ class MainActivity : AppCompatActivity() {
                 try {
                     val j = JSONObject(body)
                     if (j.has("hostname")) connectedHostname = j.optString("hostname", "PC")
+                    val btCh = j.optInt("bluetooth_channel", 0)
+                    if (btCh in 1..30) BluetoothTunnelManager.saveLastChannel(this@MainActivity, btCh)
                 } catch (_: Exception) {}
                 runOnUiThread {
                     if (myGen != connectionGeneration.get()) return@runOnUiThread
@@ -1789,12 +1814,16 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun verifyAuthentication(baseUrl: String, expectedGen: Int = connectionGeneration.get()) {
+        val isBt = PcOutboxSyncEngine.getActiveTransport() == PcOutboxSyncEngine.TRANSPORT_BLUETOOTH ||
+            PcOutboxSyncEngine.getConnectionMode(this) == PcOutboxSyncEngine.MODE_BLUETOOTH
+        val label = if (isBt) "Bluetooth" else baseUrl
+        val httpCli = if (isBt) btPingClient else pingClient
         val req = Request.Builder().url("$baseUrl/api/volume").get().build()
-        pingClient.newCall(req).enqueue(object : Callback {
+        httpCli.newCall(req).enqueue(object : Callback {
             override fun onFailure(call: Call, e: IOException) {
                 runOnUiThread {
                     if (expectedGen != connectionGeneration.get()) return@runOnUiThread
-                    markDisconnected(baseUrl, "🔴 Auth check failed ($baseUrl)")
+                    markDisconnected(label, "🔴 Auth check failed ($label)")
                 }
             }
             override fun onResponse(call: Call, response: Response) {
@@ -1807,14 +1836,14 @@ class MainActivity : AppCompatActivity() {
                         isCheckingConnection = false
                         isPcConnected = false
                         prefs.edit().remove("auth_token").apply()
-                        tvConnectionStatus.text = "🔒 Pairing Required ($baseUrl)"
+                        tvConnectionStatus.text = "🔒 Pairing Required ($label)"
                         tvConnectionStatus.setTextColor(Color.parseColor("#F59E0B"))
                         startDevicePairingFlow()
                     } else if (ok) {
                         markConnected(baseUrl)
                         fetchCurrentPcVolume()
                     } else {
-                        markDisconnected(baseUrl, "🔴 PC error (HTTP $code)")
+                        markDisconnected(label, "🔴 PC error (HTTP $code)")
                     }
                 }
             }
@@ -1824,9 +1853,12 @@ class MainActivity : AppCompatActivity() {
     // ==========================================
     // Commands Execution (Zero Chat Clutter)
     // ==========================================
-    private fun sendCommand(command: String, isRetry: Boolean = false) {
+    private fun sendCommand(command: String, isRetry: Boolean = false, confirmed: Boolean = false) {
         val baseUrl = getBaseUrl()
-        val jsonPayload = JSONObject().put("command", command).toString()
+        val jsonPayload = JSONObject().apply {
+            put("command", command)
+            if (confirmed) put("confirmed", true)
+        }.toString()
         val request = Request.Builder()
             .url("$baseUrl/command")
             .post(jsonPayload.toRequestBody("application/json; charset=utf-8".toMediaType()))
@@ -1837,7 +1869,7 @@ class MainActivity : AppCompatActivity() {
                 runOnUiThread {
                     if (!isRetry) {
                         tryFallbackOrDiscover(
-                            onSuccess = { sendCommand(command, isRetry = true) },
+                            onSuccess = { sendCommand(command, isRetry = true, confirmed = confirmed) },
                             onFailed = {
                                 showFeedback("❌ PC unreachable (${PcOutboxSyncEngine.getTransportDisplayBadge(this@MainActivity)})", isError = true)
                                 markDisconnected(baseUrl)
@@ -1873,6 +1905,7 @@ class MainActivity : AppCompatActivity() {
                 }
 
                 var reply = ""
+                var replyStatus = "success"
                 var imageUrl: String? = null
                 var isVolumeControl = false
                 var volumeLevel = cachedPcVolume
@@ -1881,6 +1914,7 @@ class MainActivity : AppCompatActivity() {
                         cmdClean.startsWith("sound") || cmdClean.startsWith("vol") || cmdClean.startsWith("s ")
                 try {
                     val json = JSONObject(body)
+                    replyStatus = json.optString("status", "success")
                     if (json.has("message")) reply = json.getString("message")
                     if (json.has("image_url")) {
                         val path = json.getString("image_url")
@@ -1904,8 +1938,14 @@ class MainActivity : AppCompatActivity() {
                         tvTileVolumeSub?.text = "Volume $volumeLevel% • Slider"
                         showVolumeBottomSheet(volumeLevel)
                     }
-                    val concise = reply.lineSequence().firstOrNull()?.take(90) ?: "✅ Done"
-                    showFeedback(concise)
+                    val isErrOrWarn = replyStatus.equals("error", ignoreCase = true) ||
+                        replyStatus.equals("warning", ignoreCase = true)
+                    val concise = if (isErrOrWarn) {
+                        reply.trim().take(160).ifEmpty { "⚠️ Command returned warning" }
+                    } else {
+                        reply.lineSequence().firstOrNull()?.take(90) ?: "✅ Done"
+                    }
+                    showFeedback(concise, isError = isErrOrWarn)
                     fetchHeaderTelemetry()
                 }
             }

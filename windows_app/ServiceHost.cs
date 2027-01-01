@@ -618,6 +618,7 @@ namespace PCControllerApp
         private volatile bool _stopping = false;
         private uint _lastLaunchedSession = 0xFFFFFFFFu;
         private DateTime _lastLaunchAttemptUtc = DateTime.MinValue;
+        private DateTime _lastPowerResumeRestartUtc = DateTime.MinValue;
 
         public PCControllerWindowsService()
         {
@@ -671,11 +672,22 @@ namespace PCControllerApp
                 if (powerStatus == PowerBroadcastStatus.ResumeAutomatic ||
                     powerStatus == PowerBroadcastStatus.ResumeSuspend)
                 {
+                    DateTime now = DateTime.UtcNow;
+                    if ((now - _lastPowerResumeRestartUtc).TotalSeconds < 6)
+                    {
+                        return true;
+                    }
+                    _lastPowerResumeRestartUtc = now;
                     ThreadPool.QueueUserWorkItem(delegate
                     {
-                        Thread.Sleep(2000);
+                        Thread.Sleep(2500);
                         Program.RestartServer();
                         EnsureInteractiveAgentRunning();
+                        // USB Bluetooth adapters can re-initialize 15–45s after resume; refresh listener if idle.
+                        Thread.Sleep(18000);
+                        if (!_stopping) try { BluetoothServerEngine.EnsureRadioAlive(); } catch { }
+                        Thread.Sleep(27000);
+                        if (!_stopping) try { BluetoothServerEngine.EnsureRadioAlive(); } catch { }
                     });
                 }
             }

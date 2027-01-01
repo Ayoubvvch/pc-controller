@@ -28,7 +28,7 @@ class DashboardSheet(
     private val onRequestVaultSync: (Boolean) -> Unit,
     private val onBtSpeakerChanged: (Boolean) -> Unit = {},
     private val onRequestUnlock: (() -> Unit)? = null,
-    private val onSendCommand: (String) -> Unit
+    private val onSendCommand: (String, Boolean) -> Unit
 ) {
     private val handler = Handler(Looper.getMainLooper())
     private var isOpen = false
@@ -246,41 +246,41 @@ class DashboardSheet(
         view.findViewById<ImageButton>(R.id.btnCloseDashboard)?.setOnClickListener { dialog.dismiss() }
 
         view.findViewById<View>(R.id.btnDashScreenOff)?.setOnClickListener {
-            onSendCommand("screen off")
+            onSendCommand("screen off", false)
             dialog.dismiss()
         }
         view.findViewById<View>(R.id.btnDashScreenOn)?.setOnClickListener {
-            onSendCommand("screen on")
+            onSendCommand("screen on", false)
             dialog.dismiss()
         }
         view.findViewById<View>(R.id.btnDashLock)?.setOnClickListener {
-            onSendCommand("lock")
+            onSendCommand("lock", false)
             dialog.dismiss()
         }
         view.findViewById<View>(R.id.btnDashSleepNow)?.setOnClickListener {
             confirm("Sleep PC", "Put PC to Sleep now?") {
-                onSendCommand("sleep")
+                onSendCommand("sleep", true)
                 dialog.dismiss()
             }
         }
-        view.findViewById<View>(R.id.btnDashSleep15)?.setOnClickListener { onSendCommand("sleep 15m"); dialog.dismiss() }
-        view.findViewById<View>(R.id.btnDashSleep30)?.setOnClickListener { onSendCommand("sleep 30m"); dialog.dismiss() }
-        view.findViewById<View>(R.id.btnDashSleep60)?.setOnClickListener { onSendCommand("sleep 1h"); dialog.dismiss() }
-        view.findViewById<View>(R.id.btnDashRain15)?.setOnClickListener { onSendCommand("sleep rain 15m"); dialog.dismiss() }
+        view.findViewById<View>(R.id.btnDashSleep15)?.setOnClickListener { onSendCommand("sleep 15m", false); dialog.dismiss() }
+        view.findViewById<View>(R.id.btnDashSleep30)?.setOnClickListener { onSendCommand("sleep 30m", false); dialog.dismiss() }
+        view.findViewById<View>(R.id.btnDashSleep60)?.setOnClickListener { onSendCommand("sleep 1h", false); dialog.dismiss() }
+        view.findViewById<View>(R.id.btnDashRain15)?.setOnClickListener { onSendCommand("sleep rain 15m", false); dialog.dismiss() }
         view.findViewById<View>(R.id.btnDashRestart)?.setOnClickListener {
             confirm("Restart PC", "Are you sure you want to restart the PC?") {
-                onSendCommand("restart")
+                onSendCommand("restart", true)
                 dialog.dismiss()
             }
         }
         view.findViewById<View>(R.id.btnDashShutdown)?.setOnClickListener {
             confirm("Shutdown PC", "Are you sure you want to shut down the PC?") {
-                onSendCommand("shutdown")
+                onSendCommand("shutdown", true)
                 dialog.dismiss()
             }
         }
         btnCancelTimer?.setOnClickListener {
-            onSendCommand("cancel")
+            onSendCommand("cancel", false)
             layoutTimer.visibility = View.GONE
         }
 

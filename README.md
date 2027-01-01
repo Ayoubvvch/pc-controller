@@ -1,4 +1,4 @@
-# 🎮 PC Controller (v6.1.0 — Live MJPEG Video Screen & Release-to-Click Aim)
+# 🎮 PC Controller (v6.1.1 — Bluetooth Direct Connect Reliability & Power Confirm Fix)
 
 > Ultra-lightweight, zero-dependency command center to remotely control, monitor, and share files & links seamlessly between your Windows PC and Android phone over **Wi-Fi OR Direct Bluetooth RFCOMM (100% router-free)**.
 

@@ -255,6 +255,31 @@ namespace PCControllerApp
             t.Start();
         }
 
+        public static void EnsureRadioAlive()
+        {
+            if (Program.Settings != null && !Program.Settings.bluetooth_enabled) return;
+            if (ActiveClientCount > 0) return;
+
+            string prevAddr = _adapterAddress;
+            bool hasRadio = RefreshRadioInfo();
+            if (!hasRadio)
+            {
+                return;
+            }
+
+            if (!_listening || string.IsNullOrEmpty(prevAddr) ||
+                !string.Equals(prevAddr, _adapterAddress, StringComparison.OrdinalIgnoreCase))
+            {
+                AppLogger.Info("BT", "Bluetooth radio change/health restart (prev=" + (prevAddr ?? "") + ", now=" + (_adapterAddress ?? "") + ", listening=" + _listening + ")");
+                Start();
+                return;
+            }
+
+            // Re-register listener cleanly after late USB radio re-initialization even if MAC matches
+            AppLogger.Info("BT", "Refreshing Bluetooth RFCOMM listener & SDP after resume (" + _adapterAddress + ")");
+            Start();
+        }
+
         public static void Stop()
         {
             Thread oldThread;

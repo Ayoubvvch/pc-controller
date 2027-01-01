@@ -97,10 +97,10 @@ jobs:
           dotnet tool install --global wix --version 4.0.5
           wix extension add --global WixToolset.Util.wixext/4.0.5
           Push-Location windows_app
-          & wix build -arch x64 -ext WixToolset.Util.wixext -d AppVersion=6.1.0 -o dist\PCController-v6.1.0.msi PCController.wxs
+          & wix build -arch x64 -ext WixToolset.Util.wixext -d AppVersion=6.1.1 -o dist\PCController-v6.1.1.msi PCController.wxs
           if ($LASTEXITCODE -ne 0) { Pop-Location; exit $LASTEXITCODE }
           Pop-Location
-          Get-Item "windows_app\dist\PCController-v6.1.0.msi" | Format-List Name, Length
+          Get-Item "windows_app\dist\PCController-v6.1.1.msi" | Format-List Name, Length
 
       - name: Build All-in-One Windows Setup Wizard (Inno Setup 6)
         shell: pwsh
@@ -111,7 +111,7 @@ jobs:
             $iscc = @("C:\Program Files (x86)\Inno Setup 6\ISCC.exe", "C:\Program Files\Inno Setup 6\ISCC.exe") | Where-Object { Test-Path $_ } | Select-Object -First 1
           }
           if (-not $iscc) { throw "ISCC.exe not found!" }
-          & $iscc "/DAppVersion=6.1.0" "windows_app\installer.iss"
+          & $iscc "/DAppVersion=6.1.1" "windows_app\installer.iss"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Get-Item "windows_app\dist\PCControllerSetup.exe" | Format-List Name, Length
 
@@ -126,10 +126,10 @@ jobs:
           Copy-Item "windows_app\PCController.exe" -Destination $portableStage -Force
           Copy-Item "windows_app\win11_share\*" -Destination $shareDst -Force
           $readmeLines = @(
-            "PC Controller Portable v6.1.0",
+            "PC Controller Portable v6.1.1",
             "==============================",
             "For highest SYSTEM privileges, Lock-Screen control, Boot-before-login & Phone Remote Unlock,",
-            "install PCController-v6.1.0.msi (recommended)."
+            "install PCController-v6.1.1.msi (recommended)."
           )
           Set-Content -Path (Join-Path $portableStage "README.txt") -Value $readmeLines -Encoding UTF8
           Compress-Archive -Path "$portableStage\*" -DestinationPath "PCController-Portable.zip" -Force
@@ -138,7 +138,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: PC-Controller-Windows-MSI
-          path: windows_app\dist\PCController-v6.1.0.msi
+          path: windows_app\dist\PCController-v6.1.1.msi
 
       - name: Upload Windows Setup Installer
         uses: actions/upload-artifact@v4
@@ -173,16 +173,16 @@ jobs:
         run: ./gradlew assembleDebug --stacktrace
 
       - name: Rename APK for Release
-        run: cp app/build/outputs/apk/debug/app-debug.apk PCRemote-v6.1.0.apk
+        run: cp app/build/outputs/apk/debug/app-debug.apk PCRemote-v6.1.1.apk
 
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
           name: PCRemote-APK
-          path: PCRemote-v6.1.0.apk
+          path: PCRemote-v6.1.1.apk
 
   release:
-    name: Publish GitHub Release v6.1.0
+    name: Publish GitHub Release v6.1.1
     needs: [ build-windows, build-android ]
     runs-on: ubuntu-latest
     if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master'
@@ -213,32 +213,33 @@ jobs:
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v6.1.0
-          name: "PC Controller v6.1.0 — True Live MJPEG Video Screen & Release-to-Click Aim"
+          tag_name: v6.1.1
+          name: "PC Controller v6.1.1 — Bluetooth Connect Fix & Instant Power Confirmation"
           body: |
-            ### 🎥 PC Controller v6.1.0 — Live Video Stream & Precision Click-on-Release
+            ### ᛒ PC Controller v6.1.1 — Bluetooth Reliability & Power Action Fixes
 
-            * **True Real-Time Live Screen Video (`MJPEG` Streaming):**
-              * Added `GET /api/screen/stream` (`multipart/x-mixed-replace; boundary=frame`) with low-latency frame pacing, fast server-side scaling (`max_w`), reusable GDI+ buffers, and cached JPEG codecs.
-              * **Smart Static-Frame Skipping:** Samples 504 screen pixels + cursor position before JPEG encoding — uses near-0% CPU/bandwidth when idle (with 600ms heartbeat) and jumps instantaneously to **12–24 FPS** whenever anything moves.
-              * **Zero-Disk-I/O Service Mode Streaming:** Added persistent `--screen-stream-pipe` desktop capture helper spawned by `PCControllerService` (`SYSTEM` Session 0) over a `SYSTEM`/Admin-only named pipe, seamlessly restarting across lock/unlock desktop switches (`WinSta0\Default` ↔ `WinSta0\Winlogon`).
-              * **Android Video Player:** Dedicated zero-timeout OkHttp stream client, latest-frame UI coalescing (zero lag backlog), live FPS counter, **Smooth / HD / Full** quality presets, automatic Bluetooth throttling, **● LIVE / ⏸ PAUSED** toggle, instant clicks (`refresh=false` while streaming), and automatic snapshot fallback for older PC servers (`HTTP 404`).
-            * **Precision Click-on-Release Aiming (Live Screen & Direct Tap):**
-              * Fixed `Direct Tap` to **aim while holding** with the 2.6× precision Magnifier Loupe and fire the click **only when lifting your finger (`ACTION_UP`)** — removed the old `<300ms / <24dp` tap restriction.
-              * Added thumb **roll-off jitter stabilization** on release so lifting never drifts off the target pixel.
-              * Placing a 2nd finger naturally **cancels** the click (pinch-to-zoom / two-finger pan).
-              * Added emerald click-flash ripple animation, accurate physical-pixel coordinate readout (even when video is downscaled), and persisted `Direct Tap` / `Live` / `Quality` preferences.
-            * **High-DPI Input Accuracy:** Added `SetProcessDPIAware()` in `--session-input` so Service Mode clicks hit exact physical pixels.
+            * **Fixed Double Confirmation on Sleep / Restart / Shutdown / Hibernate:**
+              * Tapping **Yes** in the Android confirmation dialog now sends `"confirmed": true` to `POST /command`, executing immediately instead of bouncing back a text-chat `"Safety Confirmation: Send 'yes'"` prompt.
+              * Unconfirmed raw API calls still keep the safety prompt and include `"requires_confirmation": true`.
+              * Fixed Android feedback banner so `warning` / `error` replies display clearly in error styling without truncating line 2.
+              * Fixed a **double-sleep bug** in `PowerManager.ExecuteNow("sleep")` where calling both `powrprof.SetSuspendState` and `Application.SetSuspendState` unconditionally could re-sleep right after wake.
+              * Fixed **Ambient Rain 15m (Fullscreen)** launching minimized because `"15min"` matched `cmd.Contains("min")` (switched to word-boundary regex + `"sleep rain 15m"`).
+            * **Bluetooth Direct Connect Hardening (Android + Windows):**
+              * Windows `/ping` now exposes `bluetooth_channel` so Android caches the active RFCOMM channel (`PREF_BT_CHANNEL`).
+              * Android `BluetoothTunnelManager` now calls `cancelDiscovery()`, tries multi-tier connection (**Secure UUID → Insecure UUID → Direct RFCOMM Channel secure/insecure** with `"PCB\x01"` handshake verification), refreshes SDP (`fetchUuidsWithSdp()`) on unreachable errors, and logs per-attempt diagnostics.
+              * Dedicated `btPingClient` (5s/8s timeout) prevents premature BT ping/auth timeouts, fixes `"Auth check failed (http://127.0.0.1:...)"` to show `"Bluetooth"`, and retries once on stale socket reuse.
+              * `PcBackgroundService` no longer tears down an active shared Bluetooth session on a single transient HTTP timeout.
+              * Windows `ServiceHost` debounces duplicate `ResumeSuspend` / `ResumeAutomatic` restarts and schedules delayed `BluetoothServerEngine.EnsureRadioAlive()` refreshes (`+18s`, `+45s`) for USB Bluetooth adapters that re-initialize late after sleep/resume.
 
             #### 📦 Downloads
-            1. **`PCController-v6.1.0.msi`** — Recommended Enterprise Installer (`SYSTEM` Service + Remote Unlock Credential Provider).
+            1. **`PCController-v6.1.1.msi`** — Recommended Enterprise Installer (`SYSTEM` Service + Remote Unlock Credential Provider).
             2. **`PCControllerSetup.exe`** — Standard user-mode Inno Setup Installer.
             3. **`PCController-Portable.zip`** — Portable bundle.
-            4. **`PCRemote-v6.1.0.apk`** — Android app (`versionCode 66`).
+            4. **`PCRemote-v6.1.1.apk`** — Android app (`versionCode 67`).
           files: |
-            PCController-v6.1.0.msi
+            PCController-v6.1.1.msi
             PCControllerSetup.exe
             PCController-Portable.zip
-            PCRemote-v6.1.0.apk
+            PCRemote-v6.1.1.apk
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
