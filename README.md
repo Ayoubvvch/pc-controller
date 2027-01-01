@@ -1,4 +1,4 @@
-# 🎮 PC Controller (v6.3.1 — HW Volume Keys Outside App, Media Notification & Safe Swipe)
+# 🎮 PC Controller (v6.3.2 — Live-Verified TikTok Saved & Collections)
 
 > Ultra-lightweight, zero-dependency command center to remotely control, monitor, and share files & links seamlessly between your Windows PC and Android phone over **Wi-Fi OR Direct Bluetooth RFCOMM (100% router-free)**.
 

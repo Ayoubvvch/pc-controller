@@ -1,4 +1,4 @@
-// Ares Local Browser Bridge — MV3 Service Worker v1.2.0
+// Ares Local Browser Bridge — MV3 Service Worker v1.2.4
 // Connects strictly to ws://127.0.0.1:47825 using your local token from config.js.
 importScripts('config.js');
 
@@ -75,7 +75,7 @@ function connect() {
 
   ws.onopen = () => {
     setState(true, 'Connected to local bridge');
-    ws.send(JSON.stringify({ type: 'hello', version: '1.2.0' }));
+    ws.send(JSON.stringify({ type: 'hello', version: '1.2.4' }));
     if (keepAliveTimer) clearInterval(keepAliveTimer);
     keepAliveTimer = setInterval(() => {
       if (ws && ws.readyState === WebSocket.OPEN) {
@@ -487,20 +487,23 @@ async function handleCommand(msg) {
       ));
 
       // Collections sub-tab inside Favorites
-      const colNames = ['collections', 'collection', 'المجموعات', 'مجموعات', 'colecciones', 'coleções', 'collecties', 'sammlungen'];
-      let colSubTab = document.querySelector('[data-e2e="collections-tab"], [data-e2e="collection-tab"], [data-e2e="favorite-collections-tab"]');
+      const colRe = /^(collections?|المجموعات|مجموعات|colecciones|coleções|collecties|sammlungen)(\s+\d+[\d,.kKmM]*)?$/i;
+      let colSubTab = document.querySelector('[data-e2e="sub-tab-collections"], #collections, [data-e2e="collections-tab"], [data-e2e="collection-tab"], [data-e2e="favorite-collections-tab"]');
       if (!colSubTab) {
-        const subCands = document.querySelectorAll('button, [role="tab"], [role="button"], div[class*="DivTab"], p[class*="PSubTab"], span[class*="SpanTab"], a');
+        const subCands = document.querySelectorAll('button, [role="tab"], [role="button"]');
         for (const el of subCands) {
           if (isExcluded(el)) continue;
           const r = el.getBoundingClientRect();
           if (r.width < 12 || r.height < 12) continue;
-          const tx = (el.innerText || '').replace(/\s+/g, ' ').trim().toLowerCase();
-          if (colNames.includes(tx)) { colSubTab = el; break; }
+          const tx = (el.innerText || '').replace(/\s+/g, ' ').trim();
+          if (colRe.test(tx)) { colSubTab = el; break; }
         }
       }
       const colSubSelected = !!(colSubTab && (
         colSubTab.getAttribute('aria-selected') === 'true' ||
+        colSubTab.getAttribute('aria-pressed') === 'true' ||
+        colSubTab.getAttribute('data-state') === 'active' ||
+        colSubTab.getAttribute('data-active') === 'true' ||
         String(colSubTab.className || '').toLowerCase().includes('active') ||
         String(colSubTab.className || '').toLowerCase().includes('selected') ||
         (getComputedStyle(colSubTab).borderBottomWidth && parseFloat(getComputedStyle(colSubTab).borderBottomWidth) >= 1.5 && getComputedStyle(colSubTab).borderBottomStyle !== 'none')
@@ -646,21 +649,45 @@ async function handleCommand(msg) {
     const tab = await resolveTab(msg.tabQuery, msg.tabId);
     return await execInTab(tab.id, () => {
       const isExcluded = (el) => el && el.closest && !!el.closest('header, nav, [data-e2e="nav-bar"], [data-e2e="inbox-bar"], [class*="DivHeaderContainer"], [class*="DivSideNavContainer"], [class*="DivLeftSidebar"], [role="dialog"]');
-      const colNames = ['collections', 'collection', 'المجموعات', 'مجموعات', 'colecciones', 'coleções', 'collecties', 'sammlungen'];
-      let t = document.querySelector('[data-e2e="collections-tab"], [data-e2e="collection-tab"], [data-e2e="favorite-collections-tab"]');
+      const colRe = /^(collections?|المجموعات|مجموعات|colecciones|coleções|collecties|sammlungen)(\s+\d+[\d,.kKmM]*)?$/i;
+      let t = document.querySelector('[data-e2e="sub-tab-collections"], #collections, [data-e2e="collections-tab"], [data-e2e="collection-tab"], [data-e2e="favorite-collections-tab"]');
       if (!t) {
-        for (const el of document.querySelectorAll('button, [role="tab"], [role="button"], div[class*="DivTab"], p[class*="PSubTab"], span[class*="SpanTab"], a')) {
+        for (const el of document.querySelectorAll('button, [role="tab"], [role="button"]')) {
           if (isExcluded(el)) continue;
           const r = el.getBoundingClientRect();
           if (r.width < 12 || r.height < 12) continue;
-          const tx = (el.innerText || '').replace(/\s+/g, ' ').trim().toLowerCase();
-          if (colNames.includes(tx)) { t = el; break; }
+          const tx = (el.innerText || '').replace(/\s+/g, ' ').trim();
+          if (colRe.test(tx)) { t = el; break; }
         }
       }
       if (!t) return { clicked: false, error: 'collections subtab not found' };
       t.scrollIntoView({ block: 'center' });
-      t.click();
-      return { clicked: true, text: (t.innerText || '').trim() };
+      const r = t.getBoundingClientRect();
+      // Convert viewport CSS px -> real OS screen px (handles Chrome zoom & popup titlebar!)
+      const scale = (window.innerWidth > 0 && window.outerWidth > 0) ? (window.outerWidth / window.innerWidth) : 1;
+      const chromeLeft = 0;
+      const chromeTop = Math.max(0, Math.round(window.outerHeight - (window.innerHeight * scale)));
+      const cx = r.left + (r.width / 2);
+      const cy = r.top + (r.height / 2);
+      const absX = Math.round(window.screenX + chromeLeft + (cx * scale));
+      const absY = Math.round(window.screenY + chromeTop + (cy * scale));
+      try { t.click(); } catch {}
+      return {
+        clicked: true,
+        text: (t.innerText || '').replace(/\s+/g, ' ').trim(),
+        screenX: absX,
+        screenY: absY,
+        scale: Number(scale.toFixed(3)),
+        rect: [Math.round(r.x), Math.round(r.y), Math.round(r.width), Math.round(r.height)]
+      };
+    });
+  }
+
+  if (cmd === 'tiktok_scroll_bottom') {
+    const tab = await resolveTab(msg.tabQuery, msg.tabId);
+    return await execInTab(tab.id, () => {
+      window.scrollTo({ top: document.documentElement.scrollHeight, behavior: 'auto' });
+      return { scrollY: Math.round(window.scrollY), scrollH: Math.round(document.documentElement.scrollHeight) };
     });
   }
 

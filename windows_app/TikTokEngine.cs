@@ -981,6 +981,20 @@ namespace PCControllerApp
             }
         }
 
+        private static void ClickScreenPixel(int screenX, int screenY)
+        {
+            if (screenX <= 0 && screenY <= 0) return;
+            try
+            {
+                int ax, ay;
+                InputEngine.ClickAtNormalized(0.5, 0.5, "left_click", "1", new int[] { screenX, screenY, 1, 1 }, 0, out ax, out ay);
+            }
+            catch (Exception ex)
+            {
+                AppLogger.Info("TikTok", "ClickScreenPixel error: " + ex.Message);
+            }
+        }
+
         private static void RunAutoOpenSavedFlow(int gen, string colName, string colHref)
         {
             try
@@ -1235,12 +1249,22 @@ namespace PCControllerApp
                     // Stage C2: COLLECTION mode — open Collections sub-tab then click requested collection
                     if (colCount == 0)
                     {
-                        if (colSubTabFound && !colSubSelected && subTabClicks < 4 && (DateTime.UtcNow - lastSubTabClickAt).TotalSeconds >= 2.0)
+                        if (colSubTabFound && !colSubSelected && subTabClicks < 4 && (DateTime.UtcNow - lastSubTabClickAt).TotalSeconds >= 2.6)
                         {
                             lastSubTabClickAt = DateTime.UtcNow;
                             subTabClicks++;
                             SetState("opening_collection", "Opening Collections tab…", true);
-                            ExtCall(new Dictionary<string, object> { { "cmd", "tiktok_click_collections_subtab" }, { "tabId", tabId } }, 3500);
+                            Dictionary<string, object> sc = ExtResult(ExtCall(new Dictionary<string, object> { { "cmd", "tiktok_click_collections_subtab" }, { "tabId", tabId } }, 3500));
+                            if (sc != null && GetDictBool(sc, "clicked"))
+                            {
+                                int sx = GetDictInt(sc, "screenX");
+                                int sy = GetDictInt(sc, "screenY");
+                                if (sx > 0 && sy > 0)
+                                {
+                                    Thread.Sleep(80);
+                                    ClickScreenPixel(sx, sy);
+                                }
+                            }
                         }
                         else
                         {
@@ -1283,7 +1307,8 @@ namespace PCControllerApp
 
         private static void RunScanCollectionsFlow()
         {
-            int tempTabId = 0;
+            int scanWinId = 0;
+            int scanTabId = 0;
             try
             {
                 if (!EnsureChromeBridgeReady(-1, false)) return;
@@ -1293,39 +1318,56 @@ namespace PCControllerApp
                     ? ("https://www.tiktok.com" + cachedProfile)
                     : "https://www.tiktok.com/";
 
-                // Open a TEMPORARY INACTIVE tab so we NEVER disturb the currently playing reel/music!
-                Dictionary<string, object> opened = ExtResult(ExtCall(new Dictionary<string, object>
+                // Open a clean dedicated popup window so we NEVER disturb the playing TikTok Mini Player!
+                // Using a real popup guarantees full React hydration + exact screen coordinate clicking for TUXButton.
+                int w = 980, h = 760, left = 240, top = 120;
+                try
                 {
-                    { "cmd", "open" },
-                    { "newTab", true },
-                    { "active", false },
-                    { "url", startUrl }
-                }, 6000));
+                    Rectangle wa = Screen.PrimaryScreen != null ? Screen.PrimaryScreen.WorkingArea : new Rectangle(0, 0, 1920, 1040);
+                    w = Math.Min(980, Math.Max(640, wa.Width - 200));
+                    h = Math.Min(760, Math.Max(520, wa.Height - 120));
+                    left = wa.Left + Math.Max(20, (wa.Width - w) / 2);
+                    top = wa.Top + Math.Max(20, (wa.Height - h) / 2);
+                }
+                catch { }
 
-                if (opened == null)
+                Dictionary<string, object> pop = ExtResult(ExtCall(new Dictionary<string, object>
                 {
-                    lock (StateLock) { _collectionsStatus = "Could not open background scan tab"; }
+                    { "cmd", "popup_open" },
+                    { "url", startUrl },
+                    { "width", w },
+                    { "height", h },
+                    { "left", left },
+                    { "top", top },
+                    { "focused", true }
+                }, 8000));
+
+                if (pop == null)
+                {
+                    lock (StateLock) { _collectionsStatus = "Could not open scan popup"; }
                     return;
                 }
-                tempTabId = GetDictInt(opened, "id");
-                AppLogger.Info("TikTok", "Scanning Saved collections in background tab=" + tempTabId);
+                scanWinId = GetDictInt(pop, "windowId");
+                scanTabId = GetDictInt(pop, "tabId");
+                AppLogger.Info("TikTok", "Scanning Saved collections in popup win=" + scanWinId + " tab=" + scanTabId);
 
-                DateTime deadline = DateTime.UtcNow.AddSeconds(45);
+                DateTime deadline = DateTime.UtcNow.AddSeconds(55);
                 DateTime lastProfileClick = DateTime.MinValue;
                 DateTime lastFavClick = DateTime.MinValue;
                 DateTime lastSubClick = DateTime.MinValue;
-                DateTime colSubClickedAt = DateTime.MinValue;
+                DateTime colFoundAt = DateTime.MinValue;
                 int favClicks = 0;
                 int subClicks = 0;
+                int scrollsDone = 0;
                 List<Dictionary<string, object>> bestCols = new List<Dictionary<string, object>>();
 
                 while (DateTime.UtcNow < deadline)
                 {
-                    Thread.Sleep(1100);
+                    Thread.Sleep(1000);
                     Dictionary<string, object> pr = ExtResult(ExtCall(new Dictionary<string, object>
                     {
                         { "cmd", "tiktok_probe_saved" },
-                        { "tabId", tempTabId }
+                        { "tabId", scanTabId }
                     }, 5000));
                     if (pr == null) continue;
 
@@ -1351,14 +1393,21 @@ namespace PCControllerApp
                     {
                         List<Dictionary<string, object>> parsed = ParseCollectionsArray(pr["collections"]);
                         if (parsed.Count >= bestCols.Count) bestCols = parsed;
-                        if (parsed.Count > 0 && (DateTime.UtcNow - colSubClickedAt).TotalSeconds >= 2.2)
+                        if (colFoundAt == DateTime.MinValue) colFoundAt = DateTime.UtcNow;
+
+                        // Scroll down twice to lazy-load remaining collections (e.g. 40 -> 51+)
+                        if (scrollsDone < 2)
                         {
-                            SaveCachedCollections(bestCols);
-                            lock (StateLock) { _collectionsStatus = bestCols.Count + " collections found"; }
-                            AppLogger.Info("TikTok", "Collections scan complete: " + bestCols.Count);
-                            return;
+                            scrollsDone++;
+                            ExtCall(new Dictionary<string, object> { { "cmd", "tiktok_scroll_bottom" }, { "tabId", scanTabId } }, 3000);
+                            Thread.Sleep(1800);
+                            continue;
                         }
-                        continue;
+
+                        SaveCachedCollections(bestCols);
+                        lock (StateLock) { _collectionsStatus = bestCols.Count + " collections found"; }
+                        AppLogger.Info("TikTok", "Collections scan complete: " + bestCols.Count);
+                        return;
                     }
 
                     bool onProfile = path.StartsWith("/@") && !url.Contains("/video/") && !url.Contains("/collection/");
@@ -1368,11 +1417,11 @@ namespace PCControllerApp
                         {
                             lastProfileClick = DateTime.UtcNow;
                             if (!string.IsNullOrEmpty(profHref))
-                                ExtCall(new Dictionary<string, object> { { "cmd", "open" }, { "tabId", tempTabId }, { "url", "https://www.tiktok.com" + profHref }, { "focus", false } }, 4000);
+                                ExtCall(new Dictionary<string, object> { { "cmd", "open" }, { "tabId", scanTabId }, { "url", "https://www.tiktok.com" + profHref }, { "focus", true } }, 4000);
                             else if (loggedIn)
-                                ExtCall(new Dictionary<string, object> { { "cmd", "tiktok_click_profile" }, { "tabId", tempTabId } }, 3500);
+                                ExtCall(new Dictionary<string, object> { { "cmd", "tiktok_click_profile" }, { "tabId", scanTabId } }, 3500);
                             else if (!string.IsNullOrEmpty(cachedProfile))
-                                ExtCall(new Dictionary<string, object> { { "cmd", "open" }, { "tabId", tempTabId }, { "url", "https://www.tiktok.com" + cachedProfile }, { "focus", false } }, 4000);
+                                ExtCall(new Dictionary<string, object> { { "cmd", "open" }, { "tabId", scanTabId }, { "url", "https://www.tiktok.com" + cachedProfile }, { "focus", true } }, 4000);
                         }
                         continue;
                     }
@@ -1381,25 +1430,29 @@ namespace PCControllerApp
                     {
                         lastFavClick = DateTime.UtcNow;
                         favClicks++;
-                        ExtCall(new Dictionary<string, object> { { "cmd", "tiktok_click_favorites" }, { "tabId", tempTabId } }, 3500);
+                        ExtCall(new Dictionary<string, object> { { "cmd", "tiktok_click_favorites" }, { "tabId", scanTabId } }, 3500);
                         continue;
                     }
 
-                    if (colSubTabFound && !colSubSelected && subClicks < 4 && (DateTime.UtcNow - lastSubClick).TotalSeconds >= 2.2)
+                    if (colSubTabFound && !colSubSelected && subClicks < 5 && (DateTime.UtcNow - lastSubClick).TotalSeconds >= 2.8)
                     {
                         lastSubClick = DateTime.UtcNow;
                         subClicks++;
-                        colSubClickedAt = DateTime.UtcNow;
-                        ExtCall(new Dictionary<string, object> { { "cmd", "tiktok_click_collections_subtab" }, { "tabId", tempTabId } }, 3500);
+                        ExtCall(new Dictionary<string, object> { { "cmd", "window_update" }, { "windowId", scanWinId }, { "focused", true } }, 2500);
+                        Thread.Sleep(250);
+                        Dictionary<string, object> sc = ExtResult(ExtCall(new Dictionary<string, object> { { "cmd", "tiktok_click_collections_subtab" }, { "tabId", scanTabId } }, 3500));
+                        if (sc != null && GetDictBool(sc, "clicked"))
+                        {
+                            int sx = GetDictInt(sc, "screenX");
+                            int sy = GetDictInt(sc, "screenY");
+                            AppLogger.Info("TikTok", "Click Collections real pixel (" + sx + "," + sy + ") attempt " + subClicks);
+                            if (sx > 0 && sy > 0)
+                            {
+                                Thread.Sleep(100);
+                                ClickScreenPixel(sx, sy);
+                            }
+                        }
                         continue;
-                    }
-
-                    if (colSubSelected && colSubClickedAt == DateTime.MinValue) colSubClickedAt = DateTime.UtcNow;
-                    if (colSubClickedAt != DateTime.MinValue && (DateTime.UtcNow - colSubClickedAt).TotalSeconds >= 9.0)
-                    {
-                        SaveCachedCollections(bestCols);
-                        lock (StateLock) { _collectionsStatus = bestCols.Count > 0 ? (bestCols.Count + " collections found") : "No collections found"; }
-                        return;
                     }
                 }
 
@@ -1420,9 +1473,9 @@ namespace PCControllerApp
             }
             finally
             {
-                if (tempTabId > 0)
+                if (scanWinId > 0)
                 {
-                    try { ExtCall(new Dictionary<string, object> { { "cmd", "close" }, { "tabId", tempTabId } }, 3000); } catch { }
+                    try { ExtCall(new Dictionary<string, object> { { "cmd", "window_close" }, { "windowId", scanWinId } }, 3000); } catch { }
                 }
                 lock (StateLock) { _collectionsScanning = false; }
             }
