@@ -182,12 +182,13 @@ namespace PCControllerApp
                     try { PowerManager.MonitorOnDirect(); } catch { }
                     return;
                 }
-                if (args.Length >= 1 && string.Equals(args[0], "--tiktok-launch", StringComparison.OrdinalIgnoreCase))
+                if (args.Length >= 1 && (string.Equals(args[0], "--tiktok-launch", StringComparison.OrdinalIgnoreCase) ||
+                                         string.Equals(args[0], "--tiktok-open-chrome", StringComparison.OrdinalIgnoreCase)))
                 {
                     try
                     {
                         try { SetProcessDPIAware(); } catch { }
-                        TikTokEngine.LaunchBrowserInteractive();
+                        TikTokEngine.OpenRealChromeInteractive();
                     }
                     catch { }
                     return;

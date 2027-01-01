@@ -8,6 +8,7 @@ using System.Net.Sockets;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.RegularExpressions;
 using System.Threading;
 using System.Web.Script.Serialization;
 using System.Windows.Forms;
@@ -16,7 +17,10 @@ namespace PCControllerApp
 {
     internal static class TikTokEngine
     {
-        public const int CdpPort = 9235;
+        private const int DefaultWsPort = 47825;
+        private const int DefaultRpcPort = 47826;
+        private const string WsMagicGuid = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+
         private static readonly object StateLock = new object();
         private static int _flowGen = 0;
         private static string _stage = "stopped";
@@ -26,68 +30,438 @@ namespace PCControllerApp
         private static bool _miniCssEnabled = true;
         private static bool _videoMuted = false;
         private static string _lastUrl = "";
-        private static int _lastPid = 0;
+        private static int _popupWindowId = 0;
+        private static int _popupTabId = 0;
 
-        private const string MiniCssJs =
-            "(function(){var id='pc-ctrl-tiktok-mini';" +
-            "var css=`" +
-            "header, [data-e2e=\"nav-bar\"], [class*=\"DivHeaderContainer\"], [class*=\"DivSideNavContainer\"], " +
-            "[class*=\"DivLeftSidebar\"], [data-e2e=\"left-sidebar\"], footer, [class*=\"DivPromotionBanner\"], " +
-            "[class*=\"DivDownloadApp\"], [data-e2e=\"download-app\"], [class*=\"DivCookieBanner\"] { display: none !important; } " +
-            "[class*=\"DivBrowserModeContainer\"], [data-e2e=\"browse-video\"] { " +
-            "position: fixed !important; inset: 0 !important; width: 100vw !important; height: 100vh !important; " +
-            "z-index: 2147483000 !important; background: #000 !important; margin: 0 !important; padding: 0 !important; } " +
-            "[class*=\"DivBrowserModeContainer\"] [class*=\"DivVideoContainer\"] { " +
-            "position: fixed !important; inset: 0 !important; width: 100vw !important; height: 100vh !important; " +
-            "max-width: 100vw !important; max-height: 100vh !important; flex: none !important; background: #000 !important; } " +
-            "[class*=\"DivBrowserModeContainer\"] [class*=\"DivContentContainer\"] { display: none !important; } " +
-            "[data-e2e=\"browse-close\"] { opacity: 0.25 !important; transition: opacity .2s; z-index: 2147483600 !important; } " +
-            "[data-e2e=\"browse-close\"]:hover { opacity: 1 !important; } " +
-            "[data-e2e=\"arrow-left\"], [data-e2e=\"arrow-right\"] { opacity: 0.22 !important; transition: opacity .2s; z-index: 2147483600 !important; } " +
-            "[data-e2e=\"arrow-left\"]:hover, [data-e2e=\"arrow-right\"]:hover { opacity: 1 !important; } " +
-            "html, body { overflow: hidden !important; background: #000 !important; margin: 0 !important; padding: 0 !important; } " +
-            "video { object-fit: contain !important; background: #000 !important; max-width: 100vw !important; max-height: 100vh !important; } " +
-            "`;" +
-            "var el=document.getElementById(id);" +
-            "if(!el){el=document.createElement('style');el.id=id;document.head.appendChild(el);}" +
-            "el.textContent=css;" +
-            "return 'on';" +
-            "})()";
+        // Built-in loopback RFC6455 WS server (talks directly to Ares Local Browser Bridge in daily Chrome)
+        private static readonly object BridgeLock = new object();
+        private static TcpListener _wsListener = null;
+        private static volatile bool _wsServerRunning = false;
+        private static TcpClient _extClient = null;
+        private static NetworkStream _extStream = null;
+        private static readonly object SendLock = new object();
+        private static int _rpcSeq = 0;
+        private static readonly Dictionary<int, PendingRpc> PendingMap = new Dictionary<int, PendingRpc>();
+        private static readonly AutoResetEvent ExtConnectedEvent = new AutoResetEvent(false);
 
-        private const string RemoveMiniCssJs =
-            "(function(){var el=document.getElementById('pc-ctrl-tiktok-mini');if(el){el.remove();return 'off';}return 'none';})()";
+        private sealed class PendingRpc
+        {
+            public readonly ManualResetEvent Done = new ManualResetEvent(false);
+            public string RawJson = "";
+        }
 
-        private static string GetPidFilePath()
+        private sealed class BridgeConfig
+        {
+            public int WsPort = DefaultWsPort;
+            public int RpcPort = DefaultRpcPort;
+            public string Token = "";
+        }
+
+        private static string GetProfileCachePath()
         {
             try
             {
                 string dir = AppPaths.DataDir;
                 if (!Directory.Exists(dir)) Directory.CreateDirectory(dir);
-                return Path.Combine(dir, "tiktok_mini.pid");
+                return Path.Combine(dir, "tiktok_profile_href.txt");
             }
-            catch { return Path.Combine(Path.GetTempPath(), "pccontroller_tiktok_mini.pid"); }
+            catch { return Path.Combine(Path.GetTempPath(), "pccontroller_tiktok_profile.txt"); }
         }
 
-        private static void SavePid(int pid)
+        private static string LoadCachedProfileHref()
         {
-            _lastPid = pid;
-            try { File.WriteAllText(GetPidFilePath(), pid.ToString(), Encoding.ASCII); } catch { }
-        }
-
-        private static int LoadSavedPid()
-        {
-            if (_lastPid > 0) return _lastPid;
             try
             {
-                string p = GetPidFilePath();
+                string p = GetProfileCachePath();
                 if (File.Exists(p))
                 {
-                    int v;
-                    if (int.TryParse(File.ReadAllText(p, Encoding.ASCII).Trim(), out v)) return v;
+                    string v = File.ReadAllText(p, Encoding.UTF8).Trim();
+                    if (v.StartsWith("/@") && !v.Contains("/video/")) return v;
                 }
             }
             catch { }
-            return 0;
+            return "";
+        }
+
+        private static void SaveCachedProfileHref(string href)
+        {
+            if (string.IsNullOrEmpty(href) || !href.StartsWith("/@") || href.Contains("/video/")) return;
+            try
+            {
+                string clean = href.Split('?')[0].Trim();
+                File.WriteAllText(GetProfileCachePath(), clean, Encoding.UTF8);
+            }
+            catch { }
+        }
+
+        private static BridgeConfig LoadBridgeConfig()
+        {
+            BridgeConfig cfg = new BridgeConfig();
+            try
+            {
+                List<string> candidates = new List<string>();
+                try
+                {
+                    string up = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+                    if (!string.IsNullOrEmpty(up)) candidates.Add(Path.Combine(up, @"AresChromeBridge\config.json"));
+                }
+                catch { }
+                candidates.Add(@"C:\Users\chyad\AresChromeBridge\config.json");
+                try
+                {
+                    if (Directory.Exists(@"C:\Users"))
+                    {
+                        string[] dirs = Directory.GetDirectories(@"C:\Users");
+                        for (int i = 0; i < dirs.Length; i++)
+                        {
+                            candidates.Add(Path.Combine(dirs[i], @"AresChromeBridge\config.json"));
+                        }
+                    }
+                }
+                catch { }
+
+                for (int i = 0; i < candidates.Count; i++)
+                {
+                    if (!File.Exists(candidates[i])) continue;
+                    string raw = File.ReadAllText(candidates[i], Encoding.UTF8);
+                    JavaScriptSerializer jss = new JavaScriptSerializer();
+                    Dictionary<string, object> d = jss.Deserialize<Dictionary<string, object>>(raw);
+                    if (d != null && d.ContainsKey("token") && d["token"] != null)
+                    {
+                        cfg.Token = d["token"].ToString().Trim();
+                        if (d.ContainsKey("wsPort") && d["wsPort"] != null)
+                        {
+                            int wp; if (int.TryParse(d["wsPort"].ToString(), out wp) && wp > 0) cfg.WsPort = wp;
+                        }
+                        if (d.ContainsKey("rpcPort") && d["rpcPort"] != null)
+                        {
+                            int rp; if (int.TryParse(d["rpcPort"].ToString(), out rp) && rp > 0) cfg.RpcPort = rp;
+                        }
+                        return cfg;
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                AppLogger.Info("TikTok", "Bridge config load error: " + ex.Message);
+            }
+            return cfg;
+        }
+
+        private static bool IsExternalRpcConnected(BridgeConfig cfg)
+        {
+            if (cfg == null || string.IsNullOrEmpty(cfg.Token)) return false;
+            try
+            {
+                HttpWebRequest req = (HttpWebRequest)WebRequest.Create("http://127.0.0.1:" + cfg.RpcPort + "/status");
+                req.Method = "GET";
+                req.Timeout = 700;
+                req.ReadWriteTimeout = 700;
+                req.Headers["Authorization"] = "Bearer " + cfg.Token;
+                using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
+                using (StreamReader sr = new StreamReader(resp.GetResponseStream(), Encoding.UTF8))
+                {
+                    string body = sr.ReadToEnd();
+                    return body.Contains("\"connected\":true") || body.Contains("\"connected\": true");
+                }
+            }
+            catch { return false; }
+        }
+
+        private static bool IsExtConnected()
+        {
+            BridgeConfig cfg = LoadBridgeConfig();
+            if (IsExternalRpcConnected(cfg)) return true;
+            lock (BridgeLock)
+            {
+                return _extClient != null && _extClient.Connected && _extStream != null;
+            }
+        }
+
+        private static void EnsureWsServerRunning(BridgeConfig cfg)
+        {
+            if (cfg == null || string.IsNullOrEmpty(cfg.Token)) return;
+            if (IsExternalRpcConnected(cfg)) return;
+
+            lock (BridgeLock)
+            {
+                if (_wsServerRunning) return;
+                try
+                {
+                    TcpListener listener = new TcpListener(IPAddress.Loopback, cfg.WsPort);
+                    listener.Server.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true);
+                    listener.Start(4);
+                    _wsListener = listener;
+                    _wsServerRunning = true;
+                    string expectedToken = cfg.Token;
+                    Thread t = new Thread(delegate { WsAcceptLoop(listener, expectedToken); });
+                    t.IsBackground = true;
+                    t.Name = "TikTokBridgeWsAccept";
+                    t.Start();
+                    AppLogger.Info("TikTok", "Built-in Chrome Bridge WS listener started on 127.0.0.1:" + cfg.WsPort);
+                }
+                catch (Exception ex)
+                {
+                    AppLogger.Info("TikTok", "WS listener bind skipped (" + ex.Message + ")");
+                }
+            }
+        }
+
+        private static void StopWsServer()
+        {
+            TcpListener lst = null;
+            TcpClient cli = null;
+            lock (BridgeLock)
+            {
+                _wsServerRunning = false;
+                lst = _wsListener;
+                _wsListener = null;
+                cli = _extClient;
+                _extClient = null;
+                _extStream = null;
+            }
+            try { if (cli != null) cli.Close(); } catch { }
+            try { if (lst != null) lst.Stop(); } catch { }
+            FailAllPending();
+        }
+
+        private static void WsAcceptLoop(TcpListener listener, string expectedToken)
+        {
+            while (_wsServerRunning)
+            {
+                TcpClient client = null;
+                try
+                {
+                    client = listener.AcceptTcpClient();
+                    TcpClient accepted = client;
+                    ThreadPool.QueueUserWorkItem(delegate { HandleWsClient(accepted, expectedToken); });
+                }
+                catch
+                {
+                    if (!_wsServerRunning) break;
+                    try { if (client != null) client.Close(); } catch { }
+                    Thread.Sleep(200);
+                }
+            }
+        }
+
+        private static void HandleWsClient(TcpClient client, string expectedToken)
+        {
+            try
+            {
+                client.ReceiveTimeout = 60000;
+                client.SendTimeout = 10000;
+                client.NoDelay = true;
+                NetworkStream ns = client.GetStream();
+
+                // Read HTTP Upgrade request headers
+                StringBuilder hdr = new StringBuilder();
+                int match = 0;
+                int b;
+                while (match < 4 && hdr.Length < 8192 && (b = ns.ReadByte()) >= 0)
+                {
+                    hdr.Append((char)b);
+                    if ((match == 0 || match == 2) && b == '\r') match++;
+                    else if ((match == 1 || match == 3) && b == '\n') match++;
+                    else match = (b == '\r') ? 1 : 0;
+                }
+                string hStr = hdr.ToString();
+                if (!hStr.StartsWith("GET ")) { client.Close(); return; }
+
+                // Verify token query parameter
+                Match tm = Regex.Match(hStr, @"GET /[^\s]*[?&]token=([^&\s]+)", RegexOptions.IgnoreCase);
+                string provided = tm.Success ? Uri.UnescapeDataString(tm.Groups[1].Value) : "";
+                if (!FixedTimeEquals(provided, expectedToken))
+                {
+                    byte[] deny = Encoding.ASCII.GetBytes("HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n");
+                    ns.Write(deny, 0, deny.Length);
+                    client.Close();
+                    return;
+                }
+
+                Match km = Regex.Match(hStr, @"Sec-WebSocket-Key:\s*([^\r\n]+)", RegexOptions.IgnoreCase);
+                if (!km.Success) { client.Close(); return; }
+                string key = km.Groups[1].Value.Trim();
+                string accept;
+                using (SHA1 sha1 = SHA1.Create())
+                {
+                    byte[] hash = sha1.ComputeHash(Encoding.ASCII.GetBytes(key + WsMagicGuid));
+                    accept = Convert.ToBase64String(hash);
+                }
+                string resp =
+                    "HTTP/1.1 101 Switching Protocols\r\n" +
+                    "Upgrade: websocket\r\n" +
+                    "Connection: Upgrade\r\n" +
+                    "Sec-WebSocket-Accept: " + accept + "\r\n\r\n";
+                byte[] respBytes = Encoding.ASCII.GetBytes(resp);
+                ns.Write(respBytes, 0, respBytes.Length);
+                ns.Flush();
+
+                TcpClient oldClient = null;
+                lock (BridgeLock)
+                {
+                    oldClient = _extClient;
+                    _extClient = client;
+                    _extStream = ns;
+                }
+                try { if (oldClient != null && oldClient != client) oldClient.Close(); } catch { }
+                ExtConnectedEvent.Set();
+                AppLogger.Info("TikTok", "Chrome extension connected to built-in WS bridge.");
+
+                // Reader loop
+                JavaScriptSerializer jss = new JavaScriptSerializer();
+                jss.MaxJsonLength = 1024 * 1024 * 8;
+                while (_wsServerRunning && client.Connected)
+                {
+                    int op;
+                    byte[] payload = ReadWsMessage(ns, out op);
+                    if (payload == null) break;
+                    if (op == 0x8) break; // close
+                    if (op == 0x9) { SendWsFrame(ns, 0xA, payload, false); continue; } // ping -> pong
+                    if (op == 0xA) continue; // pong
+                    if (op != 0x1) continue;
+
+                    string txt = Encoding.UTF8.GetString(payload);
+                    if (txt.Contains("\"type\":\"ping\"") || txt.Contains("\"type\": \"ping\"")) continue;
+                    if (txt.Contains("\"type\":\"hello\"") || txt.Contains("\"type\": \"hello\"")) continue;
+
+                    try
+                    {
+                        Dictionary<string, object> msg = jss.Deserialize<Dictionary<string, object>>(txt);
+                        if (msg != null && msg.ContainsKey("id") && msg["id"] != null)
+                        {
+                            int id;
+                            if (int.TryParse(msg["id"].ToString(), out id))
+                            {
+                                PendingRpc pr = null;
+                                lock (PendingMap)
+                                {
+                                    if (PendingMap.TryGetValue(id, out pr)) PendingMap.Remove(id);
+                                }
+                                if (pr != null)
+                                {
+                                    pr.RawJson = txt;
+                                    pr.Done.Set();
+                                }
+                            }
+                        }
+                    }
+                    catch { }
+                }
+            }
+            catch { }
+            finally
+            {
+                bool wasActive = false;
+                lock (BridgeLock)
+                {
+                    if (_extClient == client)
+                    {
+                        _extClient = null;
+                        _extStream = null;
+                        wasActive = true;
+                    }
+                }
+                if (wasActive) FailAllPending();
+                try { client.Close(); } catch { }
+            }
+        }
+
+        private static void FailAllPending()
+        {
+            List<PendingRpc> list = new List<PendingRpc>();
+            lock (PendingMap)
+            {
+                foreach (KeyValuePair<int, PendingRpc> kv in PendingMap) list.Add(kv.Value);
+                PendingMap.Clear();
+            }
+            for (int i = 0; i < list.Count; i++)
+            {
+                try { list[i].Done.Set(); } catch { }
+            }
+        }
+
+        private static bool FixedTimeEquals(string a, string b)
+        {
+            if (a == null || b == null || a.Length != b.Length) return false;
+            int diff = 0;
+            for (int i = 0; i < a.Length; i++) diff |= a[i] ^ b[i];
+            return diff == 0;
+        }
+
+        private static Dictionary<string, object> ExtCall(Dictionary<string, object> payload, int timeoutMs)
+        {
+            BridgeConfig cfg = LoadBridgeConfig();
+            if (string.IsNullOrEmpty(cfg.Token)) return null;
+
+            JavaScriptSerializer jss = new JavaScriptSerializer();
+            jss.MaxJsonLength = 1024 * 1024 * 8;
+
+            // Mode A: proxy through running pc-gui-control bridge.js if already connected
+            if (IsExternalRpcConnected(cfg))
+            {
+                try
+                {
+                    HttpWebRequest req = (HttpWebRequest)WebRequest.Create("http://127.0.0.1:" + cfg.RpcPort + "/cmd");
+                    req.Method = "POST";
+                    req.ContentType = "application/json; charset=utf-8";
+                    req.Headers["Authorization"] = "Bearer " + cfg.Token;
+                    req.Timeout = timeoutMs;
+                    req.ReadWriteTimeout = timeoutMs;
+                    byte[] body = Encoding.UTF8.GetBytes(jss.Serialize(payload));
+                    req.ContentLength = body.Length;
+                    using (Stream reqS = req.GetRequestStream()) reqS.Write(body, 0, body.Length);
+                    using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
+                    using (StreamReader sr = new StreamReader(resp.GetResponseStream(), Encoding.UTF8))
+                    {
+                        return jss.Deserialize<Dictionary<string, object>>(sr.ReadToEnd());
+                    }
+                }
+                catch { return null; }
+            }
+
+            // Mode B: direct built-in WS bridge
+            NetworkStream ns;
+            lock (BridgeLock)
+            {
+                ns = (_extClient != null && _extClient.Connected) ? _extStream : null;
+            }
+            if (ns == null) return null;
+
+            int id = Interlocked.Increment(ref _rpcSeq);
+            payload["id"] = id;
+            PendingRpc pr = new PendingRpc();
+            lock (PendingMap) { PendingMap[id] = pr; }
+
+            try
+            {
+                byte[] jsonBytes = Encoding.UTF8.GetBytes(jss.Serialize(payload));
+                lock (SendLock)
+                {
+                    SendWsFrame(ns, 0x1, jsonBytes, false);
+                }
+                if (!pr.Done.WaitOne(timeoutMs))
+                {
+                    lock (PendingMap) { PendingMap.Remove(id); }
+                    return null;
+                }
+                if (string.IsNullOrEmpty(pr.RawJson)) return null;
+                return jss.Deserialize<Dictionary<string, object>>(pr.RawJson);
+            }
+            catch
+            {
+                lock (PendingMap) { PendingMap.Remove(id); }
+                return null;
+            }
+        }
+
+        private static Dictionary<string, object> ExtResult(Dictionary<string, object> resp)
+        {
+            if (resp == null) return null;
+            if (!GetDictBool(resp, "ok")) return null;
+            if (resp.ContainsKey("result") && resp["result"] is Dictionary<string, object>)
+                return (Dictionary<string, object>)resp["result"];
+            return null;
         }
 
         private static void SetState(string stage, string message, bool? loggedIn = null)
@@ -100,7 +474,7 @@ namespace PCControllerApp
             }
         }
 
-        public static string FindBrowserExe()
+        public static string FindChromeExe()
         {
             string local = "";
             try { local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData); } catch { }
@@ -108,9 +482,7 @@ namespace PCControllerApp
             {
                 @"C:\Program Files\Google\Chrome\Application\chrome.exe",
                 @"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
-                string.IsNullOrEmpty(local) ? "" : Path.Combine(local, @"Google\Chrome\Application\chrome.exe"),
-                @"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
-                @"C:\Program Files\Microsoft\Edge\Application\msedge.exe"
+                string.IsNullOrEmpty(local) ? "" : Path.Combine(local, @"Google\Chrome\Application\chrome.exe")
             };
             for (int i = 0; i < candidates.Length; i++)
             {
@@ -120,31 +492,59 @@ namespace PCControllerApp
             return "";
         }
 
-        private static bool IsCdpAlive()
+        public static void OpenRealChromeInteractive()
         {
             try
             {
-                string json = HttpGet("http://127.0.0.1:" + CdpPort + "/json/version", 700);
-                return !string.IsNullOrEmpty(json) && json.Contains("webSocketDebuggerUrl");
+                string chrome = FindChromeExe();
+                if (string.IsNullOrEmpty(chrome)) return;
+                ProcessStartInfo psi = new ProcessStartInfo(chrome, "--profile-directory=\"Default\"");
+                psi.UseShellExecute = false;
+                psi.CreateNoWindow = false;
+                psi.WindowStyle = ProcessWindowStyle.Normal;
+                Process.Start(psi);
             }
-            catch { return false; }
+            catch (Exception ex)
+            {
+                AppLogger.Info("TikTok", "Failed launching daily Chrome: " + ex.Message);
+            }
+        }
+
+        private static bool IsPopupAlive()
+        {
+            int tid;
+            lock (StateLock) { tid = _popupTabId; }
+            if (tid <= 0) return false;
+            if (!IsExtConnected()) return false;
+            Dictionary<string, object> r = ExtResult(ExtCall(new Dictionary<string, object> { { "cmd", "tabs" } }, 2000));
+            if (r == null || !r.ContainsKey("tabs")) return false;
+            System.Collections.ArrayList arr = r["tabs"] as System.Collections.ArrayList;
+            if (arr == null) return false;
+            for (int i = 0; i < arr.Count; i++)
+            {
+                Dictionary<string, object> t = arr[i] as Dictionary<string, object>;
+                if (t != null && GetDictInt(t, "id") == tid) return true;
+            }
+            lock (StateLock) { _popupTabId = 0; _popupWindowId = 0; }
+            return false;
         }
 
         public static Dictionary<string, object> GetStatus()
         {
-            bool running = IsCdpAlive();
+            bool running;
             int vol = 50;
             bool pcMuted = false;
             try { AudioEngine.GetState(out vol, out pcMuted); } catch { }
 
-            Dictionary<string, object> r = new Dictionary<string, object>();
             lock (StateLock)
             {
-                if (!running && _stage != "starting")
+                running = _popupTabId > 0 || _stage == "starting" || _stage == "opening_profile" || _stage == "opening_liked" || _stage == "opening_latest" || _stage == "login_required";
+                if (!running && _stage != "error")
                 {
                     _stage = "stopped";
                     _message = "Not running";
                 }
+                Dictionary<string, object> r = new Dictionary<string, object>();
                 r["status"] = "success";
                 r["running"] = running;
                 r["stage"] = _stage;
@@ -156,8 +556,8 @@ namespace PCControllerApp
                 r["volume"] = vol;
                 r["pc_muted"] = pcMuted;
                 r["url"] = _lastUrl;
+                return r;
             }
-            return r;
         }
 
         public static Dictionary<string, object> ExecuteAction(string action, bool reopenLiked)
@@ -169,11 +569,7 @@ namespace PCControllerApp
             }
             if (act == "liked" || act == "latest")
             {
-                if (!IsCdpAlive()) return LaunchOrFocus(true);
-                int gen = Interlocked.Increment(ref _flowGen);
-                SetState("opening_profile", "Opening Liked videos…");
-                ThreadPool.QueueUserWorkItem(delegate { RunAutoOpenLikedFlow(gen, true); });
-                return GetStatus();
+                return LaunchOrFocus(true);
             }
             if (act == "next" || act == "down")
             {
@@ -203,11 +599,11 @@ namespace PCControllerApp
             if (act == "toggle_mini" || act == "mini")
             {
                 bool nextMini;
-                lock (StateLock) { _miniCssEnabled = !_miniCssEnabled; nextMini = _miniCssEnabled; }
-                string wsUrl = GetActiveTikTokPageWsUrl();
-                if (!string.IsNullOrEmpty(wsUrl))
+                int tid;
+                lock (StateLock) { _miniCssEnabled = !_miniCssEnabled; nextMini = _miniCssEnabled; tid = _popupTabId; }
+                if (tid > 0 && IsExtConnected())
                 {
-                    CdpEval(wsUrl, nextMini ? MiniCssJs : RemoveMiniCssJs, 2500);
+                    ExtCall(new Dictionary<string, object> { { "cmd", "tiktok_mini_css" }, { "tabId", tid }, { "enabled", nextMini } }, 3000);
                 }
                 Dictionary<string, object> r = GetStatus();
                 r["message"] = nextMini ? "Mini phone view ON" : "Full TikTok view ON";
@@ -225,105 +621,394 @@ namespace PCControllerApp
 
         private static Dictionary<string, object> LaunchOrFocus(bool forceLikedNav)
         {
-            bool alive = IsCdpAlive();
             int gen = Interlocked.Increment(ref _flowGen);
-            bool needTopmost;
-            lock (StateLock)
-            {
-                _miniCssEnabled = true;
-                needTopmost = _topmost;
-            }
-
-            if (!alive)
-            {
-                SetState("starting", "Starting mini TikTok on PC…");
-                AppLogger.Info("TikTok", "Launching mini TikTok window...");
-#if SERVICE_HOST
-                if (MachinePaths.IsRunningAsSystem())
-                {
-                    bool launched = WinlogonHelper.RunAsUserInActiveSession("--tiktok-launch", 0);
-                    if (!launched)
-                    {
-                        SetState("error", "Could not launch in active user session");
-                        Dictionary<string, object> er = GetStatus();
-                        er["status"] = "error";
-                        return er;
-                    }
-                }
-                else
-                {
-                    LaunchBrowserInteractive();
-                }
-#else
-                LaunchBrowserInteractive();
-#endif
-                ThreadPool.QueueUserWorkItem(delegate { RunAutoOpenLikedFlow(gen, true); });
-            }
-            else
-            {
-                TriggerWindowPosition(needTopmost);
-                string wsUrl = GetActiveTikTokPageWsUrl();
-                if (forceLikedNav || string.IsNullOrEmpty(wsUrl) || !_lastUrl.Contains("/video/"))
-                {
-                    SetState("opening_profile", "Jumping to latest Liked video…");
-                    ThreadPool.QueueUserWorkItem(delegate { RunAutoOpenLikedFlow(gen, true); });
-                }
-                else
-                {
-                    SetState("ready", "Ready • Swipe or adjust volume");
-                    if (_miniCssEnabled) CdpEval(wsUrl, MiniCssJs, 2500);
-                }
-            }
-
+            lock (StateLock) { _miniCssEnabled = true; }
+            SetState("starting", "Connecting to your Chrome…");
+            ThreadPool.QueueUserWorkItem(delegate { RunAutoOpenLikedFlow(gen, forceLikedNav); });
             return GetStatus();
         }
 
-        public static void LaunchBrowserInteractive()
+        private static void RunAutoOpenLikedFlow(int gen, bool forceRestartToLiked)
         {
-            string browser = FindBrowserExe();
-            if (string.IsNullOrEmpty(browser))
-            {
-                SetState("error", "Chrome / Edge not found on PC");
-                return;
-            }
             try
             {
-                string local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
-                string profileDir = Path.Combine(local, "PCController", "TikTokProfile");
-                if (!Directory.Exists(profileDir)) Directory.CreateDirectory(profileDir);
+                BridgeConfig cfg = LoadBridgeConfig();
+                if (string.IsNullOrEmpty(cfg.Token))
+                {
+                    SetState("error", "AresChromeBridge config not found on PC");
+                    return;
+                }
 
-                Rectangle wa = Screen.PrimaryScreen != null ? Screen.PrimaryScreen.WorkingArea : new Rectangle(0, 0, 1280, 720);
-                int w = Math.Min(420, Math.Max(360, wa.Width / 3));
-                int h = Math.Min(780, Math.Max(520, wa.Height - 40));
-                int x = Math.Max(wa.Left, wa.Right - w - 16);
-                int y = wa.Top + Math.Max(0, (wa.Height - h) / 2);
+                // Step 1: Ensure built-in WS server is listening (unless external bridge.js is already connected)
+                EnsureWsServerRunning(cfg);
 
-                string args = string.Format(
-                    "--app=\"https://www.tiktok.com/\" " +
-                    "--user-data-dir=\"{0}\" " +
-                    "--remote-debugging-port={1} " +
-                    "--remote-debugging-address=127.0.0.1 " +
-                    "--window-size={2},{3} " +
-                    "--window-position={4},{5} " +
-                    "--no-first-run --no-default-browser-check " +
-                    "--disable-extensions --disable-sync --disable-default-apps " +
-                    "--disable-background-networking --disable-component-update " +
-                    "--disable-features=TranslateUI " +
-                    "--autoplay-policy=no-user-gesture-required",
-                    profileDir, CdpPort, w, h, x, y);
+                // Step 2: Wait up to 4s for Chrome extension to auto-connect
+                bool connected = IsExtConnected();
+                if (!connected)
+                {
+                    for (int i = 0; i < 8; i++)
+                    {
+                        if (gen != Volatile.Read(ref _flowGen)) return;
+                        if (ExtConnectedEvent.WaitOne(500) || IsExtConnected()) { connected = true; break; }
+                    }
+                }
 
-                ProcessStartInfo psi = new ProcessStartInfo(browser, args);
-                psi.UseShellExecute = false;
-                psi.CreateNoWindow = false;
-                psi.WindowStyle = ProcessWindowStyle.Normal;
-                Process proc = Process.Start(psi);
-                if (proc != null) SavePid(proc.Id);
+                // Step 3: If Chrome wasn't open, launch owner's REAL daily Chrome (Default profile) & wait patiently!
+                if (!connected)
+                {
+                    SetState("starting", "Opening your Chrome…");
+#if SERVICE_HOST
+                    if (MachinePaths.IsRunningAsSystem())
+                        WinlogonHelper.RunAsUserInActiveSession("--tiktok-open-chrome", 0);
+                    else
+                        OpenRealChromeInteractive();
+#else
+                    OpenRealChromeInteractive();
+#endif
+                    DateTime connDeadline = DateTime.UtcNow.AddSeconds(35);
+                    while (DateTime.UtcNow < connDeadline)
+                    {
+                        if (gen != Volatile.Read(ref _flowGen)) return;
+                        if (ExtConnectedEvent.WaitOne(600) || IsExtConnected()) { connected = true; break; }
+                    }
+                }
+
+                if (!connected)
+                {
+                    SetState("error", "Open Chrome (check Ares Bridge extension is ON)");
+                    return;
+                }
+
+                // Step 4: Determine target URL (cached /@username skips heavy For You feed!)
+                string cachedProfile = LoadCachedProfileHref();
+                string startUrl = !string.IsNullOrEmpty(cachedProfile)
+                    ? ("https://www.tiktok.com" + cachedProfile)
+                    : "https://www.tiktok.com/";
+
+                int tabId, winId;
+                lock (StateLock) { tabId = _popupTabId; winId = _popupWindowId; }
+
+                bool reuseExisting = false;
+                if (tabId > 0)
+                {
+                    reuseExisting = IsPopupAlive();
+                }
+
+                if (!reuseExisting)
+                {
+                    // Compute clean right-edge phone popup position
+                    int w = 420, h = 780, left = 1480, top = 120;
+                    try
+                    {
+                        Rectangle wa = Screen.PrimaryScreen != null ? Screen.PrimaryScreen.WorkingArea : new Rectangle(0, 0, 1920, 1040);
+                        if (wa.Width >= 1000 && wa.Height >= 600)
+                        {
+                            h = Math.Min(780, Math.Max(540, wa.Height - 50));
+                            w = Math.Min(420, Math.Max(360, wa.Width / 3));
+                            left = Math.Max(wa.Left, wa.Right - w - 16);
+                            top = wa.Top + Math.Max(0, (wa.Height - h) / 2);
+                        }
+                    }
+                    catch { }
+
+                    SetState("opening_profile", "Opening TikTok mini window…");
+                    Dictionary<string, object> pop = ExtResult(ExtCall(new Dictionary<string, object>
+                    {
+                        { "cmd", "popup_open" },
+                        { "url", startUrl },
+                        { "width", w },
+                        { "height", h },
+                        { "left", left },
+                        { "top", top },
+                        { "focused", true }
+                    }, 8000));
+
+                    if (pop == null)
+                    {
+                        SetState("error", "Could not open Chrome popup window");
+                        return;
+                    }
+                    winId = GetDictInt(pop, "windowId");
+                    tabId = GetDictInt(pop, "tabId");
+                    lock (StateLock) { _popupWindowId = winId; _popupTabId = tabId; }
+                    AppLogger.Info("TikTok", "Opened mini Chrome popup win=" + winId + " tab=" + tabId + " url=" + startUrl);
+                }
+                else
+                {
+                    ExtCall(new Dictionary<string, object> { { "cmd", "window_update" }, { "windowId", winId }, { "focused", true } }, 3000);
+                    if (forceRestartToLiked)
+                    {
+                        SetState("opening_profile", "Jumping to latest Liked video…");
+                        ExtCall(new Dictionary<string, object> { { "cmd", "tiktok_mini_css" }, { "tabId", tabId }, { "enabled", false } }, 2500);
+                        ExtCall(new Dictionary<string, object> { { "cmd", "open" }, { "tabId", tabId }, { "url", startUrl }, { "focus", true } }, 5000);
+                    }
+                }
+
+                // Step 5: Patient slow-internet-resilient state machine (up to 90s!)
+                DateTime deadline = DateTime.UtcNow.AddSeconds(90);
+                DateTime likedSelectedAt = DateTime.MinValue;
+                DateTime lastLikedClickAt = DateTime.MinValue;
+                DateTime lastVideoClickAt = DateTime.MinValue;
+                DateTime lastProfileClickAt = DateTime.MinValue;
+                DateTime pageStartedAt = DateTime.UtcNow;
+                bool didReloadStuck = false;
+                bool loginWaiting = false;
+                int likedClickAttempts = 0;
+                int videoClickAttempts = 0;
+
+                while (DateTime.UtcNow < deadline)
+                {
+                    if (gen != Volatile.Read(ref _flowGen)) return;
+                    Thread.Sleep(900);
+
+                    Dictionary<string, object> pr = ExtResult(ExtCall(new Dictionary<string, object>
+                    {
+                        { "cmd", "tiktok_probe" },
+                        { "tabId", tabId }
+                    }, 5000));
+
+                    if (pr == null)
+                    {
+                        // Popup might be loading or closed
+                        if (!IsPopupAlive())
+                        {
+                            SetState("stopped", "TikTok window closed");
+                            return;
+                        }
+                        continue;
+                    }
+
+                    string url = GetDictStr(pr, "url");
+                    string path = GetDictStr(pr, "path");
+                    string rs = GetDictStr(pr, "rs");
+                    bool loggedIn = GetDictBool(pr, "loggedIn");
+                    bool loggedOut = GetDictBool(pr, "loggedOut");
+                    string profHref = GetDictStr(pr, "profileHref");
+                    bool likedTabFound = GetDictBool(pr, "likedTabFound");
+                    bool likedSelected = GetDictBool(pr, "likedSelected");
+                    int likedCount = GetDictInt(pr, "likedCount");
+                    bool hasModal = GetDictBool(pr, "hasModal");
+                    bool emptyLiked = GetDictBool(pr, "emptyLiked");
+                    bool hasCaptcha = GetDictBool(pr, "hasCaptcha");
+
+                    lock (StateLock) { _lastUrl = url; }
+                    if (!string.IsNullOrEmpty(profHref)) SaveCachedProfileHref(profHref);
+
+                    // SUCCESS: Browse modal or video opened!
+                    if (hasModal || url.Contains("/video/"))
+                    {
+                        if (forceRestartToLiked && videoClickAttempts == 0)
+                        {
+                            // Wait — if user hit "Liked" button while already inside a video, close modal first
+                            ExtCall(new Dictionary<string, object> { { "cmd", "tiktok_modal_nav" }, { "tabId", tabId }, { "dir", "close_modal" } }, 2500);
+                            forceRestartToLiked = false;
+                            Thread.Sleep(500);
+                            continue;
+                        }
+                        ApplyReadyPolish(tabId);
+                        return;
+                    }
+
+                    if (hasCaptcha)
+                    {
+                        SetState("login_required", "Verify captcha on PC once");
+                        Thread.Sleep(1500);
+                        continue;
+                    }
+
+                    if (loggedOut && !loggedIn)
+                    {
+                        if (!loginWaiting)
+                        {
+                            loginWaiting = true;
+                            deadline = DateTime.UtcNow.AddSeconds(180);
+                        }
+                        SetState("login_required", "Sign in to TikTok on Chrome", false);
+                        Thread.Sleep(1500);
+                        continue;
+                    }
+
+                    if (loggedIn)
+                    {
+                        lock (StateLock) { _loggedIn = true; }
+                        if (loginWaiting)
+                        {
+                            loginWaiting = false;
+                            deadline = DateTime.UtcNow.AddSeconds(70);
+                        }
+                    }
+
+                    // Slow internet: auto-reload once if page stuck completely empty for 16s
+                    if (!didReloadStuck && rs == "complete" && !likedTabFound && !loggedOut && (DateTime.UtcNow - pageStartedAt).TotalSeconds > 16)
+                    {
+                        didReloadStuck = true;
+                        SetState("opening_profile", "Slow network — retrying load…");
+                        ExtCall(new Dictionary<string, object> { { "cmd", "tab_reload" }, { "tabId", tabId } }, 4000);
+                        pageStartedAt = DateTime.UtcNow;
+                        Thread.Sleep(1800);
+                        continue;
+                    }
+
+                    bool onProfile = path.StartsWith("/@") && !url.Contains("/video/");
+
+                    // Stage A: Go to Profile page
+                    if (!onProfile)
+                    {
+                        SetState("opening_profile", "Opening your Profile…", true);
+                        if ((DateTime.UtcNow - lastProfileClickAt).TotalSeconds >= 2.8)
+                        {
+                            lastProfileClickAt = DateTime.UtcNow;
+                            if (!string.IsNullOrEmpty(profHref))
+                            {
+                                ExtCall(new Dictionary<string, object> { { "cmd", "open" }, { "tabId", tabId }, { "url", "https://www.tiktok.com" + profHref }, { "focus", true } }, 4000);
+                            }
+                            else if (loggedIn)
+                            {
+                                ExtCall(new Dictionary<string, object> { { "cmd", "tiktok_click_profile" }, { "tabId", tabId } }, 3500);
+                            }
+                            else if (!string.IsNullOrEmpty(cachedProfile))
+                            {
+                                ExtCall(new Dictionary<string, object> { { "cmd", "open" }, { "tabId", tabId }, { "url", "https://www.tiktok.com" + cachedProfile }, { "focus", true } }, 4000);
+                            }
+                        }
+                        continue;
+                    }
+
+                    // Stage B: Click Liked tab
+                    if (!likedSelected && likedCount == 0)
+                    {
+                        SetState("opening_liked", "Opening Liked tab…", true);
+                        if (likedTabFound && (DateTime.UtcNow - lastLikedClickAt).TotalSeconds >= 2.0)
+                        {
+                            lastLikedClickAt = DateTime.UtcNow;
+                            likedClickAttempts++;
+                            ExtCall(new Dictionary<string, object> { { "cmd", "tiktok_click_liked" }, { "tabId", tabId } }, 3500);
+                        }
+                        continue;
+                    }
+
+                    if (likedSelectedAt == DateTime.MinValue) likedSelectedAt = DateTime.UtcNow;
+
+                    // Stage C: Wait patiently for Liked grid thumbnails (slow internet!)
+                    if (likedCount == 0)
+                    {
+                        SetState("opening_latest", "Waiting for Liked videos…", true);
+                        double waitedLiked = (DateTime.UtcNow - likedSelectedAt).TotalSeconds;
+                        if (emptyLiked && waitedLiked > 6.0)
+                        {
+                            SetState("error", "No liked videos (or list is private)", true);
+                            return;
+                        }
+                        // Occasionally re-click Liked tab if grid stalled
+                        if (waitedLiked > 10.0 && likedClickAttempts < 4 && (DateTime.UtcNow - lastLikedClickAt).TotalSeconds >= 5.0)
+                        {
+                            lastLikedClickAt = DateTime.UtcNow;
+                            likedClickAttempts++;
+                            ExtCall(new Dictionary<string, object> { { "cmd", "tiktok_click_liked" }, { "tabId", tabId } }, 3500);
+                        }
+                        continue;
+                    }
+
+                    // Stage D: Click the EXACT FIRST Liked video ([data-e2e="user-liked-item"] a[href*="/video/"])
+                    SetState("opening_latest", "Opening latest Liked video…", true);
+                    if (videoClickAttempts < 6 && (DateTime.UtcNow - lastVideoClickAt).TotalSeconds >= 2.4)
+                    {
+                        lastVideoClickAt = DateTime.UtcNow;
+                        videoClickAttempts++;
+                        Dictionary<string, object> cr = ExtResult(ExtCall(new Dictionary<string, object>
+                        {
+                            { "cmd", "tiktok_click_first_liked" },
+                            { "tabId", tabId }
+                        }, 3500));
+                        AppLogger.Info("TikTok", "Click first liked attempt " + videoClickAttempts + ": " + (cr != null ? GetDictStr(cr, "href") : "null"));
+                    }
+                }
+
+                SetState("ready", "TikTok opened • Tap Liked to retry");
             }
             catch (Exception ex)
             {
-                AppLogger.Info("TikTok", "Launch failed: " + ex.Message);
-                SetState("error", "Launch failed: " + ex.Message);
+                AppLogger.Info("TikTok", "Auto-flow error: " + ex.Message);
+                SetState("error", "Error: " + ex.Message);
             }
+        }
+
+        private static void ApplyReadyPolish(int tabId)
+        {
+            Thread.Sleep(550);
+            if (_miniCssEnabled)
+            {
+                ExtCall(new Dictionary<string, object> { { "cmd", "tiktok_mini_css" }, { "tabId", tabId }, { "enabled", true } }, 3000);
+            }
+            ExtCall(new Dictionary<string, object> { { "cmd", "tiktok_modal_nav" }, { "tabId", tabId }, { "dir", "unmute_play" } }, 3000);
+            lock (StateLock) { _videoMuted = false; }
+            TriggerWindowPosition(_topmost);
+            SetState("ready", "Ready • Swipe or adjust volume", true);
+        }
+
+        private static Dictionary<string, object> NavigateVideo(bool next)
+        {
+            int tid;
+            lock (StateLock) { tid = _popupTabId; }
+            if (tid > 0 && IsExtConnected())
+            {
+                string dir = next ? "next" : "prev";
+                ExtCall(new Dictionary<string, object> { { "cmd", "tiktok_modal_nav" }, { "tabId", tid }, { "dir", dir } }, 3000);
+                ThreadPool.QueueUserWorkItem(delegate
+                {
+                    Thread.Sleep(350);
+                    if (_miniCssEnabled)
+                        ExtCall(new Dictionary<string, object> { { "cmd", "tiktok_mini_css" }, { "tabId", tid }, { "enabled", true } }, 2500);
+                    if (!_videoMuted)
+                        ExtCall(new Dictionary<string, object> { { "cmd", "tiktok_modal_nav" }, { "tabId", tid }, { "dir", "unmute_play" } }, 2000);
+                });
+                Dictionary<string, object> r = GetStatus();
+                r["nav"] = dir;
+                return r;
+            }
+            InputEngine.SendShortcut(next ? "down" : "up");
+            Dictionary<string, object> rf = GetStatus();
+            rf["nav"] = next ? "next" : "prev";
+            return rf;
+        }
+
+        private static Dictionary<string, object> TogglePlayPause()
+        {
+            int tid;
+            lock (StateLock) { tid = _popupTabId; }
+            if (tid > 0 && IsExtConnected())
+            {
+                ExtCall(new Dictionary<string, object> { { "cmd", "tiktok_modal_nav" }, { "tabId", tid }, { "dir", "play_pause" } }, 2500);
+                return GetStatus();
+            }
+            InputEngine.SendShortcut("space");
+            return GetStatus();
+        }
+
+        private static Dictionary<string, object> ToggleVideoMute()
+        {
+            int tid;
+            lock (StateLock) { tid = _popupTabId; }
+            if (tid > 0 && IsExtConnected())
+            {
+                Dictionary<string, object> r = ExtResult(ExtCall(new Dictionary<string, object> { { "cmd", "tiktok_modal_nav" }, { "tabId", tid }, { "dir", "toggle_mute" } }, 2500));
+                if (r != null) lock (StateLock) { _videoMuted = GetDictBool(r, "muted"); }
+            }
+            return GetStatus();
+        }
+
+        private static Dictionary<string, object> CloseMiniWindow()
+        {
+            Interlocked.Increment(ref _flowGen);
+            int wid;
+            lock (StateLock) { wid = _popupWindowId; _popupWindowId = 0; _popupTabId = 0; }
+            if (wid > 0 && IsExtConnected())
+            {
+                ExtCall(new Dictionary<string, object> { { "cmd", "window_close" }, { "windowId", wid } }, 3000);
+            }
+            StopWsServer();
+            SetState("stopped", "Closed");
+            return GetStatus();
         }
 
         private static void TriggerWindowPosition(bool topmost)
@@ -342,11 +1027,14 @@ namespace PCControllerApp
         [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetWindowText(IntPtr hWnd, StringBuilder lpString, int nMaxCount);
         [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetClassName(IntPtr hWnd, StringBuilder lpClassName, int nMaxCount);
         [DllImport("user32.dll")] private static extern bool IsWindowVisible(IntPtr hWnd);
+        [DllImport("user32.dll")] private static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
         [DllImport("user32.dll")] private static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
         [DllImport("user32.dll")] private static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
         [DllImport("user32.dll")] private static extern bool SetForegroundWindow(IntPtr hWnd);
-        [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
         private delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct RECT { public int Left, Top, Right, Bottom; }
 
         private static readonly IntPtr HWND_TOPMOST = new IntPtr(-1);
         private static readonly IntPtr HWND_NOTOPMOST = new IntPtr(-2);
@@ -357,8 +1045,8 @@ namespace PCControllerApp
         {
             try
             {
-                int targetPid = LoadSavedPid();
                 IntPtr found = IntPtr.Zero;
+                int smallestWidth = int.MaxValue;
                 EnumWindows(delegate(IntPtr hWnd, IntPtr lParam)
                 {
                     if (!IsWindowVisible(hWnd)) return true;
@@ -366,26 +1054,27 @@ namespace PCControllerApp
                     GetClassName(hWnd, cls, 64);
                     if (cls.ToString() != "Chrome_WidgetWin_1") return true;
 
+                    RECT rc;
+                    if (!GetWindowRect(hWnd, out rc)) return true;
+                    int width = rc.Right - rc.Left;
+                    // Target the narrow mini popup window (never the main maximized Chrome!)
+                    if (width > 650 || width < 220) return true;
+
                     StringBuilder title = new StringBuilder(256);
                     GetWindowText(hWnd, title, 256);
                     string t = title.ToString();
-                    if (string.IsNullOrWhiteSpace(t)) return true;
-
-                    uint wpid;
-                    GetWindowThreadProcessId(hWnd, out wpid);
-                    if ((targetPid > 0 && (int)wpid == targetPid) || t.IndexOf("TikTok", StringComparison.OrdinalIgnoreCase) >= 0)
+                    if (t.IndexOf("TikTok", StringComparison.OrdinalIgnoreCase) >= 0 || t.IndexOf("private", StringComparison.OrdinalIgnoreCase) >= 0)
                     {
-                        found = hWnd;
-                        return false;
+                        if (width < smallestWidth) { smallestWidth = width; found = hWnd; }
                     }
                     return true;
                 }, IntPtr.Zero);
 
                 if (found != IntPtr.Zero)
                 {
-                    Rectangle wa = Screen.PrimaryScreen != null ? Screen.PrimaryScreen.WorkingArea : new Rectangle(0, 0, 1280, 720);
+                    Rectangle wa = Screen.PrimaryScreen != null ? Screen.PrimaryScreen.WorkingArea : new Rectangle(0, 0, 1920, 1040);
                     int w = Math.Min(420, Math.Max(360, wa.Width / 3));
-                    int h = Math.Min(780, Math.Max(520, wa.Height - 40));
+                    int h = Math.Min(780, Math.Max(540, wa.Height - 50));
                     int x = Math.Max(wa.Left, wa.Right - w - 16);
                     int y = wa.Top + Math.Max(0, (wa.Height - h) / 2);
                     ShowWindow(found, SW_RESTORE);
@@ -396,571 +1085,40 @@ namespace PCControllerApp
             catch { }
         }
 
-        private static void RunAutoOpenLikedFlow(int gen, bool forceRestartToLiked)
+        private static void SendWsFrame(NetworkStream ns, byte opcode, byte[] payload, bool masked)
         {
-            try
-            {
-                // Step 1: Wait for CDP target
-                string wsUrl = "";
-                for (int i = 0; i < 40; i++)
-                {
-                    if (gen != Volatile.Read(ref _flowGen)) return;
-                    wsUrl = GetActiveTikTokPageWsUrl();
-                    if (!string.IsNullOrEmpty(wsUrl)) break;
-                    Thread.Sleep(400);
-                }
-                if (string.IsNullOrEmpty(wsUrl))
-                {
-                    SetState("error", "TikTok mini window did not start");
-                    return;
-                }
-
-                TriggerWindowPosition(_topmost);
-
-                bool clickedProfile = false;
-                bool clickedLiked = false;
-                bool clickedFirstVideo = false;
-                bool loginWaiting = false;
-                DateTime deadline = DateTime.UtcNow.AddSeconds(55);
-
-                while (DateTime.UtcNow < deadline)
-                {
-                    if (gen != Volatile.Read(ref _flowGen)) return;
-
-                    wsUrl = GetActiveTikTokPageWsUrl();
-                    if (string.IsNullOrEmpty(wsUrl))
-                    {
-                        SetState("stopped", "TikTok window closed");
-                        return;
-                    }
-
-                    string probeJs =
-                        "(function(){" +
-                        "var url = location.href || '';" +
-                        "var path = location.pathname || '';" +
-                        "var rs = document.readyState;" +
-                        "var navProf = document.querySelector('a[data-e2e=\"nav-profile\"]');" +
-                        "var loginBtn = document.querySelector('[data-e2e=\"top-login-button\"], [data-e2e=\"nav-login-button\"]');" +
-                        "var likedTab = document.querySelector('[data-e2e=\"liked-tab\"]');" +
-                        "if(!likedTab){" +
-                        "  var tabs = document.querySelectorAll('[role=\"tab\"], p[class*=\"PLiked\"], div[class*=\"DivTabItem\"]');" +
-                        "  for(var i=0;i<tabs.length;i++){" +
-                        "    var tx=(tabs[i].innerText||'').trim().toLowerCase();" +
-                        "    if(tx==='liked'||tx==='أعجبتني'||tx===\"j'aime\"||tx==='me gusta'||tx==='curtidas'){likedTab=tabs[i];break;}" +
-                        "  }" +
-                        "}" +
-                        "var likedSelected = likedTab && (likedTab.getAttribute('aria-selected')==='true' || (likedTab.className||'').toString().toLowerCase().indexOf('active')>=0);" +
-                        "var firstVid = document.querySelector('[data-e2e=\"user-liked-item\"] a, [data-e2e=\"user-liked-item\"]');" +
-                        "if(!firstVid && likedSelected){" +
-                        "  firstVid = document.querySelector('a[href*=\"/video/\"]');" +
-                        "}" +
-                        "var browseVid = document.querySelector('[data-e2e=\"browse-video\"], [class*=\"DivBrowserModeContainer\"] video');" +
-                        "var bodyText = (document.body ? (document.body.innerText||'') : '').slice(0,1800).toLowerCase();" +
-                        "var emptyLiked = likedSelected && !firstVid && (bodyText.indexOf('no liked videos')>=0 || bodyText.indexOf('liked videos are private')>=0 || bodyText.indexOf('لم تقم بالإعجاب')>=0);" +
-                        "var loggedIn = !!navProf || (path.indexOf('/@')===0 && !loginBtn) || (!!likedTab && !loginBtn);" +
-                        "var loggedOut = (!navProf && (!!loginBtn || path.indexOf('/login')>=0));" +
-                        "return JSON.stringify({" +
-                        "  url:url, path:path, rs:rs, loggedIn:loggedIn, loggedOut:loggedOut," +
-                        "  hasNavProf:!!navProf, navProfHref:navProf?(navProf.getAttribute('href')||''):''," +
-                        "  hasLikedTab:!!likedTab, likedSelected:!!likedSelected," +
-                        "  hasFirstVid:!!firstVid, hasBrowseVid:!!browseVid, emptyLiked:!!emptyLiked" +
-                        "});" +
-                        "})()";
-
-                    string raw = CdpEval(wsUrl, probeJs, 4000);
-                    if (string.IsNullOrEmpty(raw))
-                    {
-                        Thread.Sleep(700);
-                        continue;
-                    }
-
-                    JavaScriptSerializer jss = new JavaScriptSerializer();
-                    Dictionary<string, object> st = null;
-                    try { st = jss.Deserialize<Dictionary<string, object>>(raw); } catch { }
-                    if (st == null) { Thread.Sleep(700); continue; }
-
-                    string url = GetDictStr(st, "url");
-                    string path = GetDictStr(st, "path");
-                    bool loggedIn = GetDictBool(st, "loggedIn");
-                    bool loggedOut = GetDictBool(st, "loggedOut");
-                    bool hasNavProf = GetDictBool(st, "hasNavProf");
-                    string navProfHref = GetDictStr(st, "navProfHref");
-                    bool hasLikedTab = GetDictBool(st, "hasLikedTab");
-                    bool likedSelected = GetDictBool(st, "likedSelected");
-                    bool hasFirstVid = GetDictBool(st, "hasFirstVid");
-                    bool hasBrowseVid = GetDictBool(st, "hasBrowseVid");
-                    bool emptyLiked = GetDictBool(st, "emptyLiked");
-
-                    lock (StateLock) { _lastUrl = url; }
-
-                    // Ready check: video modal opened!
-                    if ((url.Contains("/video/") || hasBrowseVid) && !forceRestartToLiked)
-                    {
-                        ApplyReadyPolish(wsUrl);
-                        return;
-                    }
-                    if (clickedFirstVideo && (url.Contains("/video/") || hasBrowseVid))
-                    {
-                        ApplyReadyPolish(wsUrl);
-                        return;
-                    }
-
-                    // Check login required
-                    if (loggedOut && !loggedIn)
-                    {
-                        if (!loginWaiting)
-                        {
-                            loginWaiting = true;
-                            deadline = DateTime.UtcNow.AddSeconds(180); // give owner 3 minutes for first-time login
-                        }
-                        SetState("login_required", "Sign in on PC once (waiting…)", false);
-                        Thread.Sleep(1800);
-                        continue;
-                    }
-
-                    if (loggedIn)
-                    {
-                        lock (StateLock) { _loggedIn = true; }
-                        if (loginWaiting)
-                        {
-                            loginWaiting = false;
-                            deadline = DateTime.UtcNow.AddSeconds(45);
-                        }
-                    }
-
-                    // Dismiss existing video modal if restarting to Liked
-                    if (forceRestartToLiked && (url.Contains("/video/") || hasBrowseVid) && !clickedFirstVideo)
-                    {
-                        CdpEval(wsUrl, "(function(){var c=document.querySelector('[data-e2e=\"browse-close\"]');if(c)c.click();})()", 2500);
-                        CdpEval(wsUrl, RemoveMiniCssJs, 2000);
-                        forceRestartToLiked = false;
-                        Thread.Sleep(450);
-                        continue;
-                    }
-
-                    // If we're on a user profile page (/@...)
-                    bool onProfile = path.StartsWith("/@") && !url.Contains("/video/");
-                    if (!onProfile)
-                    {
-                        SetState("opening_profile", "Opening your profile…", true);
-                        if (!clickedProfile && hasNavProf)
-                        {
-                            clickedProfile = true;
-                            if (!string.IsNullOrEmpty(navProfHref) && navProfHref.StartsWith("/@"))
-                            {
-                                CdpSendMethod(wsUrl, "Page.navigate", new Dictionary<string, object> { { "url", "https://www.tiktok.com" + navProfHref } }, 4000);
-                            }
-                            else
-                            {
-                                CdpEval(wsUrl, "(function(){var a=document.querySelector('a[data-e2e=\"nav-profile\"]');if(a)a.click();})()", 3000);
-                            }
-                            Thread.Sleep(1300);
-                            continue;
-                        }
-                        else if (!clickedProfile && loggedIn)
-                        {
-                            CdpSendMethod(wsUrl, "Page.navigate", new Dictionary<string, object> { { "url", "https://www.tiktok.com/profile" } }, 4000);
-                            clickedProfile = true;
-                            Thread.Sleep(1500);
-                            continue;
-                        }
-                        Thread.Sleep(800);
-                        continue;
-                    }
-
-                    // On profile — click Liked tab
-                    if (!likedSelected)
-                    {
-                        SetState("opening_liked", "Opening Liked tab…", true);
-                        if (hasLikedTab)
-                        {
-                            if (!clickedLiked)
-                            {
-                                clickedLiked = true;
-                                CdpEval(wsUrl,
-                                    "(function(){" +
-                                    "var t=document.querySelector('[data-e2e=\"liked-tab\"]');" +
-                                    "if(!t){var tabs=document.querySelectorAll('[role=\"tab\"], p[class*=\"PLiked\"], div[class*=\"DivTabItem\"]');" +
-                                    "for(var i=0;i<tabs.length;i++){var tx=(tabs[i].innerText||'').trim().toLowerCase();" +
-                                    "if(tx==='liked'||tx==='أعجبتني'||tx===\"j'aime\"||tx==='me gusta'||tx==='curtidas'){t=tabs[i];break;}}}" +
-                                    "if(t){t.scrollIntoView({block:'center'});t.click();return 'clicked';}return 'missing';" +
-                                    "})()", 3000);
-                            }
-                            Thread.Sleep(1000);
-                            // Allow retry after a couple ticks if tab still not active
-                            if (!clickedFirstVideo) clickedLiked = false;
-                            continue;
-                        }
-                        Thread.Sleep(800);
-                        continue;
-                    }
-
-                    // Liked tab selected — check empty or click latest video
-                    if (emptyLiked)
-                    {
-                        SetState("error", "No liked videos found (or list is private)", true);
-                        return;
-                    }
-
-                    SetState("opening_latest", "Opening latest Liked video…", true);
-                    if (hasFirstVid)
-                    {
-                        clickedFirstVideo = true;
-                        CdpEval(wsUrl,
-                            "(function(){" +
-                            "var el=document.querySelector('[data-e2e=\"user-liked-item\"] a, [data-e2e=\"user-liked-item\"]');" +
-                            "if(!el){el=document.querySelector('a[href*=\"/video/\"]');}" +
-                            "if(el){el.scrollIntoView({block:'center'});el.click();return 'ok';}" +
-                            "return 'none';" +
-                            "})()", 3000);
-                        Thread.Sleep(1000);
-                        continue;
-                    }
-
-                    Thread.Sleep(700);
-                }
-
-                // Timeout fallback
-                SetState("ready", "TikTok opened • Tap Liked if needed");
-            }
-            catch (Exception ex)
-            {
-                AppLogger.Info("TikTok", "Auto-flow error: " + ex.Message);
-                SetState("error", "Error: " + ex.Message);
-            }
-        }
-
-        private static void ApplyReadyPolish(string wsUrl)
-        {
-            Thread.Sleep(350);
-            if (_miniCssEnabled)
-            {
-                CdpEval(wsUrl, MiniCssJs, 3000);
-            }
-            string unmuteJs =
-                "(function(){" +
-                "var vs=document.querySelectorAll('video');" +
-                "for(var i=0;i<vs.length;i++){try{vs[i].muted=false;vs[i].volume=1.0;if(vs[i].paused)vs[i].play().catch(function(){});}catch(e){}}" +
-                "return vs.length;" +
-                "})()";
-            CdpEval(wsUrl, unmuteJs, 2500);
-            lock (StateLock) { _videoMuted = false; }
-            TriggerWindowPosition(_topmost);
-            SetState("ready", "Ready • Swipe or adjust volume", true);
-        }
-
-        private static Dictionary<string, object> NavigateVideo(bool next)
-        {
-            string wsUrl = GetActiveTikTokPageWsUrl();
-            if (!string.IsNullOrEmpty(wsUrl))
-            {
-                // Prefer clicking TikTok modal chevron if visible, else real ArrowDown/ArrowUp via CDP
-                string btnSel = next ? "[data-e2e=\"arrow-right\"]" : "[data-e2e=\"arrow-left\"]";
-                string clickRes = CdpEval(wsUrl,
-                    "(function(){" +
-                    "var b=document.querySelector('" + btnSel + "');" +
-                    "if(b && !b.disabled && b.offsetParent!==null){b.click();return 'clicked';}" +
-                    "return 'none';" +
-                    "})()", 2000);
-
-                if (clickRes != "clicked")
-                {
-                    CdpKeyPress(wsUrl, next ? "ArrowDown" : "ArrowUp", next ? 40 : 38);
-                }
-
-                // Re-apply mini CSS & keep unmuted after brief settle
-                ThreadPool.QueueUserWorkItem(delegate
-                {
-                    Thread.Sleep(300);
-                    if (_miniCssEnabled) CdpEval(wsUrl, MiniCssJs, 2000);
-                    if (!_videoMuted)
-                    {
-                        CdpEval(wsUrl, "(function(){var vs=document.querySelectorAll('video');for(var i=0;i<vs.length;i++){try{if(!vs[i].paused){vs[i].muted=false;vs[i].volume=1.0;}}catch(e){}}})()", 1500);
-                    }
-                });
-
-                Dictionary<string, object> r = GetStatus();
-                r["nav"] = next ? "next" : "prev";
-                return r;
-            }
-
-            // Fallback: Win32 key press on active desktop
-            InputEngine.SendShortcut(next ? "down" : "up");
-            Dictionary<string, object> rf = GetStatus();
-            rf["nav"] = next ? "next" : "prev";
-            return rf;
-        }
-
-        private static Dictionary<string, object> TogglePlayPause()
-        {
-            string wsUrl = GetActiveTikTokPageWsUrl();
-            if (!string.IsNullOrEmpty(wsUrl))
-            {
-                string res = CdpEval(wsUrl,
-                    "(function(){" +
-                    "var vs=document.querySelectorAll('video');" +
-                    "var target=null;" +
-                    "for(var i=0;i<vs.length;i++){var r=vs[i].getBoundingClientRect();if(r.width>100&&r.height>100){target=vs[i];break;}}" +
-                    "if(!target && vs.length>0) target=vs[0];" +
-                    "if(!target) return 'none';" +
-                    "if(target.paused){target.play().catch(function(){});return 'playing';}" +
-                    "target.pause();return 'paused';" +
-                    "})()", 2000);
-                if (res == "none") CdpKeyPress(wsUrl, " ", 32);
-                Dictionary<string, object> r = GetStatus();
-                r["playback"] = res;
-                return r;
-            }
-            InputEngine.SendShortcut("space");
-            return GetStatus();
-        }
-
-        private static Dictionary<string, object> ToggleVideoMute()
-        {
-            string wsUrl = GetActiveTikTokPageWsUrl();
-            if (!string.IsNullOrEmpty(wsUrl))
-            {
-                bool nextMute;
-                lock (StateLock) { _videoMuted = !_videoMuted; nextMute = _videoMuted; }
-                CdpEval(wsUrl,
-                    "(function(m){var vs=document.querySelectorAll('video');for(var i=0;i<vs.length;i++){try{vs[i].muted=m;}catch(e){}}return m?'muted':'unmuted';})(" + (nextMute ? "true" : "false") + ")",
-                    2000);
-            }
-            return GetStatus();
-        }
-
-        private static Dictionary<string, object> CloseMiniWindow()
-        {
-            Interlocked.Increment(ref _flowGen);
-            string wsUrl = GetActiveTikTokPageWsUrl();
-            if (!string.IsNullOrEmpty(wsUrl))
-            {
-                try { CdpSendMethod(wsUrl, "Browser.close", null, 2000); } catch { }
-            }
-            else
-            {
-                try
-                {
-                    string ver = HttpGet("http://127.0.0.1:" + CdpPort + "/json/version", 800);
-                    if (!string.IsNullOrEmpty(ver))
-                    {
-                        JavaScriptSerializer jss = new JavaScriptSerializer();
-                        Dictionary<string, object> v = jss.Deserialize<Dictionary<string, object>>(ver);
-                        string bws = GetDictStr(v, "webSocketDebuggerUrl");
-                        if (!string.IsNullOrEmpty(bws)) CdpSendMethod(bws, "Browser.close", null, 2000);
-                    }
-                }
-                catch { }
-            }
-
-            // Verify exit cleanly after brief delay; only touch tracked PID
-            ThreadPool.QueueUserWorkItem(delegate
-            {
-                Thread.Sleep(1200);
-                if (IsCdpAlive())
-                {
-                    int pid = LoadSavedPid();
-                    if (pid > 0)
-                    {
-                        try
-                        {
-                            Process p = Process.GetProcessById(pid);
-                            if (p != null && !p.HasExited)
-                            {
-                                string n = (p.ProcessName ?? "").ToLowerInvariant();
-                                if (n == "chrome" || n == "msedge")
-                                {
-                                    p.CloseMainWindow();
-                                    if (!p.WaitForExit(1500)) p.Kill();
-                                }
-                            }
-                        }
-                        catch { }
-                    }
-                }
-            });
-
-            _lastPid = 0;
-            try { if (File.Exists(GetPidFilePath())) File.Delete(GetPidFilePath()); } catch { }
-            SetState("stopped", "Closed");
-            return GetStatus();
-        }
-
-        private static string GetActiveTikTokPageWsUrl()
-        {
-            try
-            {
-                string json = HttpGet("http://127.0.0.1:" + CdpPort + "/json/list", 1200);
-                if (string.IsNullOrEmpty(json)) return "";
-                JavaScriptSerializer jss = new JavaScriptSerializer();
-                System.Collections.ArrayList arr = jss.Deserialize<System.Collections.ArrayList>(json);
-                if (arr == null) return "";
-                string fallback = "";
-                for (int i = 0; i < arr.Count; i++)
-                {
-                    Dictionary<string, object> item = arr[i] as Dictionary<string, object>;
-                    if (item == null) continue;
-                    string type = GetDictStr(item, "type");
-                    if (type != "page") continue;
-                    string url = GetDictStr(item, "url");
-                    string ws = GetDictStr(item, "webSocketDebuggerUrl");
-                    if (string.IsNullOrEmpty(ws)) continue;
-                    if (url.IndexOf("tiktok.com", StringComparison.OrdinalIgnoreCase) >= 0) return ws;
-                    if (string.IsNullOrEmpty(fallback)) fallback = ws;
-                }
-                return fallback;
-            }
-            catch { return ""; }
-        }
-
-        private static string CdpEval(string wsUrl, string jsExpr, int timeoutMs)
-        {
-            try
-            {
-                Dictionary<string, object> prms = new Dictionary<string, object>();
-                prms["expression"] = jsExpr;
-                prms["returnByValue"] = true;
-                prms["awaitPromise"] = false;
-                string resp = CdpSendMethod(wsUrl, "Runtime.evaluate", prms, timeoutMs);
-                if (string.IsNullOrEmpty(resp)) return "";
-                JavaScriptSerializer jss = new JavaScriptSerializer();
-                jss.MaxJsonLength = 1024 * 1024 * 2;
-                Dictionary<string, object> root = jss.Deserialize<Dictionary<string, object>>(resp);
-                if (root == null || !root.ContainsKey("result")) return "";
-                Dictionary<string, object> r1 = root["result"] as Dictionary<string, object>;
-                if (r1 == null || !r1.ContainsKey("result")) return "";
-                Dictionary<string, object> r2 = r1["result"] as Dictionary<string, object>;
-                if (r2 == null || !r2.ContainsKey("value") || r2["value"] == null) return "";
-                return r2["value"].ToString();
-            }
-            catch { return ""; }
-        }
-
-        private static void CdpKeyPress(string wsUrl, string key, int vkCode)
-        {
-            try
-            {
-                string code = key == " " ? "Space" : key;
-                Dictionary<string, object> down = new Dictionary<string, object>();
-                down["type"] = "keyDown";
-                down["key"] = key;
-                down["code"] = code;
-                down["windowsVirtualKeyCode"] = vkCode;
-                down["nativeVirtualKeyCode"] = vkCode;
-                CdpSendMethod(wsUrl, "Input.dispatchKeyEvent", down, 1500);
-
-                Dictionary<string, object> up = new Dictionary<string, object>();
-                up["type"] = "keyUp";
-                up["key"] = key;
-                up["code"] = code;
-                up["windowsVirtualKeyCode"] = vkCode;
-                up["nativeVirtualKeyCode"] = vkCode;
-                CdpSendMethod(wsUrl, "Input.dispatchKeyEvent", up, 1500);
-            }
-            catch { }
-        }
-
-        private static string CdpSendMethod(string wsUrl, string method, Dictionary<string, object> prms, int timeoutMs)
-        {
-            if (string.IsNullOrEmpty(wsUrl)) return "";
-            try
-            {
-                Uri uri = new Uri(wsUrl);
-                string path = uri.PathAndQuery;
-                using (TcpClient tcp = new TcpClient())
-                {
-                    IAsyncResult ar = tcp.BeginConnect(uri.Host, uri.Port, null, null);
-                    if (!ar.AsyncWaitHandle.WaitOne(Math.Min(timeoutMs, 1500))) return "";
-                    tcp.EndConnect(ar);
-                    tcp.ReceiveTimeout = timeoutMs;
-                    tcp.SendTimeout = timeoutMs;
-                    NetworkStream ns = tcp.GetStream();
-
-                    byte[] keyBytes = new byte[16];
-                    using (RNGCryptoServiceProvider rng = new RNGCryptoServiceProvider()) rng.GetBytes(keyBytes);
-                    string wsKey = Convert.ToBase64String(keyBytes);
-
-                    string handshake =
-                        "GET " + path + " HTTP/1.1\r\n" +
-                        "Host: " + uri.Host + ":" + uri.Port + "\r\n" +
-                        "Upgrade: websocket\r\n" +
-                        "Connection: Upgrade\r\n" +
-                        "Sec-WebSocket-Key: " + wsKey + "\r\n" +
-                        "Sec-WebSocket-Version: 13\r\n\r\n";
-                    byte[] hBytes = Encoding.ASCII.GetBytes(handshake);
-                    ns.Write(hBytes, 0, hBytes.Length);
-                    ns.Flush();
-
-                    // Read HTTP 101 headers
-                    StringBuilder hdr = new StringBuilder();
-                    int match = 0;
-                    int b;
-                    while (match < 4 && (b = ns.ReadByte()) >= 0)
-                    {
-                        hdr.Append((char)b);
-                        if ((match == 0 || match == 2) && b == '\r') match++;
-                        else if ((match == 1 || match == 3) && b == '\n') match++;
-                        else match = (b == '\r') ? 1 : 0;
-                    }
-                    if (!hdr.ToString().Contains("101")) return "";
-
-                    // Send JSON frame
-                    JavaScriptSerializer jss = new JavaScriptSerializer();
-                    Dictionary<string, object> cmd = new Dictionary<string, object>();
-                    cmd["id"] = 1;
-                    cmd["method"] = method;
-                    if (prms != null) cmd["params"] = prms;
-                    byte[] payload = Encoding.UTF8.GetBytes(jss.Serialize(cmd));
-                    SendWsFrame(ns, 0x1, payload);
-
-                    // Read frames until response with id == 1
-                    DateTime limit = DateTime.UtcNow.AddMilliseconds(timeoutMs);
-                    while (DateTime.UtcNow < limit)
-                    {
-                        int opcode;
-                        byte[] msg = ReadWsMessage(ns, out opcode);
-                        if (msg == null) break;
-                        if (opcode == 0x8) break; // close
-                        if (opcode == 0x9) { SendWsFrame(ns, 0xA, msg); continue; } // ping -> pong
-                        if (opcode == 0x1)
-                        {
-                            string txt = Encoding.UTF8.GetString(msg);
-                            if (txt.Contains("\"id\":1") || txt.Contains("\"id\": 1")) return txt;
-                        }
-                    }
-                }
-            }
-            catch { }
-            return "";
-        }
-
-        private static void SendWsFrame(NetworkStream ns, byte opcode, byte[] payload)
-        {
-            byte[] mask = new byte[4];
-            using (RNGCryptoServiceProvider rng = new RNGCryptoServiceProvider()) rng.GetBytes(mask);
-
             MemoryStream ms = new MemoryStream();
             ms.WriteByte((byte)(0x80 | opcode));
             long len = payload != null ? payload.Length : 0;
+            byte maskBit = masked ? (byte)0x80 : (byte)0x00;
             if (len < 126)
             {
-                ms.WriteByte((byte)(0x80 | (int)len));
+                ms.WriteByte((byte)(maskBit | (int)len));
             }
             else if (len <= 65535)
             {
-                ms.WriteByte((byte)(0x80 | 126));
+                ms.WriteByte((byte)(maskBit | 126));
                 ms.WriteByte((byte)((len >> 8) & 0xFF));
                 ms.WriteByte((byte)(len & 0xFF));
             }
             else
             {
-                ms.WriteByte((byte)(0x80 | 127));
+                ms.WriteByte((byte)(maskBit | 127));
                 for (int i = 7; i >= 0; i--) ms.WriteByte((byte)((len >> (8 * i)) & 0xFF));
             }
-            ms.Write(mask, 0, 4);
-            if (payload != null)
+            if (masked)
             {
-                for (int i = 0; i < payload.Length; i++) ms.WriteByte((byte)(payload[i] ^ mask[i % 4]));
+                byte[] mask = new byte[4];
+                using (RNGCryptoServiceProvider rng = new RNGCryptoServiceProvider()) rng.GetBytes(mask);
+                ms.Write(mask, 0, 4);
+                if (payload != null)
+                {
+                    for (int i = 0; i < payload.Length; i++) ms.WriteByte((byte)(payload[i] ^ mask[i % 4]));
+                }
+            }
+            else if (payload != null && payload.Length > 0)
+            {
+                ms.Write(payload, 0, payload.Length);
             }
             byte[] outBytes = ms.ToArray();
             ns.Write(outBytes, 0, outBytes.Length);
@@ -1021,19 +1179,6 @@ namespace PCControllerApp
             return buf;
         }
 
-        private static string HttpGet(string url, int timeoutMs)
-        {
-            HttpWebRequest req = (HttpWebRequest)WebRequest.Create(url);
-            req.Method = "GET";
-            req.Timeout = timeoutMs;
-            req.ReadWriteTimeout = timeoutMs;
-            using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
-            using (StreamReader sr = new StreamReader(resp.GetResponseStream(), Encoding.UTF8))
-            {
-                return sr.ReadToEnd();
-            }
-        }
-
         private static string GetDictStr(Dictionary<string, object> d, string key)
         {
             if (d == null || !d.ContainsKey(key) || d[key] == null) return "";
@@ -1044,6 +1189,12 @@ namespace PCControllerApp
         {
             if (d == null || !d.ContainsKey(key) || d[key] == null) return false;
             try { return Convert.ToBoolean(d[key]); } catch { return false; }
+        }
+
+        private static int GetDictInt(Dictionary<string, object> d, string key)
+        {
+            if (d == null || !d.ContainsKey(key) || d[key] == null) return 0;
+            try { return Convert.ToInt32(d[key]); } catch { return 0; }
         }
     }
 }

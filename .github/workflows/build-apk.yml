@@ -97,10 +97,10 @@ jobs:
           dotnet tool install --global wix --version 4.0.5
           wix extension add --global WixToolset.Util.wixext/4.0.5
           Push-Location windows_app
-          & wix build -arch x64 -ext WixToolset.Util.wixext -d AppVersion=6.2.0 -o dist\PCController-v6.2.0.msi PCController.wxs
+          & wix build -arch x64 -ext WixToolset.Util.wixext -d AppVersion=6.2.1 -o dist\PCController-v6.2.1.msi PCController.wxs
           if ($LASTEXITCODE -ne 0) { Pop-Location; exit $LASTEXITCODE }
           Pop-Location
-          Get-Item "windows_app\dist\PCController-v6.2.0.msi" | Format-List Name, Length
+          Get-Item "windows_app\dist\PCController-v6.2.1.msi" | Format-List Name, Length
 
       - name: Build All-in-One Windows Setup Wizard (Inno Setup 6)
         shell: pwsh
@@ -111,7 +111,7 @@ jobs:
             $iscc = @("C:\Program Files (x86)\Inno Setup 6\ISCC.exe", "C:\Program Files\Inno Setup 6\ISCC.exe") | Where-Object { Test-Path $_ } | Select-Object -First 1
           }
           if (-not $iscc) { throw "ISCC.exe not found!" }
-          & $iscc "/DAppVersion=6.2.0" "windows_app\installer.iss"
+          & $iscc "/DAppVersion=6.2.1" "windows_app\installer.iss"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Get-Item "windows_app\dist\PCControllerSetup.exe" | Format-List Name, Length
 
@@ -126,10 +126,10 @@ jobs:
           Copy-Item "windows_app\PCController.exe" -Destination $portableStage -Force
           Copy-Item "windows_app\win11_share\*" -Destination $shareDst -Force
           $readmeLines = @(
-            "PC Controller Portable v6.2.0",
+            "PC Controller Portable v6.2.1",
             "==============================",
             "For highest SYSTEM privileges, Lock-Screen control, Boot-before-login & Phone Remote Unlock,",
-            "install PCController-v6.2.0.msi (recommended)."
+            "install PCController-v6.2.1.msi (recommended)."
           )
           Set-Content -Path (Join-Path $portableStage "README.txt") -Value $readmeLines -Encoding UTF8
           Compress-Archive -Path "$portableStage\*" -DestinationPath "PCController-Portable.zip" -Force
@@ -138,7 +138,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: PC-Controller-Windows-MSI
-          path: windows_app\dist\PCController-v6.2.0.msi
+          path: windows_app\dist\PCController-v6.2.1.msi
 
       - name: Upload Windows Setup Installer
         uses: actions/upload-artifact@v4
@@ -173,16 +173,16 @@ jobs:
         run: ./gradlew assembleDebug --stacktrace
 
       - name: Rename APK for Release
-        run: cp app/build/outputs/apk/debug/app-debug.apk PCRemote-v6.2.0.apk
+        run: cp app/build/outputs/apk/debug/app-debug.apk PCRemote-v6.2.1.apk
 
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
           name: PCRemote-APK
-          path: PCRemote-v6.2.0.apk
+          path: PCRemote-v6.2.1.apk
 
   release:
-    name: Publish GitHub Release v6.2.0
+    name: Publish GitHub Release v6.2.1
     needs: [ build-windows, build-android ]
     runs-on: ubuntu-latest
     if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master'
@@ -213,30 +213,30 @@ jobs:
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v6.2.0
-          name: "PC Controller v6.2.0 — TikTok Mini Player & Fullscreen Swipe/Volume Remote"
+          tag_name: v6.2.1
+          name: "PC Controller v6.2.1 — Real Chrome TikTok Mini Player (Auto Liked → Latest)"
           body: |
-            ### 🎵 PC Controller v6.2.0 — TikTok Mini Player & Fullscreen Swipe/Volume Remote
+            ### 🎵 PC Controller v6.2.1 — Real Daily Chrome TikTok Mini Player
 
-            * **Mini Lightweight Phone-Like TikTok on Windows (`TikTokEngine.cs`):**
-              * Launches a dedicated, ultra-lightweight portrait Chrome/Edge `--app=` window (`420×780`, isolated zero-extension profile in `%LOCALAPPDATA%\PCController\TikTokProfile`, zero popups or interference with daily Chrome).
-              * **Automated Flow:** Detects sign-in (waits cleanly if first-time login is needed), automatically opens **Profile → Liked → Latest Liked Video**, injects clean edge-to-edge **Mini Phone CSS** (hides navbars/sidebars/comment rail/app banners), and unmutes for instant playback.
-              * **New API Endpoints:** `GET /api/tiktok/status`, `POST /api/tiktok/action` (`launch`, `liked`, `next`, `prev`, `play_pause`, `video_mute`, `topmost`, `toggle_mini`, `close`), plus `tiktok` chat command.
-              * Uses direct loopback RFC6455 CDP (`127.0.0.1:9235`) for instant reliable navigation & zero-focus scrolling (`ArrowDown` / `ArrowUp` + modal chevrons fallback), with Session 0 → Session 1 active-desktop launch & window positioning support.
-            * **Minimal Fullscreen Android Remote (`TikTokRemoteDialog.kt`):**
-              * New **TikTok Mini Remote** card on the Home tab launches the PC mini player and opens a pure OLED black (`#05070D`) **immersive fullscreen remote** with screen keep-awake.
-              * **Focused Controls Only:** Fullscreen swipe up/down (next/prev video), tap to play/pause, soft `▲`/`▼` thumb pills, smooth PC volume slider + mute toggle, and **hardware phone Volume Up/Down key intercept** controlling PC volume directly!
-              * Quiet micro row for quick `❤️ Liked`, `📌 Pin`, `📱 Mini/Full` view toggle, and `✕ PC` clean window close.
+            * **Uses Your REAL Logged-In Daily Chrome (Zero Re-Login!):**
+              * Connects directly to the already-installed `Ares Local Browser Bridge` MV3 extension (`v1.1.0`) via a built-in loopback-only RFC6455 WebSocket server (`127.0.0.1:47825`, token-verified from `AresChromeBridge\config.json`), with automatic proxy coexistence if `bridge.js` (`47826`) is already running.
+              * Opens a sleek phone-sized popup window (`420×780`, no tabs, no bookmarks, no address bar) using your **real logged-in Chrome profile** (`Default`). If Chrome is closed, launches it automatically and waits up to 35s for the extension bridge.
+            * **Verified Live `Profile → Liked → Latest Video` Automation (Slow-Internet Resilient):**
+              * Caches your `/@username` (`tiktok_profile_href.txt`) to jump straight to your profile (2–3× faster, avoids slow `/` → `/explore` redirects).
+              * Fixed CSS selector bug where `querySelector('a, div')` clicked the outer wrapper `<div>` instead of the inner `<a href*="/video/">` link.
+              * Patient retry loop (up to **90s**) handles slow networks, SPA hydration, temporary empty loads (auto-reloads once), and retries `Liked` tab & first liked video clicks cleanly.
+              * Verified live against `@eulerx0` — opens latest Liked video, applies clean edge-to-edge Mini Phone CSS, unmutes & plays, and controls next/prev cleanly (`[data-e2e="arrow-right"]` / `[data-e2e="arrow-left"]`).
+              * Closes ONLY the TikTok popup window on exit and releases port `47825` cleanly.
 
             #### 📦 Downloads
-            1. **`PCController-v6.2.0.msi`** — Recommended Enterprise Installer (`SYSTEM` Service + Remote Unlock Credential Provider).
+            1. **`PCController-v6.2.1.msi`** — Recommended Enterprise Installer (`SYSTEM` Service + Remote Unlock Credential Provider).
             2. **`PCControllerSetup.exe`** — Standard user-mode Inno Setup Installer.
             3. **`PCController-Portable.zip`** — Portable bundle.
-            4. **`PCRemote-v6.2.0.apk`** — Android app (`versionCode 68`).
+            4. **`PCRemote-v6.2.1.apk`** — Android app (`versionCode 69`).
           files: |
-            PCController-v6.2.0.msi
+            PCController-v6.2.1.msi
             PCControllerSetup.exe
             PCController-Portable.zip
-            PCRemote-v6.2.0.apk
+            PCRemote-v6.2.1.apk
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
