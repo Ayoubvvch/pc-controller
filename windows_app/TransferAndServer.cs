@@ -1252,6 +1252,15 @@ namespace PCControllerApp
                 return r2;
             }
 
+            if (cmd == "tiktok" || cmd.StartsWith("tiktok ") || cmd == "تيكتوك" || cmd == "تيك توك")
+            {
+                string sub = cmd.Contains(" ") ? cmd.Substring(cmd.IndexOf(' ') + 1).Trim() : "launch";
+                Dictionary<string, object> tr = TikTokEngine.ExecuteAction(sub, sub == "liked");
+                string msg = tr.ContainsKey("message") && tr["message"] != null ? tr["message"].ToString() : "TikTok";
+                tr["message"] = "🎵 " + msg;
+                return tr;
+            }
+
             if (cmd == "status" || cmd == "حالة" || cmd == "info" || cmd == "ping" || cmd == "test")
             {
                 Dictionary<string, object> st = TelemetryEngine.GetStats();
@@ -2007,6 +2016,10 @@ namespace PCControllerApp
                 {
                     SendJson(ns, 200, UnlockPipeServer.GetStatusDict(), ser);
                 }
+                else if (path == "/api/tiktok/status")
+                {
+                    SendJson(ns, 200, TikTokEngine.GetStatus(), ser);
+                }
                 else if (path == "/api/volume" || path == "/volume")
                 {
                     int vol; bool mut; AudioEngine.GetState(out vol, out mut);
@@ -2081,6 +2094,13 @@ namespace PCControllerApp
                     int vol; bool mut; AudioEngine.GetState(out vol, out mut);
                     Dictionary<string, object> r = new Dictionary<string, object>();
                     r["status"] = "success"; r["volume"] = vol; r["muted"] = mut;
+                    SendJson(ns, 200, r, ser);
+                }
+                else if (path == "/api/tiktok/action")
+                {
+                    string act = GetStr(p, "action", "launch").ToLower();
+                    bool reopenLiked = p.ContainsKey("reopen_liked") && GetBool(p, "reopen_liked", false);
+                    Dictionary<string, object> r = TikTokEngine.ExecuteAction(act, reopenLiked);
                     SendJson(ns, 200, r, ser);
                 }
                 else if (path == "/api/input/mouse")

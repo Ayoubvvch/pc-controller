@@ -182,6 +182,27 @@ namespace PCControllerApp
                     try { PowerManager.MonitorOnDirect(); } catch { }
                     return;
                 }
+                if (args.Length >= 1 && string.Equals(args[0], "--tiktok-launch", StringComparison.OrdinalIgnoreCase))
+                {
+                    try
+                    {
+                        try { SetProcessDPIAware(); } catch { }
+                        TikTokEngine.LaunchBrowserInteractive();
+                    }
+                    catch { }
+                    return;
+                }
+                if (args.Length >= 1 && string.Equals(args[0], "--tiktok-position", StringComparison.OrdinalIgnoreCase))
+                {
+                    try
+                    {
+                        try { SetProcessDPIAware(); } catch { }
+                        bool top = args.Length < 2 || args[1] != "0";
+                        TikTokEngine.PositionTikTokWindowInteractive(top);
+                    }
+                    catch { }
+                    return;
+                }
                 if (args.Length >= 2 && string.Equals(args[0], "--session-input", StringComparison.OrdinalIgnoreCase))
                 {
                     try

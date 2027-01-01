@@ -1,0 +1,269 @@
+<?xml version="1.0" encoding="utf-8"?>
+<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto"
+    android:id="@+id/tiktokRoot"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:background="#05070D">
+
+    <!-- Full-screen OLED swipe / tap zone -->
+    <FrameLayout
+        android:id="@+id/tiktokSwipeSurface"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:clickable="true"
+        android:focusable="true">
+
+        <!-- Center ghost hint + live directional feedback -->
+        <LinearLayout
+            android:id="@+id/tiktokCenterPulse"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_gravity="center"
+            android:gravity="center"
+            android:orientation="vertical"
+            android:padding="20dp">
+
+            <TextView
+                android:id="@+id/tvTiktokPulseIcon"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:alpha="0.38"
+                android:text="⇅"
+                android:textColor="#25F4EE"
+                android:textSize="62sp"
+                android:textStyle="bold" />
+
+            <TextView
+                android:id="@+id/tvTiktokPulseLabel"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="4dp"
+                android:alpha="0.42"
+                android:text="Swipe up / down • Tap to pause"
+                android:textColor="#CBD5E1"
+                android:textSize="13sp" />
+        </LinearLayout>
+    </FrameLayout>
+
+    <!-- Minimal top bar: tiny status pill + close -->
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_gravity="top"
+        android:gravity="center_vertical"
+        android:orientation="horizontal"
+        android:paddingStart="16dp"
+        android:paddingTop="18dp"
+        android:paddingEnd="16dp"
+        android:paddingBottom="10dp">
+
+        <LinearLayout
+            android:id="@+id/pillTiktokStatus"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:background="@drawable/bg_tiktok_arrow_pill"
+            android:gravity="center_vertical"
+            android:orientation="horizontal"
+            android:paddingStart="12dp"
+            android:paddingTop="6dp"
+            android:paddingEnd="12dp"
+            android:paddingBottom="6dp">
+
+            <View
+                android:id="@+id/dotTiktokStatus"
+                android:layout_width="8dp"
+                android:layout_height="8dp"
+                android:background="@drawable/bg_badge_emerald" />
+
+            <TextView
+                android:id="@+id/tvTiktokStatus"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginStart="8dp"
+                android:ellipsize="end"
+                android:maxLines="1"
+                android:maxWidth="210dp"
+                android:text="Opening TikTok…"
+                android:textColor="#E2E8F0"
+                android:textSize="12sp"
+                android:textStyle="bold" />
+        </LinearLayout>
+
+        <View
+            android:layout_width="0dp"
+            android:layout_height="1dp"
+            android:layout_weight="1" />
+
+        <ImageButton
+            android:id="@+id/btnTiktokCloseRemote"
+            android:layout_width="40dp"
+            android:layout_height="40dp"
+            android:background="@drawable/bg_tiktok_arrow_pill"
+            android:contentDescription="Close remote"
+            android:padding="10dp"
+            android:src="@drawable/ic_close"
+            app:tint="#E2E8F0" />
+    </LinearLayout>
+
+    <!-- Scroll Up (Prev) soft floating button -->
+    <TextView
+        android:id="@+id/btnTiktokPrev"
+        android:layout_width="110dp"
+        android:layout_height="48dp"
+        android:layout_gravity="top|center_horizontal"
+        android:layout_marginTop="74dp"
+        android:alpha="0.82"
+        android:background="@drawable/bg_tiktok_arrow_pill"
+        android:clickable="true"
+        android:focusable="true"
+        android:gravity="center"
+        android:text="▲"
+        android:textColor="#F8FAFC"
+        android:textSize="18sp" />
+
+    <!-- Bottom dock: Scroll Down (Next) + Volume Slider + Quiet Micro Controls -->
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_gravity="bottom"
+        android:gravity="center_horizontal"
+        android:orientation="vertical"
+        android:paddingStart="18dp"
+        android:paddingEnd="18dp"
+        android:paddingBottom="22dp">
+
+        <!-- Scroll Down (Next) soft floating button -->
+        <TextView
+            android:id="@+id/btnTiktokNext"
+            android:layout_width="136dp"
+            android:layout_height="54dp"
+            android:layout_marginBottom="20dp"
+            android:alpha="0.92"
+            android:background="@drawable/bg_tiktok_arrow_pill"
+            android:clickable="true"
+            android:focusable="true"
+            android:gravity="center"
+            android:text="▼"
+            android:textColor="#25F4EE"
+            android:textSize="22sp" />
+
+        <!-- Pure Volume Dock -->
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:background="@drawable/bg_volume_panel"
+            android:gravity="center_vertical"
+            android:orientation="horizontal"
+            android:paddingStart="12dp"
+            android:paddingTop="12dp"
+            android:paddingEnd="16dp"
+            android:paddingBottom="12dp">
+
+            <TextView
+                android:id="@+id/btnTiktokMute"
+                android:layout_width="42dp"
+                android:layout_height="42dp"
+                android:background="@drawable/bg_tiktok_arrow_pill"
+                android:clickable="true"
+                android:focusable="true"
+                android:gravity="center"
+                android:text="🔊"
+                android:textSize="18sp" />
+
+            <SeekBar
+                android:id="@+id/sbTiktokVolume"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_marginStart="10dp"
+                android:layout_marginEnd="10dp"
+                android:layout_weight="1"
+                android:max="100"
+                android:progress="50"
+                android:progressTint="#25F4EE"
+                android:thumbTint="#FE2C55" />
+
+            <TextView
+                android:id="@+id/tvTiktokVolumeVal"
+                android:layout_width="46dp"
+                android:layout_height="wrap_content"
+                android:gravity="end"
+                android:text="50%"
+                android:textColor="#F8FAFC"
+                android:textSize="14sp"
+                android:textStyle="bold" />
+        </LinearLayout>
+
+        <!-- Quiet micro actions row -->
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="12dp"
+            android:gravity="center"
+            android:orientation="horizontal">
+
+            <TextView
+                android:id="@+id/btnTiktokLiked"
+                android:layout_width="wrap_content"
+                android:layout_height="34dp"
+                android:layout_marginEnd="8dp"
+                android:alpha="0.72"
+                android:background="@drawable/bg_tiktok_arrow_pill"
+                android:clickable="true"
+                android:focusable="true"
+                android:gravity="center"
+                android:paddingStart="12dp"
+                android:paddingEnd="12dp"
+                android:text="❤️ Liked"
+                android:textColor="#FDA4AF"
+                android:textSize="11.5sp" />
+
+            <TextView
+                android:id="@+id/btnTiktokPin"
+                android:layout_width="wrap_content"
+                android:layout_height="34dp"
+                android:layout_marginEnd="8dp"
+                android:alpha="0.72"
+                android:background="@drawable/bg_tiktok_arrow_pill"
+                android:clickable="true"
+                android:focusable="true"
+                android:gravity="center"
+                android:paddingStart="12dp"
+                android:paddingEnd="12dp"
+                android:text="📌 Pin"
+                android:textColor="#CBD5E1"
+                android:textSize="11.5sp" />
+
+            <TextView
+                android:id="@+id/btnTiktokToggleMini"
+                android:layout_width="wrap_content"
+                android:layout_height="34dp"
+                android:layout_marginEnd="8dp"
+                android:alpha="0.72"
+                android:background="@drawable/bg_tiktok_arrow_pill"
+                android:clickable="true"
+                android:focusable="true"
+                android:gravity="center"
+                android:paddingStart="12dp"
+                android:paddingEnd="12dp"
+                android:text="📱 Mini"
+                android:textColor="#25F4EE"
+                android:textSize="11.5sp" />
+
+            <TextView
+                android:id="@+id/btnTiktokClosePc"
+                android:layout_width="wrap_content"
+                android:layout_height="34dp"
+                android:alpha="0.72"
+                android:background="@drawable/bg_tiktok_arrow_pill"
+                android:clickable="true"
+                android:focusable="true"
+                android:gravity="center"
+                android:paddingStart="12dp"
+                android:paddingEnd="12dp"
+                android:text="✕ PC"
+                android:textColor="#94A3B8"
+                android:textSize="11.5sp" />
+        </LinearLayout>
+    </LinearLayout>
+</FrameLayout>

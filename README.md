@@ -1,4 +1,4 @@
-# 🎮 PC Controller (v6.1.1 — Bluetooth Direct Connect Reliability & Power Confirm Fix)
+# 🎮 PC Controller (v6.2.0 — TikTok Mini Player & Fullscreen Swipe/Volume Remote)
 
 > Ultra-lightweight, zero-dependency command center to remotely control, monitor, and share files & links seamlessly between your Windows PC and Android phone over **Wi-Fi OR Direct Bluetooth RFCOMM (100% router-free)**.
 

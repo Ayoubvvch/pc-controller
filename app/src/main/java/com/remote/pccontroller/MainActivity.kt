@@ -804,6 +804,7 @@ class MainActivity : AppCompatActivity() {
         renderBtSpeakerChip()
         findViewById<View>(R.id.tileLooper)?.setOnClickListener { showLoopVideoOptionsDialog() }
         findViewById<View>(R.id.tileScreenshot)?.setOnClickListener { showScreenshotHubDialog() }
+        findViewById<View>(R.id.tileTikTok)?.setOnClickListener { openTikTokRemoteDialog() }
 
         findViewById<View>(R.id.btnHomeScreenOff)?.setOnClickListener { sendCommand("screen off") }
         findViewById<View>(R.id.btnHomeScreenOn)?.setOnClickListener { sendCommand("screen on") }
@@ -967,6 +968,10 @@ class MainActivity : AppCompatActivity() {
 
     private fun openTrackpadDialog() {
         TrackpadDialog(this, client, { getBaseUrl() }) { cmd -> sendCommand(cmd) }.show()
+    }
+
+    private fun openTikTokRemoteDialog() {
+        TikTokRemoteDialog(this, client, { getBaseUrl() }, initialVolume = cachedPcVolume).show()
     }
 
     private fun handleVaultSyncRequest(forceNow: Boolean) {

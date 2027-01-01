@@ -83,11 +83,11 @@ jobs:
         run: |
           set CSC=C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe
           echo Compiling PCController.exe (Desktop GUI + Agent + Winlogon Helper)...
-          "%CSC%" /nologo /target:winexe /optimize+ /platform:anycpu /win32icon:windows_app\app.ico /out:windows_app\PCController.exe /r:System.Core.dll /r:System.Security.dll /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:System.Web.Extensions.dll windows_app\Core.cs windows_app\UnlockEngine.cs windows_app\UnlockAgentUI.cs windows_app\HardwareAndMedia.cs windows_app\GlassOverlay.cs windows_app\PhotoVault.cs windows_app\BluetoothServer.cs windows_app\BluetoothSpeaker.cs windows_app\TransferAndServer.cs windows_app\DashboardAndUpdater.cs windows_app\Program.cs
+          "%CSC%" /nologo /target:winexe /optimize+ /platform:anycpu /win32icon:windows_app\app.ico /out:windows_app\PCController.exe /r:System.Core.dll /r:System.Security.dll /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:System.Web.Extensions.dll windows_app\Core.cs windows_app\UnlockEngine.cs windows_app\UnlockAgentUI.cs windows_app\HardwareAndMedia.cs windows_app\TikTokEngine.cs windows_app\GlassOverlay.cs windows_app\PhotoVault.cs windows_app\BluetoothServer.cs windows_app\BluetoothSpeaker.cs windows_app\TransferAndServer.cs windows_app\DashboardAndUpdater.cs windows_app\Program.cs
           if errorlevel 1 exit /b 1
 
           echo Compiling PCControllerService.exe (LocalSystem Boot Service)...
-          "%CSC%" /nologo /target:exe /optimize+ /platform:x64 /define:SERVICE_HOST /win32icon:windows_app\app.ico /out:windows_app\PCControllerService.exe /r:System.Core.dll /r:System.Security.dll /r:System.ServiceProcess.dll /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:System.Web.Extensions.dll windows_app\Core.cs windows_app\UnlockEngine.cs windows_app\HardwareAndMedia.cs windows_app\PhotoVault.cs windows_app\BluetoothServer.cs windows_app\BluetoothSpeaker.cs windows_app\TransferAndServer.cs windows_app\ServiceHost.cs
+          "%CSC%" /nologo /target:exe /optimize+ /platform:x64 /define:SERVICE_HOST /win32icon:windows_app\app.ico /out:windows_app\PCControllerService.exe /r:System.Core.dll /r:System.Security.dll /r:System.ServiceProcess.dll /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:System.Web.Extensions.dll windows_app\Core.cs windows_app\UnlockEngine.cs windows_app\HardwareAndMedia.cs windows_app\TikTokEngine.cs windows_app\PhotoVault.cs windows_app\BluetoothServer.cs windows_app\BluetoothSpeaker.cs windows_app\TransferAndServer.cs windows_app\ServiceHost.cs
           if errorlevel 1 exit /b 1
 
       - name: Build Enterprise Windows Installer MSI (WiX Toolset v4)
@@ -97,10 +97,10 @@ jobs:
           dotnet tool install --global wix --version 4.0.5
           wix extension add --global WixToolset.Util.wixext/4.0.5
           Push-Location windows_app
-          & wix build -arch x64 -ext WixToolset.Util.wixext -d AppVersion=6.1.1 -o dist\PCController-v6.1.1.msi PCController.wxs
+          & wix build -arch x64 -ext WixToolset.Util.wixext -d AppVersion=6.2.0 -o dist\PCController-v6.2.0.msi PCController.wxs
           if ($LASTEXITCODE -ne 0) { Pop-Location; exit $LASTEXITCODE }
           Pop-Location
-          Get-Item "windows_app\dist\PCController-v6.1.1.msi" | Format-List Name, Length
+          Get-Item "windows_app\dist\PCController-v6.2.0.msi" | Format-List Name, Length
 
       - name: Build All-in-One Windows Setup Wizard (Inno Setup 6)
         shell: pwsh
@@ -111,7 +111,7 @@ jobs:
             $iscc = @("C:\Program Files (x86)\Inno Setup 6\ISCC.exe", "C:\Program Files\Inno Setup 6\ISCC.exe") | Where-Object { Test-Path $_ } | Select-Object -First 1
           }
           if (-not $iscc) { throw "ISCC.exe not found!" }
-          & $iscc "/DAppVersion=6.1.1" "windows_app\installer.iss"
+          & $iscc "/DAppVersion=6.2.0" "windows_app\installer.iss"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Get-Item "windows_app\dist\PCControllerSetup.exe" | Format-List Name, Length
 
@@ -126,10 +126,10 @@ jobs:
           Copy-Item "windows_app\PCController.exe" -Destination $portableStage -Force
           Copy-Item "windows_app\win11_share\*" -Destination $shareDst -Force
           $readmeLines = @(
-            "PC Controller Portable v6.1.1",
+            "PC Controller Portable v6.2.0",
             "==============================",
             "For highest SYSTEM privileges, Lock-Screen control, Boot-before-login & Phone Remote Unlock,",
-            "install PCController-v6.1.1.msi (recommended)."
+            "install PCController-v6.2.0.msi (recommended)."
           )
           Set-Content -Path (Join-Path $portableStage "README.txt") -Value $readmeLines -Encoding UTF8
           Compress-Archive -Path "$portableStage\*" -DestinationPath "PCController-Portable.zip" -Force
@@ -138,7 +138,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: PC-Controller-Windows-MSI
-          path: windows_app\dist\PCController-v6.1.1.msi
+          path: windows_app\dist\PCController-v6.2.0.msi
 
       - name: Upload Windows Setup Installer
         uses: actions/upload-artifact@v4
@@ -173,16 +173,16 @@ jobs:
         run: ./gradlew assembleDebug --stacktrace
 
       - name: Rename APK for Release
-        run: cp app/build/outputs/apk/debug/app-debug.apk PCRemote-v6.1.1.apk
+        run: cp app/build/outputs/apk/debug/app-debug.apk PCRemote-v6.2.0.apk
 
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
           name: PCRemote-APK
-          path: PCRemote-v6.1.1.apk
+          path: PCRemote-v6.2.0.apk
 
   release:
-    name: Publish GitHub Release v6.1.1
+    name: Publish GitHub Release v6.2.0
     needs: [ build-windows, build-android ]
     runs-on: ubuntu-latest
     if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master'
@@ -213,33 +213,30 @@ jobs:
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v6.1.1
-          name: "PC Controller v6.1.1 — Bluetooth Connect Fix & Instant Power Confirmation"
+          tag_name: v6.2.0
+          name: "PC Controller v6.2.0 — TikTok Mini Player & Fullscreen Swipe/Volume Remote"
           body: |
-            ### ᛒ PC Controller v6.1.1 — Bluetooth Reliability & Power Action Fixes
+            ### 🎵 PC Controller v6.2.0 — TikTok Mini Player & Fullscreen Swipe/Volume Remote
 
-            * **Fixed Double Confirmation on Sleep / Restart / Shutdown / Hibernate:**
-              * Tapping **Yes** in the Android confirmation dialog now sends `"confirmed": true` to `POST /command`, executing immediately instead of bouncing back a text-chat `"Safety Confirmation: Send 'yes'"` prompt.
-              * Unconfirmed raw API calls still keep the safety prompt and include `"requires_confirmation": true`.
-              * Fixed Android feedback banner so `warning` / `error` replies display clearly in error styling without truncating line 2.
-              * Fixed a **double-sleep bug** in `PowerManager.ExecuteNow("sleep")` where calling both `powrprof.SetSuspendState` and `Application.SetSuspendState` unconditionally could re-sleep right after wake.
-              * Fixed **Ambient Rain 15m (Fullscreen)** launching minimized because `"15min"` matched `cmd.Contains("min")` (switched to word-boundary regex + `"sleep rain 15m"`).
-            * **Bluetooth Direct Connect Hardening (Android + Windows):**
-              * Windows `/ping` now exposes `bluetooth_channel` so Android caches the active RFCOMM channel (`PREF_BT_CHANNEL`).
-              * Android `BluetoothTunnelManager` now calls `cancelDiscovery()`, tries multi-tier connection (**Secure UUID → Insecure UUID → Direct RFCOMM Channel secure/insecure** with `"PCB\x01"` handshake verification), refreshes SDP (`fetchUuidsWithSdp()`) on unreachable errors, and logs per-attempt diagnostics.
-              * Dedicated `btPingClient` (5s/8s timeout) prevents premature BT ping/auth timeouts, fixes `"Auth check failed (http://127.0.0.1:...)"` to show `"Bluetooth"`, and retries once on stale socket reuse.
-              * `PcBackgroundService` no longer tears down an active shared Bluetooth session on a single transient HTTP timeout.
-              * Windows `ServiceHost` debounces duplicate `ResumeSuspend` / `ResumeAutomatic` restarts and schedules delayed `BluetoothServerEngine.EnsureRadioAlive()` refreshes (`+18s`, `+45s`) for USB Bluetooth adapters that re-initialize late after sleep/resume.
+            * **Mini Lightweight Phone-Like TikTok on Windows (`TikTokEngine.cs`):**
+              * Launches a dedicated, ultra-lightweight portrait Chrome/Edge `--app=` window (`420×780`, isolated zero-extension profile in `%LOCALAPPDATA%\PCController\TikTokProfile`, zero popups or interference with daily Chrome).
+              * **Automated Flow:** Detects sign-in (waits cleanly if first-time login is needed), automatically opens **Profile → Liked → Latest Liked Video**, injects clean edge-to-edge **Mini Phone CSS** (hides navbars/sidebars/comment rail/app banners), and unmutes for instant playback.
+              * **New API Endpoints:** `GET /api/tiktok/status`, `POST /api/tiktok/action` (`launch`, `liked`, `next`, `prev`, `play_pause`, `video_mute`, `topmost`, `toggle_mini`, `close`), plus `tiktok` chat command.
+              * Uses direct loopback RFC6455 CDP (`127.0.0.1:9235`) for instant reliable navigation & zero-focus scrolling (`ArrowDown` / `ArrowUp` + modal chevrons fallback), with Session 0 → Session 1 active-desktop launch & window positioning support.
+            * **Minimal Fullscreen Android Remote (`TikTokRemoteDialog.kt`):**
+              * New **TikTok Mini Remote** card on the Home tab launches the PC mini player and opens a pure OLED black (`#05070D`) **immersive fullscreen remote** with screen keep-awake.
+              * **Focused Controls Only:** Fullscreen swipe up/down (next/prev video), tap to play/pause, soft `▲`/`▼` thumb pills, smooth PC volume slider + mute toggle, and **hardware phone Volume Up/Down key intercept** controlling PC volume directly!
+              * Quiet micro row for quick `❤️ Liked`, `📌 Pin`, `📱 Mini/Full` view toggle, and `✕ PC` clean window close.
 
             #### 📦 Downloads
-            1. **`PCController-v6.1.1.msi`** — Recommended Enterprise Installer (`SYSTEM` Service + Remote Unlock Credential Provider).
+            1. **`PCController-v6.2.0.msi`** — Recommended Enterprise Installer (`SYSTEM` Service + Remote Unlock Credential Provider).
             2. **`PCControllerSetup.exe`** — Standard user-mode Inno Setup Installer.
             3. **`PCController-Portable.zip`** — Portable bundle.
-            4. **`PCRemote-v6.1.1.apk`** — Android app (`versionCode 67`).
+            4. **`PCRemote-v6.2.0.apk`** — Android app (`versionCode 68`).
           files: |
-            PCController-v6.1.1.msi
+            PCController-v6.2.0.msi
             PCControllerSetup.exe
             PCController-Portable.zip
-            PCRemote-v6.1.1.apk
+            PCRemote-v6.2.0.apk
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
