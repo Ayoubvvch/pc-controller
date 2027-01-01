@@ -1,4 +1,4 @@
-// Ares Local Browser Bridge — MV3 Service Worker v1.2.4
+// Ares Local Browser Bridge — MV3 Service Worker v1.2.5
 // Connects strictly to ws://127.0.0.1:47825 using your local token from config.js.
 importScripts('config.js');
 
@@ -75,7 +75,7 @@ function connect() {
 
   ws.onopen = () => {
     setState(true, 'Connected to local bridge');
-    ws.send(JSON.stringify({ type: 'hello', version: '1.2.4' }));
+    ws.send(JSON.stringify({ type: 'hello', version: '1.2.5' }));
     if (keepAliveTimer) clearInterval(keepAliveTimer);
     keepAliveTimer = setInterval(() => {
       if (ws && ws.readyState === WebSocket.OPEN) {
@@ -534,6 +534,7 @@ async function handleCommand(msg) {
         if (!name || name.length > 80) return;
         const low = name.toLowerCase();
         if (['collections', 'collection', 'create', 'new collection', 'add', 'all', 'posts', 'videos', 'sounds', 'effects', 'products', 'favorites', 'liked', 'المجموعات', 'إنشاء', 'الكل', 'منشورات'].includes(low)) return;
+        if (!href && collections.some(c => c.name.toLowerCase() === low)) return;
         const key = href ? ('h:' + href.toLowerCase()) : ('n:' + low);
         if (seen.has(key)) return;
         seen.add(key);
@@ -541,6 +542,8 @@ async function handleCommand(msg) {
         collections.push({ id: id.slice(0, 80), name, href, count });
       };
 
+      // Only extract collections when NOT already inside a specific /collection/... video grid!
+      if (!path.includes('/collection/')) {
       // Method 1: Direct /collection/ links (most reliable & fastest!)
       for (const a of document.querySelectorAll('a[href*="/collection/"]')) {
         if (isExcluded(a)) continue;
@@ -552,7 +555,8 @@ async function handleCommand(msg) {
         pushCol(name, href, count);
       }
 
-      // Method 2: Collection cards without direct <a> href
+      // Method 2: Collection cards without direct <a> href (only if Method 1 missed them!)
+      const seenNames = new Set(collections.map(c => c.name.toLowerCase()));
       for (const card of document.querySelectorAll('[data-e2e*="collection-item"], [data-e2e*="collection-card"], [class*="DivCollectionCard"], [class*="CollectionItem"]')) {
         if (isExcluded(card)) continue;
         const a = card.querySelector('a[href*="/collection/"]') || (card.tagName === 'A' ? card : null);
@@ -560,8 +564,12 @@ async function handleCommand(msg) {
         const lines = (card.innerText || '').split('\n').map(s => s.trim()).filter(Boolean);
         let name = (card.querySelector('[data-e2e*="collection-title"], [class*="Title"], [class*="Name"], h3, h4, p') || {}).innerText || lines[0] || '';
         let count = (card.querySelector('[data-e2e*="collection-count"], [class*="Count"]') || {}).innerText || (lines.length > 1 ? lines[1] : '');
+        if (!href && seenNames.has(String(name || '').replace(/\s+/g, ' ').trim().toLowerCase())) continue;
         pushCol(name, href, count);
+        if (name) seenNames.add(String(name).replace(/\s+/g, ' ').trim().toLowerCase());
       }
+
+      } // end !path.includes('/collection/')
 
       // Count visible video links in main content area (Favorites / Collection grid)
       const videoSet = new Set();
