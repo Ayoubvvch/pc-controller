@@ -8,6 +8,8 @@ import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.text.TextUtils
+import android.view.Gravity
 import android.view.HapticFeedbackConstants
 import android.view.KeyEvent
 import android.view.MotionEvent
@@ -16,9 +18,11 @@ import android.view.ViewGroup
 import android.view.Window
 import android.view.WindowManager
 import android.widget.ImageButton
+import android.widget.LinearLayout
 import android.widget.SeekBar
 import android.widget.TextView
 import androidx.core.view.WindowCompat
+import com.google.android.material.bottomsheet.BottomSheetDialog
 import okhttp3.Call
 import okhttp3.Callback
 import okhttp3.MediaType.Companion.toMediaType
@@ -26,6 +30,7 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.IOException
 import kotlin.math.abs
@@ -46,6 +51,17 @@ class TikTokRemoteDialog(
 
     private var statusPollRunnable: Runnable? = null
     private var pulseResetRunnable: Runnable? = null
+    private var collectionsPollRunnable: Runnable? = null
+
+    data class CollectionItem(val id: String, val name: String, val href: String, val count: String)
+
+    @Volatile private var activeSource = "liked"
+    @Volatile private var activeCollectionName = ""
+    @Volatile private var activeCollectionHref = ""
+    @Volatile private var cachedCollections: List<CollectionItem> = emptyList()
+    @Volatile private var collectionsScanning = false
+    @Volatile private var collectionsStatusText = ""
+    private var activeSheetRender: (() -> Unit)? = null
 
     fun show() {
         val dialog = Dialog(context, R.style.Theme_PCRemote_RemoteScreen)
@@ -81,9 +97,47 @@ class TikTokRemoteDialog(
         val sbVolume = dialog.findViewById<SeekBar>(R.id.sbTiktokVolume)
         val tvVolumeVal = dialog.findViewById<TextView>(R.id.tvTiktokVolumeVal)
         val btnLiked = dialog.findViewById<TextView>(R.id.btnTiktokLiked)
+        val btnSaved = dialog.findViewById<TextView>(R.id.btnTiktokSaved)
         val btnPin = dialog.findViewById<TextView>(R.id.btnTiktokPin)
         val btnToggleMini = dialog.findViewById<TextView>(R.id.btnTiktokToggleMini)
         val btnClosePc = dialog.findViewById<TextView>(R.id.btnTiktokClosePc)
+
+        fun parseCollections(arr: JSONArray?): List<CollectionItem> {
+            if (arr == null) return emptyList()
+            val list = ArrayList<CollectionItem>(arr.length())
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                val name = o.optString("name", "").trim()
+                val href = o.optString("href", "").trim()
+                if (name.isEmpty() && href.isEmpty()) continue
+                list.add(
+                    CollectionItem(
+                        id = o.optString("id", href.ifEmpty { name }),
+                        name = name.ifEmpty { href },
+                        href = href,
+                        count = o.optString("count", "").trim()
+                    )
+                )
+            }
+            return list
+        }
+
+        fun renderSourceUi() {
+            val isLiked = activeSource == "liked"
+            val isCol = activeSource == "collection" && activeCollectionName.isNotBlank()
+            val isSaved = activeSource == "saved" || isCol
+
+            btnLiked.setBackgroundResource(if (isLiked) R.drawable.bg_tiktok_source_active else R.drawable.bg_tiktok_arrow_pill)
+            btnLiked.setTextColor(Color.parseColor(if (isLiked) "#FDA4AF" else "#94A3B8"))
+
+            btnSaved.setBackgroundResource(if (isSaved) R.drawable.bg_tiktok_source_active else R.drawable.bg_tiktok_arrow_pill)
+            btnSaved.setTextColor(Color.parseColor(if (isSaved) "#25F4EE" else "#CBD5E1"))
+            btnSaved.text = when {
+                isCol -> "🔖 ${activeCollectionName} ▾"
+                activeSource == "saved" -> "🔖 All Saved ▾"
+                else -> "🔖 Saved ▾"
+            }
+        }
 
         fun renderVolumeUi(vol: Int, muted: Boolean) {
             currentVolume = vol.coerceIn(0, 100)
@@ -113,10 +167,26 @@ class TikTokRemoteDialog(
             val muted = json.optBoolean("pc_muted", isMuted)
             val topmost = json.optBoolean("topmost", true)
             val miniOn = json.optBoolean("mini_mode", true)
+            if (json.has("source")) {
+                activeSource = json.optString("source", activeSource)
+                activeCollectionName = json.optString("collection_name", "")
+                activeCollectionHref = json.optString("collection_href", "")
+            }
+            if (json.has("collections")) {
+                cachedCollections = parseCollections(json.optJSONArray("collections"))
+            }
+            if (json.has("collections_scanning")) {
+                collectionsScanning = json.optBoolean("collections_scanning", false)
+            }
+            if (json.has("collections_status")) {
+                collectionsStatusText = json.optString("collections_status", "")
+            }
 
             mainHandler.post {
                 if (!alive) return@post
                 renderVolumeUi(vol, muted)
+                renderSourceUi()
+                activeSheetRender?.invoke()
                 btnPin.text = if (topmost) "📌 Pinned" else "📌 Pin"
                 btnPin.setTextColor(Color.parseColor(if (topmost) "#25F4EE" else "#94A3B8"))
                 btnToggleMini.text = if (miniOn) "📱 Mini" else "🖥️ Full"
@@ -174,12 +244,20 @@ class TikTokRemoteDialog(
             mainHandler.postDelayed(r, 380)
         }
 
-        fun postTikTokAction(action: String, reopenLiked: Boolean = false, onDone: ((JSONObject) -> Unit)? = null) {
+        fun postTikTokAction(
+            action: String,
+            reopenLiked: Boolean = false,
+            collectionName: String = "",
+            collectionHref: String = "",
+            onDone: ((JSONObject) -> Unit)? = null
+        ) {
             val base = getBaseUrl().trimEnd('/')
             if (base.isEmpty()) return
             val bodyJson = JSONObject().apply {
                 put("action", action)
                 if (reopenLiked) put("reopen_liked", true)
+                if (collectionName.isNotBlank()) put("collection_name", collectionName)
+                if (collectionHref.isNotBlank()) put("collection_href", collectionHref)
             }
             val req = Request.Builder()
                 .url("$base/api/tiktok/action")
@@ -396,12 +474,235 @@ class TikTokRemoteDialog(
             false
         }
 
+        fun dp(v: Int): Int = (v * context.resources.displayMetrics.density).toInt()
+
+        fun showCollectionsSheet() {
+            val sheet = BottomSheetDialog(context)
+            sheet.setContentView(R.layout.dialog_tiktok_collections)
+            sheet.findViewById<View>(com.google.android.material.R.id.design_bottom_sheet)
+                ?.setBackgroundColor(Color.TRANSPARENT)
+
+            val tvColStatus = sheet.findViewById<TextView>(R.id.tvCollectionsStatus)
+            val btnCloseSheet = sheet.findViewById<ImageButton>(R.id.btnCloseCollections)
+            val rowAllSaved = sheet.findViewById<View>(R.id.rowAllSaved)
+            val tvAllSavedLabel = sheet.findViewById<TextView>(R.id.tvAllSavedLabel)
+            val listContainer = sheet.findViewById<LinearLayout>(R.id.collectionsListContainer)
+            val scrollView = sheet.findViewById<View>(R.id.collectionsScrollView)
+            val tvEmpty = sheet.findViewById<TextView>(R.id.tvCollectionsEmpty)
+            val btnRefresh = sheet.findViewById<TextView>(R.id.btnRefreshCollections)
+
+            fun applyCollectionsPayload(obj: JSONObject) {
+                if (obj.has("collections")) {
+                    cachedCollections = parseCollections(obj.optJSONArray("collections"))
+                }
+                collectionsScanning = obj.optBoolean("scanning", obj.optBoolean("collections_scanning", false))
+                val msg = obj.optString("message", obj.optString("collections_status", ""))
+                if (msg.isNotBlank()) collectionsStatusText = msg
+            }
+
+            fun renderSheet() {
+                if (!sheet.isShowing) return
+                tvColStatus?.text = when {
+                    collectionsScanning -> "⏳ Scanning Saved collections on PC…"
+                    collectionsStatusText.isNotBlank() -> collectionsStatusText
+                    cachedCollections.isNotEmpty() -> "${cachedCollections.size} collections • Tap to play latest"
+                    else -> "Pick a collection to play its latest video"
+                }
+                btnRefresh?.text = if (collectionsScanning) "⏳ Scanning…" else "🔄 Refresh collections from PC"
+                btnRefresh?.isEnabled = !collectionsScanning
+                btnRefresh?.alpha = if (collectionsScanning) 0.6f else 1f
+
+                val allSavedActive = activeSource == "saved"
+                rowAllSaved?.setBackgroundResource(if (allSavedActive) R.drawable.bg_tiktok_source_active else R.drawable.bg_tiktok_arrow_pill)
+                tvAllSavedLabel?.setTextColor(Color.parseColor(if (allSavedActive) "#25F4EE" else "#F8FAFC"))
+
+                listContainer?.removeAllViews()
+                if (cachedCollections.isEmpty()) {
+                    tvEmpty?.visibility = View.VISIBLE
+                    tvEmpty?.text = if (collectionsScanning) {
+                        "Scanning your TikTok Saved collections…\nYour playing video won't be interrupted."
+                    } else {
+                        "No collections loaded yet.\nTap Refresh to scan from your Chrome."
+                    }
+                } else {
+                    tvEmpty?.visibility = View.GONE
+                    for (col in cachedCollections) {
+                        val isActive = activeSource == "collection" && (
+                            (col.href.isNotBlank() && col.href.equals(activeCollectionHref, ignoreCase = true)) ||
+                                col.name.equals(activeCollectionName, ignoreCase = true)
+                            )
+                        val row = LinearLayout(context).apply {
+                            orientation = LinearLayout.HORIZONTAL
+                            gravity = Gravity.CENTER_VERTICAL
+                            setBackgroundResource(if (isActive) R.drawable.bg_tiktok_source_active else R.drawable.bg_tiktok_arrow_pill)
+                            isClickable = true
+                            isFocusable = true
+                            setPadding(dp(14), dp(11), dp(14), dp(11))
+                            layoutParams = LinearLayout.LayoutParams(
+                                LinearLayout.LayoutParams.MATCH_PARENT,
+                                LinearLayout.LayoutParams.WRAP_CONTENT
+                            ).apply { bottomMargin = dp(8) }
+                        }
+                        val icon = TextView(context).apply {
+                            text = "📁"
+                            textSize = 15f
+                        }
+                        val nameTv = TextView(context).apply {
+                            text = col.name
+                            textSize = 13.5f
+                            setTextColor(Color.parseColor(if (isActive) "#25F4EE" else "#F8FAFC"))
+                            maxLines = 1
+                            ellipsize = TextUtils.TruncateAt.END
+                            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                                marginStart = dp(10)
+                                marginEnd = dp(8)
+                            }
+                        }
+                        row.addView(icon)
+                        row.addView(nameTv)
+                        if (col.count.isNotBlank()) {
+                            val cntTv = TextView(context).apply {
+                                text = col.count
+                                textSize = 11f
+                                setTextColor(Color.parseColor("#94A3B8"))
+                                layoutParams = LinearLayout.LayoutParams(
+                                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                                    LinearLayout.LayoutParams.WRAP_CONTENT
+                                ).apply { marginEnd = dp(8) }
+                            }
+                            row.addView(cntTv)
+                        }
+                        val playTv = TextView(context).apply {
+                            text = if (isActive) "PLAYING" else "PLAY"
+                            textSize = 10.5f
+                            setTextColor(Color.parseColor("#25F4EE"))
+                            setTypeface(typeface, android.graphics.Typeface.BOLD)
+                        }
+                        row.addView(playTv)
+
+                        row.setOnClickListener {
+                            it.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                            activeSource = "collection"
+                            activeCollectionName = col.name
+                            activeCollectionHref = col.href
+                            renderSourceUi()
+                            setStatusDot("#25F4EE")
+                            tvStatus.text = "Opening \"${col.name}\"…"
+                            postTikTokAction(
+                                action = "collection",
+                                collectionName = col.name,
+                                collectionHref = col.href
+                            )
+                            sheet.dismiss()
+                        }
+                        listContainer?.addView(row)
+                    }
+                    scrollView?.post {
+                        val lp = scrollView.layoutParams ?: return@post
+                        val maxPx = dp(260)
+                        if (scrollView.height > maxPx && lp.height != maxPx) {
+                            lp.height = maxPx
+                            scrollView.layoutParams = lp
+                        }
+                    }
+                }
+            }
+
+            fun pollCollections(delayMs: Long) {
+                collectionsPollRunnable?.let { mainHandler.removeCallbacks(it) }
+                if (!sheet.isShowing || !alive) return
+                val r = Runnable {
+                    if (!sheet.isShowing || !alive) return@Runnable
+                    val base = getBaseUrl().trimEnd('/')
+                    if (base.isEmpty()) return@Runnable
+                    val req = Request.Builder().url("$base/api/tiktok/collections").get().build()
+                    client.newCall(req).enqueue(object : Callback {
+                        override fun onFailure(call: Call, e: IOException) {
+                            mainHandler.post { if (sheet.isShowing && alive) pollCollections(2500) }
+                        }
+
+                        override fun onResponse(call: Call, response: Response) {
+                            response.use { res ->
+                                val raw = res.body?.string().orEmpty()
+                                if (res.isSuccessful && raw.isNotBlank()) {
+                                    try {
+                                        applyCollectionsPayload(JSONObject(raw))
+                                    } catch (_: Exception) {}
+                                }
+                            }
+                            mainHandler.post {
+                                if (!sheet.isShowing || !alive) return@post
+                                renderSheet()
+                                if (collectionsScanning) pollCollections(1300)
+                            }
+                        }
+                    })
+                }
+                collectionsPollRunnable = r
+                mainHandler.postDelayed(r, delayMs)
+            }
+
+            fun triggerRefresh() {
+                collectionsScanning = true
+                collectionsStatusText = "Scanning Saved collections on PC…"
+                renderSheet()
+                postTikTokAction("collections_refresh") { obj ->
+                    applyCollectionsPayload(obj)
+                    mainHandler.post {
+                        renderSheet()
+                        if (collectionsScanning) pollCollections(1200)
+                    }
+                }
+                pollCollections(1400)
+            }
+
+            rowAllSaved?.setOnClickListener {
+                it.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                activeSource = "saved"
+                activeCollectionName = ""
+                activeCollectionHref = ""
+                renderSourceUi()
+                setStatusDot("#25F4EE")
+                tvStatus.text = "Opening Saved (Latest)…"
+                postTikTokAction("saved")
+                sheet.dismiss()
+            }
+            btnRefresh?.setOnClickListener {
+                it.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                triggerRefresh()
+            }
+            btnCloseSheet?.setOnClickListener { sheet.dismiss() }
+
+            activeSheetRender = { renderSheet() }
+            sheet.setOnDismissListener {
+                activeSheetRender = null
+                collectionsPollRunnable?.let { mainHandler.removeCallbacks(it) }
+            }
+
+            renderSheet()
+            sheet.show()
+            // Sync latest list from PC; auto-scan once if empty!
+            if (cachedCollections.isEmpty() && !collectionsScanning) {
+                triggerRefresh()
+            } else {
+                pollCollections(100)
+            }
+        }
+
         // Micro controls
         btnLiked.setOnClickListener {
             btnLiked.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+            activeSource = "liked"
+            activeCollectionName = ""
+            activeCollectionHref = ""
+            renderSourceUi()
             tvStatus.text = "Jumping to Liked…"
             setStatusDot("#25F4EE")
             postTikTokAction("liked", reopenLiked = true)
+        }
+        btnSaved.setOnClickListener {
+            btnSaved.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+            showCollectionsSheet()
         }
         btnPin.setOnClickListener {
             btnPin.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
@@ -460,8 +761,10 @@ class TikTokRemoteDialog(
 
         dialog.setOnDismissListener {
             alive = false
+            activeSheetRender = null
             statusPollRunnable?.let { mainHandler.removeCallbacks(it) }
             pulseResetRunnable?.let { mainHandler.removeCallbacks(it) }
+            collectionsPollRunnable?.let { mainHandler.removeCallbacks(it) }
         }
 
         // Smart reopen: attach directly if TikTok is already running on PC (keeps music/reel playing undisturbed!)

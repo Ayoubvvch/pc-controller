@@ -2020,6 +2020,10 @@ namespace PCControllerApp
                 {
                     SendJson(ns, 200, TikTokEngine.GetStatus(), ser);
                 }
+                else if (path == "/api/tiktok/collections")
+                {
+                    SendJson(ns, 200, TikTokEngine.GetCollectionsStatus(), ser);
+                }
                 else if (path == "/api/volume" || path == "/volume")
                 {
                     int vol; bool mut; AudioEngine.GetState(out vol, out mut);
@@ -2100,7 +2104,9 @@ namespace PCControllerApp
                 {
                     string act = GetStr(p, "action", "launch").ToLower();
                     bool reopenLiked = p.ContainsKey("reopen_liked") && GetBool(p, "reopen_liked", false);
-                    Dictionary<string, object> r = TikTokEngine.ExecuteAction(act, reopenLiked);
+                    string colName = GetStr(p, "collection_name", "");
+                    string colHref = GetStr(p, "collection_href", "");
+                    Dictionary<string, object> r = TikTokEngine.ExecuteAction(act, reopenLiked, colName, colHref);
                     SendJson(ns, 200, r, ser);
                 }
                 else if (path == "/api/input/mouse")

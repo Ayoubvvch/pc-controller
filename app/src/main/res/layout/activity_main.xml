@@ -506,7 +506,7 @@
                             android:layout_width="wrap_content"
                             android:layout_height="wrap_content"
                             android:layout_marginTop="2dp"
-                            android:text="Auto-open Liked → Latest • Swipe &amp; volume remote"
+                            android:text="Liked &amp; Saved Collections • Swipe &amp; volume remote"
                             android:textColor="#94A3B8"
                             android:textSize="11sp" />
                     </LinearLayout>

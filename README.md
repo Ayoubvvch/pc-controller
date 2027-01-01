@@ -1,4 +1,4 @@
-# 🎮 PC Controller (v6.2.2 — Practical Non-Fullscreen TikTok Remote)
+# 🎮 PC Controller (v6.3.0 — TikTok Saved & Collections Picker)
 
 > Ultra-lightweight, zero-dependency command center to remotely control, monitor, and share files & links seamlessly between your Windows PC and Android phone over **Wi-Fi OR Direct Bluetooth RFCOMM (100% router-free)**.
 

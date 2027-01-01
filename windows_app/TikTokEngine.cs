@@ -32,6 +32,14 @@ namespace PCControllerApp
         private static string _lastUrl = "";
         private static int _popupWindowId = 0;
         private static int _popupTabId = 0;
+        private static string _source = "liked";
+        private static string _activeCollectionName = "";
+        private static string _activeCollectionHref = "";
+        private static List<Dictionary<string, object>> _collections = new List<Dictionary<string, object>>();
+        private static bool _collectionsLoaded = false;
+        private static bool _collectionsScanning = false;
+        private static string _collectionsStatus = "";
+        private static string _collectionsUpdatedAt = "";
 
         // Built-in loopback RFC6455 WS server (talks directly to Ares Local Browser Bridge in daily Chrome)
         private static readonly object BridgeLock = new object();
@@ -92,6 +100,173 @@ namespace PCControllerApp
                 File.WriteAllText(GetProfileCachePath(), clean, Encoding.UTF8);
             }
             catch { }
+        }
+
+        private static string GetCollectionsCachePath()
+        {
+            try
+            {
+                string dir = AppPaths.DataDir;
+                if (!Directory.Exists(dir)) Directory.CreateDirectory(dir);
+                return Path.Combine(dir, "tiktok_collections.json");
+            }
+            catch { return Path.Combine(Path.GetTempPath(), "pccontroller_tiktok_collections.json"); }
+        }
+
+        private static void EnsureCollectionsLoaded()
+        {
+            lock (StateLock)
+            {
+                if (_collectionsLoaded) return;
+                _collectionsLoaded = true;
+            }
+            try
+            {
+                string p = GetCollectionsCachePath();
+                if (!File.Exists(p)) return;
+                string raw = File.ReadAllText(p, Encoding.UTF8);
+                if (string.IsNullOrEmpty(raw)) return;
+                JavaScriptSerializer jss = new JavaScriptSerializer();
+                Dictionary<string, object> root = jss.Deserialize<Dictionary<string, object>>(raw);
+                if (root == null) return;
+                List<Dictionary<string, object>> loaded = ParseCollectionsArray(root.ContainsKey("collections") ? root["collections"] : null);
+                string upd = GetDictStr(root, "updated_at");
+                lock (StateLock)
+                {
+                    _collections = loaded;
+                    _collectionsUpdatedAt = upd;
+                    if (loaded.Count > 0 && string.IsNullOrEmpty(_collectionsStatus))
+                        _collectionsStatus = loaded.Count + " collections cached";
+                }
+            }
+            catch (Exception ex)
+            {
+                AppLogger.Info("TikTok", "Collections cache load error: " + ex.Message);
+            }
+        }
+
+        private static List<Dictionary<string, object>> ParseCollectionsArray(object obj)
+        {
+            List<Dictionary<string, object>> result = new List<Dictionary<string, object>>();
+            System.Collections.ArrayList arr = obj as System.Collections.ArrayList;
+            if (arr == null) return result;
+            HashSet<string> seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            for (int i = 0; i < arr.Count; i++)
+            {
+                Dictionary<string, object> item = arr[i] as Dictionary<string, object>;
+                if (item == null) continue;
+                string name = GetDictStr(item, "name").Trim();
+                string href = NormalizeCollectionHref(GetDictStr(item, "href"));
+                string count = GetDictStr(item, "count").Trim();
+                string id = GetDictStr(item, "id").Trim();
+                if (string.IsNullOrEmpty(name) && string.IsNullOrEmpty(href)) continue;
+                string key = !string.IsNullOrEmpty(href) ? ("h:" + href) : ("n:" + name);
+                if (seen.Contains(key)) continue;
+                seen.Add(key);
+                if (string.IsNullOrEmpty(id))
+                    id = !string.IsNullOrEmpty(href) ? Regex.Replace(href, @"[^a-zA-Z0-9_-]", "_") : Regex.Replace(name.ToLowerInvariant(), @"\s+", "_");
+                Dictionary<string, object> clean = new Dictionary<string, object>();
+                clean["id"] = id;
+                clean["name"] = string.IsNullOrEmpty(name) ? href : name;
+                clean["href"] = href;
+                clean["count"] = count;
+                result.Add(clean);
+            }
+            return result;
+        }
+
+        private static string NormalizeCollectionHref(string href)
+        {
+            string h = (href ?? "").Trim();
+            if (h.StartsWith("https://www.tiktok.com", StringComparison.OrdinalIgnoreCase))
+                h = h.Substring("https://www.tiktok.com".Length);
+            else if (h.StartsWith("http://www.tiktok.com", StringComparison.OrdinalIgnoreCase))
+                h = h.Substring("http://www.tiktok.com".Length);
+            int qi = h.IndexOf('?');
+            if (qi >= 0) h = h.Substring(0, qi);
+            int hi = h.IndexOf('#');
+            if (hi >= 0) h = h.Substring(0, hi);
+            return h.Trim();
+        }
+
+        private static void SaveCachedCollections(List<Dictionary<string, object>> list)
+        {
+            string ts = DateTime.UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ");
+            lock (StateLock)
+            {
+                _collectionsLoaded = true;
+                _collections = list ?? new List<Dictionary<string, object>>();
+                _collectionsUpdatedAt = ts;
+            }
+            try
+            {
+                Dictionary<string, object> root = new Dictionary<string, object>();
+                root["updated_at"] = ts;
+                root["collections"] = list ?? new List<Dictionary<string, object>>();
+                JavaScriptSerializer jss = new JavaScriptSerializer();
+                File.WriteAllText(GetCollectionsCachePath(), jss.Serialize(root), Encoding.UTF8);
+            }
+            catch (Exception ex)
+            {
+                AppLogger.Info("TikTok", "Collections cache save error: " + ex.Message);
+            }
+        }
+
+        private static void UpsertCollectionHref(string colName, string rawHref)
+        {
+            string href = NormalizeCollectionHref(rawHref);
+            if (string.IsNullOrEmpty(href) || !href.Contains("/collection/")) return;
+            List<Dictionary<string, object>> updated = null;
+            bool changed = false;
+            lock (StateLock)
+            {
+                updated = new List<Dictionary<string, object>>();
+                for (int i = 0; i < _collections.Count; i++)
+                {
+                    Dictionary<string, object> copy = new Dictionary<string, object>(_collections[i]);
+                    string n = GetDictStr(copy, "name");
+                    string h = GetDictStr(copy, "href");
+                    if ((!string.IsNullOrEmpty(colName) && string.Equals(n, colName, StringComparison.OrdinalIgnoreCase)) ||
+                        string.Equals(h, href, StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (!string.Equals(h, href, StringComparison.OrdinalIgnoreCase))
+                        {
+                            copy["href"] = href;
+                            changed = true;
+                        }
+                    }
+                    updated.Add(copy);
+                }
+            }
+            if (changed && updated != null) SaveCachedCollections(updated);
+        }
+
+        private static List<Dictionary<string, object>> SnapshotCollections()
+        {
+            EnsureCollectionsLoaded();
+            List<Dictionary<string, object>> copy = new List<Dictionary<string, object>>();
+            lock (StateLock)
+            {
+                for (int i = 0; i < _collections.Count; i++)
+                    copy.Add(new Dictionary<string, object>(_collections[i]));
+            }
+            return copy;
+        }
+
+        public static Dictionary<string, object> GetCollectionsStatus()
+        {
+            List<Dictionary<string, object>> cols = SnapshotCollections();
+            Dictionary<string, object> r = new Dictionary<string, object>();
+            lock (StateLock)
+            {
+                r["status"] = "success";
+                r["scanning"] = _collectionsScanning;
+                r["message"] = _collectionsStatus;
+                r["updated_at"] = _collectionsUpdatedAt;
+                r["count"] = cols.Count;
+                r["collections"] = cols;
+            }
+            return r;
         }
 
         private static BridgeConfig LoadBridgeConfig()
@@ -535,10 +710,11 @@ namespace PCControllerApp
             int vol = 50;
             bool pcMuted = false;
             try { AudioEngine.GetState(out vol, out pcMuted); } catch { }
+            List<Dictionary<string, object>> cols = SnapshotCollections();
 
             lock (StateLock)
             {
-                running = _popupTabId > 0 || _stage == "starting" || _stage == "opening_profile" || _stage == "opening_liked" || _stage == "opening_latest" || _stage == "login_required";
+                running = _popupTabId > 0 || _stage == "starting" || _stage == "opening_profile" || _stage == "opening_liked" || _stage == "opening_saved" || _stage == "opening_collection" || _stage == "opening_latest" || _stage == "login_required";
                 if (!running && _stage != "error")
                 {
                     _stage = "stopped";
@@ -556,11 +732,23 @@ namespace PCControllerApp
                 r["volume"] = vol;
                 r["pc_muted"] = pcMuted;
                 r["url"] = _lastUrl;
+                r["source"] = _source;
+                r["collection_name"] = _activeCollectionName;
+                r["collection_href"] = _activeCollectionHref;
+                r["collections_scanning"] = _collectionsScanning;
+                r["collections_status"] = _collectionsStatus;
+                r["collections_updated_at"] = _collectionsUpdatedAt;
+                r["collections"] = cols;
                 return r;
             }
         }
 
         public static Dictionary<string, object> ExecuteAction(string action, bool reopenLiked)
+        {
+            return ExecuteAction(action, reopenLiked, "", "");
+        }
+
+        public static Dictionary<string, object> ExecuteAction(string action, bool reopenLiked, string collectionName, string collectionHref)
         {
             string act = (action ?? "").Trim().ToLowerInvariant();
             if (act == "launch" || act == "open" || act == "start")
@@ -569,7 +757,22 @@ namespace PCControllerApp
             }
             if (act == "liked" || act == "latest")
             {
+                lock (StateLock) { _source = "liked"; _activeCollectionName = ""; _activeCollectionHref = ""; }
                 return LaunchOrFocus(true);
+            }
+            if (act == "saved" || act == "favorites" || act == "saved_all" || act == "bookmarks")
+            {
+                return LaunchSaved("", "");
+            }
+            if (act == "collection")
+            {
+                string colName = (collectionName ?? "").Trim();
+                string colHref = NormalizeCollectionHref(collectionHref);
+                return LaunchSaved(colName, colHref);
+            }
+            if (act == "collections_refresh" || act == "list_collections" || act == "collections")
+            {
+                return StartCollectionsScan();
             }
             if (act == "next" || act == "down")
             {
@@ -622,10 +825,607 @@ namespace PCControllerApp
         private static Dictionary<string, object> LaunchOrFocus(bool forceLikedNav)
         {
             int gen = Interlocked.Increment(ref _flowGen);
-            lock (StateLock) { _miniCssEnabled = true; }
+            lock (StateLock)
+            {
+                _miniCssEnabled = true;
+                if (forceLikedNav) { _source = "liked"; _activeCollectionName = ""; _activeCollectionHref = ""; }
+            }
             SetState("starting", "Connecting to your Chrome…");
             ThreadPool.QueueUserWorkItem(delegate { RunAutoOpenLikedFlow(gen, forceLikedNav); });
             return GetStatus();
+        }
+
+        private static Dictionary<string, object> LaunchSaved(string colName, string colHref)
+        {
+            int gen = Interlocked.Increment(ref _flowGen);
+            bool isCol = !string.IsNullOrEmpty(colName) || !string.IsNullOrEmpty(colHref);
+            lock (StateLock)
+            {
+                _miniCssEnabled = true;
+                _source = isCol ? "collection" : "saved";
+                _activeCollectionName = colName;
+                _activeCollectionHref = colHref;
+            }
+            string label = isCol ? ("Opening \"" + (string.IsNullOrEmpty(colName) ? "collection" : colName) + "\"…") : "Opening Saved videos…";
+            SetState("starting", label);
+            ThreadPool.QueueUserWorkItem(delegate { RunAutoOpenSavedFlow(gen, colName, colHref); });
+            return GetStatus();
+        }
+
+        private static Dictionary<string, object> StartCollectionsScan()
+        {
+            bool already;
+            lock (StateLock)
+            {
+                already = _collectionsScanning;
+                if (!already)
+                {
+                    _collectionsScanning = true;
+                    _collectionsStatus = "Scanning Saved collections…";
+                }
+            }
+            if (!already)
+            {
+                ThreadPool.QueueUserWorkItem(delegate { RunScanCollectionsFlow(); });
+            }
+            return GetCollectionsStatus();
+        }
+
+        private static bool EnsureChromeBridgeReady(int gen, bool updateMainStage)
+        {
+            BridgeConfig cfg = LoadBridgeConfig();
+            if (string.IsNullOrEmpty(cfg.Token))
+            {
+                if (updateMainStage) SetState("error", "AresChromeBridge config not found on PC");
+                else lock (StateLock) { _collectionsStatus = "AresChromeBridge config not found on PC"; }
+                return false;
+            }
+
+            EnsureWsServerRunning(cfg);
+
+            bool connected = IsExtConnected();
+            if (!connected)
+            {
+                for (int i = 0; i < 8; i++)
+                {
+                    if (gen >= 0 && gen != Volatile.Read(ref _flowGen)) return false;
+                    if (ExtConnectedEvent.WaitOne(500) || IsExtConnected()) { connected = true; break; }
+                }
+            }
+
+            if (!connected)
+            {
+                if (updateMainStage) SetState("starting", "Opening your Chrome…");
+                else lock (StateLock) { _collectionsStatus = "Opening Chrome…"; }
+#if SERVICE_HOST
+                if (MachinePaths.IsRunningAsSystem())
+                    WinlogonHelper.RunAsUserInActiveSession("--tiktok-open-chrome", 0);
+                else
+                    OpenRealChromeInteractive();
+#else
+                OpenRealChromeInteractive();
+#endif
+                DateTime connDeadline = DateTime.UtcNow.AddSeconds(35);
+                while (DateTime.UtcNow < connDeadline)
+                {
+                    if (gen >= 0 && gen != Volatile.Read(ref _flowGen)) return false;
+                    if (ExtConnectedEvent.WaitOne(600) || IsExtConnected()) { connected = true; break; }
+                }
+            }
+
+            if (!connected)
+            {
+                if (updateMainStage) SetState("error", "Open Chrome (check Ares Bridge extension is ON)");
+                else lock (StateLock) { _collectionsStatus = "Open Chrome (Ares Bridge extension OFF)"; }
+                return false;
+            }
+            return true;
+        }
+
+        private static bool EnsurePopupReady(string startUrl, bool forceNavigate, string navMessage, out int winId, out int tabId)
+        {
+            lock (StateLock) { tabId = _popupTabId; winId = _popupWindowId; }
+            bool reuseExisting = tabId > 0 && IsPopupAlive();
+
+            if (!reuseExisting)
+            {
+                int w = 420, h = 780, left = 1480, top = 120;
+                try
+                {
+                    Rectangle wa = Screen.PrimaryScreen != null ? Screen.PrimaryScreen.WorkingArea : new Rectangle(0, 0, 1920, 1040);
+                    if (wa.Width >= 1000 && wa.Height >= 600)
+                    {
+                        h = Math.Min(780, Math.Max(540, wa.Height - 50));
+                        w = Math.Min(420, Math.Max(360, wa.Width / 3));
+                        left = Math.Max(wa.Left, wa.Right - w - 16);
+                        top = wa.Top + Math.Max(0, (wa.Height - h) / 2);
+                    }
+                }
+                catch { }
+
+                SetState("opening_profile", navMessage);
+                Dictionary<string, object> pop = ExtResult(ExtCall(new Dictionary<string, object>
+                {
+                    { "cmd", "popup_open" },
+                    { "url", startUrl },
+                    { "width", w },
+                    { "height", h },
+                    { "left", left },
+                    { "top", top },
+                    { "focused", true }
+                }, 8000));
+
+                if (pop == null)
+                {
+                    SetState("error", "Could not open Chrome popup window");
+                    winId = 0; tabId = 0;
+                    return false;
+                }
+                winId = GetDictInt(pop, "windowId");
+                tabId = GetDictInt(pop, "tabId");
+                lock (StateLock) { _popupWindowId = winId; _popupTabId = tabId; }
+                AppLogger.Info("TikTok", "Opened mini Chrome popup win=" + winId + " tab=" + tabId + " url=" + startUrl);
+                return true;
+            }
+            else
+            {
+                ExtCall(new Dictionary<string, object> { { "cmd", "window_update" }, { "windowId", winId }, { "focused", true } }, 3000);
+                if (forceNavigate)
+                {
+                    SetState("opening_profile", navMessage);
+                    ExtCall(new Dictionary<string, object> { { "cmd", "tiktok_mini_css" }, { "tabId", tabId }, { "enabled", false } }, 2500);
+                    ExtCall(new Dictionary<string, object> { { "cmd", "tiktok_modal_nav" }, { "tabId", tabId }, { "dir", "close_modal" } }, 2000);
+                    ExtCall(new Dictionary<string, object> { { "cmd", "open" }, { "tabId", tabId }, { "url", startUrl }, { "focus", true } }, 5000);
+                }
+                return true;
+            }
+        }
+
+        private static void RunAutoOpenSavedFlow(int gen, string colName, string colHref)
+        {
+            try
+            {
+                if (!EnsureChromeBridgeReady(gen, true)) return;
+
+                string cachedProfile = LoadCachedProfileHref();
+                bool isCol = !string.IsNullOrEmpty(colName) || !string.IsNullOrEmpty(colHref);
+                string startUrl = !string.IsNullOrEmpty(colHref)
+                    ? ("https://www.tiktok.com" + colHref)
+                    : (!string.IsNullOrEmpty(cachedProfile) ? ("https://www.tiktok.com" + cachedProfile) : "https://www.tiktok.com/");
+
+                string navMsg = isCol
+                    ? ("Opening \"" + (string.IsNullOrEmpty(colName) ? "collection" : colName) + "\"…")
+                    : "Opening Saved tab…";
+
+                int winId, tabId;
+                if (!EnsurePopupReady(startUrl, true, navMsg, out winId, out tabId)) return;
+
+                DateTime deadline = DateTime.UtcNow.AddSeconds(90);
+                DateTime favSelectedAt = DateTime.MinValue;
+                DateTime colOpenedAt = DateTime.MinValue;
+                DateTime lastProfileClickAt = DateTime.MinValue;
+                DateTime lastFavClickAt = DateTime.MinValue;
+                DateTime lastSubTabClickAt = DateTime.MinValue;
+                DateTime lastColClickAt = DateTime.MinValue;
+                DateTime lastVideoClickAt = DateTime.MinValue;
+                DateTime pageStartedAt = DateTime.UtcNow;
+                bool didReloadStuck = false;
+                bool loginWaiting = false;
+                bool waitingAfterForceClose = true;
+                int favClicks = 0;
+                int subTabClicks = 0;
+                int colClicks = 0;
+                int videoClicks = 0;
+                bool sawTargetPage = !string.IsNullOrEmpty(colHref);
+
+                while (DateTime.UtcNow < deadline)
+                {
+                    if (gen != Volatile.Read(ref _flowGen)) return;
+                    Thread.Sleep(900);
+
+                    Dictionary<string, object> pr = ExtResult(ExtCall(new Dictionary<string, object>
+                    {
+                        { "cmd", "tiktok_probe_saved" },
+                        { "tabId", tabId }
+                    }, 5000));
+
+                    if (pr == null)
+                    {
+                        if (!IsPopupAlive())
+                        {
+                            SetState("stopped", "TikTok window closed");
+                            return;
+                        }
+                        continue;
+                    }
+
+                    string url = GetDictStr(pr, "url");
+                    string path = GetDictStr(pr, "path");
+                    string rs = GetDictStr(pr, "rs");
+                    bool loggedIn = GetDictBool(pr, "loggedIn");
+                    bool loggedOut = GetDictBool(pr, "loggedOut");
+                    string profHref = GetDictStr(pr, "profileHref");
+                    bool favTabFound = GetDictBool(pr, "favTabFound");
+                    bool favSelected = GetDictBool(pr, "favSelected");
+                    bool colSubTabFound = GetDictBool(pr, "colSubTabFound");
+                    bool colSubSelected = GetDictBool(pr, "colSubSelected");
+                    bool onColPage = GetDictBool(pr, "onCollectionPage");
+                    int colCount = GetDictInt(pr, "collectionsCount");
+                    int savedVideoCount = GetDictInt(pr, "savedVideoCount");
+                    bool hasModal = GetDictBool(pr, "hasModal");
+                    bool emptySaved = GetDictBool(pr, "emptySaved");
+                    bool hasCaptcha = GetDictBool(pr, "hasCaptcha");
+
+                    lock (StateLock) { _lastUrl = url; }
+                    if (!string.IsNullOrEmpty(profHref)) SaveCachedProfileHref(profHref);
+
+                    // opportunistic cache update when collections appear
+                    if (colCount > 0 && pr.ContainsKey("collections"))
+                    {
+                        List<Dictionary<string, object>> foundCols = ParseCollectionsArray(pr["collections"]);
+                        if (foundCols.Count > 0) SaveCachedCollections(foundCols);
+                    }
+
+                    // If we just issued navigation and an old modal was still visible briefly, wait for it to close
+                    if (waitingAfterForceClose && !hasModal && !url.Contains("/video/"))
+                    {
+                        waitingAfterForceClose = false;
+                    }
+
+                    // SUCCESS: video modal opened after we reached target
+                    if (!waitingAfterForceClose && (hasModal || url.Contains("/video/")))
+                    {
+                        string readyMsg = isCol
+                            ? ("Ready • " + (string.IsNullOrEmpty(colName) ? "Collection" : colName))
+                            : "Ready • Saved (Latest)";
+                        ApplyReadyPolish(tabId, readyMsg);
+                        return;
+                    }
+
+                    if (hasCaptcha)
+                    {
+                        SetState("login_required", "Verify captcha on PC once");
+                        Thread.Sleep(1500);
+                        continue;
+                    }
+
+                    if (loggedOut && !loggedIn)
+                    {
+                        if (!loginWaiting)
+                        {
+                            loginWaiting = true;
+                            deadline = DateTime.UtcNow.AddSeconds(180);
+                        }
+                        SetState("login_required", "Sign in to TikTok on Chrome", false);
+                        Thread.Sleep(1500);
+                        continue;
+                    }
+
+                    if (loggedIn)
+                    {
+                        lock (StateLock) { _loggedIn = true; }
+                        if (loginWaiting)
+                        {
+                            loginWaiting = false;
+                            deadline = DateTime.UtcNow.AddSeconds(70);
+                        }
+                    }
+
+                    // Slow network retry
+                    if (!didReloadStuck && rs == "complete" && !favTabFound && !onColPage && !loggedOut && (DateTime.UtcNow - pageStartedAt).TotalSeconds > 16)
+                    {
+                        didReloadStuck = true;
+                        SetState("opening_saved", "Slow network — retrying load…");
+                        ExtCall(new Dictionary<string, object> { { "cmd", "tab_reload" }, { "tabId", tabId } }, 4000);
+                        pageStartedAt = DateTime.UtcNow;
+                        Thread.Sleep(1800);
+                        continue;
+                    }
+
+                    // DIRECT COLLECTION PAGE PATH (either jumped straight by href or already clicked collection card!)
+                    if (onColPage || (isCol && sawTargetPage && !string.IsNullOrEmpty(colHref) && path.Contains("/collection/")))
+                    {
+                        if (colOpenedAt == DateTime.MinValue) colOpenedAt = DateTime.UtcNow;
+                        if (onColPage) UpsertCollectionHref(colName, path);
+
+                        if (savedVideoCount == 0)
+                        {
+                            SetState("opening_collection", "Loading videos in \"" + (string.IsNullOrEmpty(colName) ? "collection" : colName) + "\"…", true);
+                            if (emptySaved && (DateTime.UtcNow - colOpenedAt).TotalSeconds > 6.0)
+                            {
+                                SetState("error", "Collection is empty", true);
+                                return;
+                            }
+                            continue;
+                        }
+
+                        SetState("opening_latest", "Opening latest video in \"" + (string.IsNullOrEmpty(colName) ? "collection" : colName) + "\"…", true);
+                        if (videoClicks < 6 && (DateTime.UtcNow - lastVideoClickAt).TotalSeconds >= 2.2)
+                        {
+                            lastVideoClickAt = DateTime.UtcNow;
+                            videoClicks++;
+                            Dictionary<string, object> cr = ExtResult(ExtCall(new Dictionary<string, object> { { "cmd", "tiktok_click_first_saved" }, { "tabId", tabId } }, 3500));
+                            AppLogger.Info("TikTok", "Click first collection video attempt " + videoClicks + ": " + (cr != null ? GetDictStr(cr, "href") : "null"));
+                            if (cr != null && GetDictBool(cr, "clicked")) waitingAfterForceClose = false;
+                        }
+                        continue;
+                    }
+
+                    // If we started with direct colHref and it hasn't navigated yet, keep waiting briefly
+                    if (isCol && !string.IsNullOrEmpty(colHref) && (DateTime.UtcNow - pageStartedAt).TotalSeconds < 12)
+                    {
+                        SetState("opening_collection", "Loading \"" + colName + "\"…", true);
+                        continue;
+                    }
+
+                    bool onProfile = path.StartsWith("/@") && !url.Contains("/video/") && !onColPage;
+
+                    // Stage A: Go to Profile page
+                    if (!onProfile)
+                    {
+                        SetState("opening_profile", "Opening your Profile…", true);
+                        if ((DateTime.UtcNow - lastProfileClickAt).TotalSeconds >= 2.8)
+                        {
+                            lastProfileClickAt = DateTime.UtcNow;
+                            if (!string.IsNullOrEmpty(profHref))
+                                ExtCall(new Dictionary<string, object> { { "cmd", "open" }, { "tabId", tabId }, { "url", "https://www.tiktok.com" + profHref }, { "focus", true } }, 4000);
+                            else if (loggedIn)
+                                ExtCall(new Dictionary<string, object> { { "cmd", "tiktok_click_profile" }, { "tabId", tabId } }, 3500);
+                            else if (!string.IsNullOrEmpty(cachedProfile))
+                                ExtCall(new Dictionary<string, object> { { "cmd", "open" }, { "tabId", tabId }, { "url", "https://www.tiktok.com" + cachedProfile }, { "focus", true } }, 4000);
+                        }
+                        continue;
+                    }
+
+                    // Stage B: Click Favorites / Saved tab
+                    if (!favSelected && colCount == 0 && (!isCol && savedVideoCount == 0))
+                    {
+                        SetState("opening_saved", "Opening Saved tab…", true);
+                        if (favTabFound && (DateTime.UtcNow - lastFavClickAt).TotalSeconds >= 2.0)
+                        {
+                            lastFavClickAt = DateTime.UtcNow;
+                            favClicks++;
+                            ExtCall(new Dictionary<string, object> { { "cmd", "tiktok_click_favorites" }, { "tabId", tabId } }, 3500);
+                        }
+                        continue;
+                    }
+                    if (!favSelected && isCol && colCount == 0 && favClicks < 3 && favTabFound && (DateTime.UtcNow - lastFavClickAt).TotalSeconds >= 2.0)
+                    {
+                        lastFavClickAt = DateTime.UtcNow;
+                        favClicks++;
+                        ExtCall(new Dictionary<string, object> { { "cmd", "tiktok_click_favorites" }, { "tabId", tabId } }, 3500);
+                        continue;
+                    }
+
+                    if (favSelectedAt == DateTime.MinValue) favSelectedAt = DateTime.UtcNow;
+
+                    // Stage C1: ALL SAVED mode (click first saved video directly)
+                    if (!isCol)
+                    {
+                        if (savedVideoCount == 0)
+                        {
+                            SetState("opening_latest", "Waiting for Saved videos…", true);
+                            double waited = (DateTime.UtcNow - favSelectedAt).TotalSeconds;
+                            if (emptySaved && waited > 6.0)
+                            {
+                                SetState("error", "No saved videos (or list is private)", true);
+                                return;
+                            }
+                            if (waited > 10.0 && favClicks < 4 && (DateTime.UtcNow - lastFavClickAt).TotalSeconds >= 5.0)
+                            {
+                                lastFavClickAt = DateTime.UtcNow;
+                                favClicks++;
+                                ExtCall(new Dictionary<string, object> { { "cmd", "tiktok_click_favorites" }, { "tabId", tabId } }, 3500);
+                            }
+                            continue;
+                        }
+
+                        SetState("opening_latest", "Opening latest Saved video…", true);
+                        if (videoClicks < 6 && (DateTime.UtcNow - lastVideoClickAt).TotalSeconds >= 2.2)
+                        {
+                            lastVideoClickAt = DateTime.UtcNow;
+                            videoClicks++;
+                            Dictionary<string, object> cr = ExtResult(ExtCall(new Dictionary<string, object> { { "cmd", "tiktok_click_first_saved" }, { "tabId", tabId } }, 3500));
+                            AppLogger.Info("TikTok", "Click first saved attempt " + videoClicks + ": " + (cr != null ? GetDictStr(cr, "href") : "null"));
+                            if (cr != null && GetDictBool(cr, "clicked")) waitingAfterForceClose = false;
+                        }
+                        continue;
+                    }
+
+                    // Stage C2: COLLECTION mode — open Collections sub-tab then click requested collection
+                    if (colCount == 0)
+                    {
+                        if (colSubTabFound && !colSubSelected && subTabClicks < 4 && (DateTime.UtcNow - lastSubTabClickAt).TotalSeconds >= 2.0)
+                        {
+                            lastSubTabClickAt = DateTime.UtcNow;
+                            subTabClicks++;
+                            SetState("opening_collection", "Opening Collections tab…", true);
+                            ExtCall(new Dictionary<string, object> { { "cmd", "tiktok_click_collections_subtab" }, { "tabId", tabId } }, 3500);
+                        }
+                        else
+                        {
+                            SetState("opening_collection", "Loading Collections…", true);
+                        }
+                        continue;
+                    }
+
+                    // Collections visible -> click target!
+                    SetState("opening_collection", "Opening \"" + colName + "\"…", true);
+                    if (colClicks < 5 && (DateTime.UtcNow - lastColClickAt).TotalSeconds >= 2.2)
+                    {
+                        lastColClickAt = DateTime.UtcNow;
+                        colClicks++;
+                        Dictionary<string, object> ccr = ExtResult(ExtCall(new Dictionary<string, object>
+                        {
+                            { "cmd", "tiktok_click_collection" },
+                            { "tabId", tabId },
+                            { "name", colName },
+                            { "href", colHref }
+                        }, 3500));
+                        AppLogger.Info("TikTok", "Click collection '" + colName + "' attempt " + colClicks + ": " + (ccr != null ? GetDictStr(ccr, "href") : "null"));
+                        if (ccr != null && GetDictBool(ccr, "clicked"))
+                        {
+                            sawTargetPage = true;
+                            string fh = GetDictStr(ccr, "href");
+                            if (!string.IsNullOrEmpty(fh)) UpsertCollectionHref(colName, fh);
+                        }
+                    }
+                }
+
+                SetState("ready", isCol ? "Open collection manually or tap Saved to retry" : "Saved opened • Tap Saved to retry");
+            }
+            catch (Exception ex)
+            {
+                AppLogger.Info("TikTok", "Saved auto-flow error: " + ex.Message);
+                SetState("error", "Error: " + ex.Message);
+            }
+        }
+
+        private static void RunScanCollectionsFlow()
+        {
+            int tempTabId = 0;
+            try
+            {
+                if (!EnsureChromeBridgeReady(-1, false)) return;
+
+                string cachedProfile = LoadCachedProfileHref();
+                string startUrl = !string.IsNullOrEmpty(cachedProfile)
+                    ? ("https://www.tiktok.com" + cachedProfile)
+                    : "https://www.tiktok.com/";
+
+                // Open a TEMPORARY INACTIVE tab so we NEVER disturb the currently playing reel/music!
+                Dictionary<string, object> opened = ExtResult(ExtCall(new Dictionary<string, object>
+                {
+                    { "cmd", "open" },
+                    { "newTab", true },
+                    { "active", false },
+                    { "url", startUrl }
+                }, 6000));
+
+                if (opened == null)
+                {
+                    lock (StateLock) { _collectionsStatus = "Could not open background scan tab"; }
+                    return;
+                }
+                tempTabId = GetDictInt(opened, "id");
+                AppLogger.Info("TikTok", "Scanning Saved collections in background tab=" + tempTabId);
+
+                DateTime deadline = DateTime.UtcNow.AddSeconds(45);
+                DateTime lastProfileClick = DateTime.MinValue;
+                DateTime lastFavClick = DateTime.MinValue;
+                DateTime lastSubClick = DateTime.MinValue;
+                DateTime colSubClickedAt = DateTime.MinValue;
+                int favClicks = 0;
+                int subClicks = 0;
+                List<Dictionary<string, object>> bestCols = new List<Dictionary<string, object>>();
+
+                while (DateTime.UtcNow < deadline)
+                {
+                    Thread.Sleep(1100);
+                    Dictionary<string, object> pr = ExtResult(ExtCall(new Dictionary<string, object>
+                    {
+                        { "cmd", "tiktok_probe_saved" },
+                        { "tabId", tempTabId }
+                    }, 5000));
+                    if (pr == null) continue;
+
+                    string url = GetDictStr(pr, "url");
+                    string path = GetDictStr(pr, "path");
+                    bool loggedIn = GetDictBool(pr, "loggedIn");
+                    bool loggedOut = GetDictBool(pr, "loggedOut");
+                    string profHref = GetDictStr(pr, "profileHref");
+                    bool favTabFound = GetDictBool(pr, "favTabFound");
+                    bool favSelected = GetDictBool(pr, "favSelected");
+                    bool colSubTabFound = GetDictBool(pr, "colSubTabFound");
+                    bool colSubSelected = GetDictBool(pr, "colSubSelected");
+                    int colCount = GetDictInt(pr, "collectionsCount");
+                    if (!string.IsNullOrEmpty(profHref)) SaveCachedProfileHref(profHref);
+
+                    if (loggedOut && !loggedIn)
+                    {
+                        lock (StateLock) { _collectionsStatus = "Sign in to TikTok on Chrome first"; }
+                        return;
+                    }
+
+                    if (colCount > 0 && pr.ContainsKey("collections"))
+                    {
+                        List<Dictionary<string, object>> parsed = ParseCollectionsArray(pr["collections"]);
+                        if (parsed.Count >= bestCols.Count) bestCols = parsed;
+                        if (parsed.Count > 0 && (DateTime.UtcNow - colSubClickedAt).TotalSeconds >= 2.2)
+                        {
+                            SaveCachedCollections(bestCols);
+                            lock (StateLock) { _collectionsStatus = bestCols.Count + " collections found"; }
+                            AppLogger.Info("TikTok", "Collections scan complete: " + bestCols.Count);
+                            return;
+                        }
+                        continue;
+                    }
+
+                    bool onProfile = path.StartsWith("/@") && !url.Contains("/video/") && !url.Contains("/collection/");
+                    if (!onProfile)
+                    {
+                        if ((DateTime.UtcNow - lastProfileClick).TotalSeconds >= 3.0)
+                        {
+                            lastProfileClick = DateTime.UtcNow;
+                            if (!string.IsNullOrEmpty(profHref))
+                                ExtCall(new Dictionary<string, object> { { "cmd", "open" }, { "tabId", tempTabId }, { "url", "https://www.tiktok.com" + profHref }, { "focus", false } }, 4000);
+                            else if (loggedIn)
+                                ExtCall(new Dictionary<string, object> { { "cmd", "tiktok_click_profile" }, { "tabId", tempTabId } }, 3500);
+                            else if (!string.IsNullOrEmpty(cachedProfile))
+                                ExtCall(new Dictionary<string, object> { { "cmd", "open" }, { "tabId", tempTabId }, { "url", "https://www.tiktok.com" + cachedProfile }, { "focus", false } }, 4000);
+                        }
+                        continue;
+                    }
+
+                    if (!favSelected && favTabFound && favClicks < 4 && (DateTime.UtcNow - lastFavClick).TotalSeconds >= 2.2)
+                    {
+                        lastFavClick = DateTime.UtcNow;
+                        favClicks++;
+                        ExtCall(new Dictionary<string, object> { { "cmd", "tiktok_click_favorites" }, { "tabId", tempTabId } }, 3500);
+                        continue;
+                    }
+
+                    if (colSubTabFound && !colSubSelected && subClicks < 4 && (DateTime.UtcNow - lastSubClick).TotalSeconds >= 2.2)
+                    {
+                        lastSubClick = DateTime.UtcNow;
+                        subClicks++;
+                        colSubClickedAt = DateTime.UtcNow;
+                        ExtCall(new Dictionary<string, object> { { "cmd", "tiktok_click_collections_subtab" }, { "tabId", tempTabId } }, 3500);
+                        continue;
+                    }
+
+                    if (colSubSelected && colSubClickedAt == DateTime.MinValue) colSubClickedAt = DateTime.UtcNow;
+                    if (colSubClickedAt != DateTime.MinValue && (DateTime.UtcNow - colSubClickedAt).TotalSeconds >= 9.0)
+                    {
+                        SaveCachedCollections(bestCols);
+                        lock (StateLock) { _collectionsStatus = bestCols.Count > 0 ? (bestCols.Count + " collections found") : "No collections found"; }
+                        return;
+                    }
+                }
+
+                if (bestCols.Count > 0)
+                {
+                    SaveCachedCollections(bestCols);
+                    lock (StateLock) { _collectionsStatus = bestCols.Count + " collections found"; }
+                }
+                else
+                {
+                    lock (StateLock) { _collectionsStatus = "No collections detected (retry after loading Saved)"; }
+                }
+            }
+            catch (Exception ex)
+            {
+                AppLogger.Info("TikTok", "Collections scan error: " + ex.Message);
+                lock (StateLock) { _collectionsStatus = "Scan error: " + ex.Message; }
+            }
+            finally
+            {
+                if (tempTabId > 0)
+                {
+                    try { ExtCall(new Dictionary<string, object> { { "cmd", "close" }, { "tabId", tempTabId } }, 3000); } catch { }
+                }
+                lock (StateLock) { _collectionsScanning = false; }
+            }
         }
 
         private static void RunAutoOpenLikedFlow(int gen, bool forceRestartToLiked)
@@ -935,6 +1735,11 @@ namespace PCControllerApp
 
         private static void ApplyReadyPolish(int tabId)
         {
+            ApplyReadyPolish(tabId, "Ready • Swipe or adjust volume");
+        }
+
+        private static void ApplyReadyPolish(int tabId, string readyMessage)
+        {
             Thread.Sleep(550);
             if (_miniCssEnabled)
             {
@@ -943,7 +1748,7 @@ namespace PCControllerApp
             ExtCall(new Dictionary<string, object> { { "cmd", "tiktok_modal_nav" }, { "tabId", tabId }, { "dir", "unmute_play" } }, 3000);
             lock (StateLock) { _videoMuted = false; }
             TriggerWindowPosition(_topmost);
-            SetState("ready", "Ready • Swipe or adjust volume", true);
+            SetState("ready", readyMessage, true);
         }
 
         private static Dictionary<string, object> NavigateVideo(bool next)

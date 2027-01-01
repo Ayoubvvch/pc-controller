@@ -97,10 +97,10 @@ jobs:
           dotnet tool install --global wix --version 4.0.5
           wix extension add --global WixToolset.Util.wixext/4.0.5
           Push-Location windows_app
-          & wix build -arch x64 -ext WixToolset.Util.wixext -d AppVersion=6.2.2 -o dist\PCController-v6.2.2.msi PCController.wxs
+          & wix build -arch x64 -ext WixToolset.Util.wixext -d AppVersion=6.3.0 -o dist\PCController-v6.3.0.msi PCController.wxs
           if ($LASTEXITCODE -ne 0) { Pop-Location; exit $LASTEXITCODE }
           Pop-Location
-          Get-Item "windows_app\dist\PCController-v6.2.2.msi" | Format-List Name, Length
+          Get-Item "windows_app\dist\PCController-v6.3.0.msi" | Format-List Name, Length
 
       - name: Build All-in-One Windows Setup Wizard (Inno Setup 6)
         shell: pwsh
@@ -111,7 +111,7 @@ jobs:
             $iscc = @("C:\Program Files (x86)\Inno Setup 6\ISCC.exe", "C:\Program Files\Inno Setup 6\ISCC.exe") | Where-Object { Test-Path $_ } | Select-Object -First 1
           }
           if (-not $iscc) { throw "ISCC.exe not found!" }
-          & $iscc "/DAppVersion=6.2.2" "windows_app\installer.iss"
+          & $iscc "/DAppVersion=6.3.0" "windows_app\installer.iss"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Get-Item "windows_app\dist\PCControllerSetup.exe" | Format-List Name, Length
 
@@ -126,10 +126,10 @@ jobs:
           Copy-Item "windows_app\PCController.exe" -Destination $portableStage -Force
           Copy-Item "windows_app\win11_share\*" -Destination $shareDst -Force
           $readmeLines = @(
-            "PC Controller Portable v6.2.2",
+            "PC Controller Portable v6.3.0",
             "==============================",
             "For highest SYSTEM privileges, Lock-Screen control, Boot-before-login & Phone Remote Unlock,",
-            "install PCController-v6.2.2.msi (recommended)."
+            "install PCController-v6.3.0.msi (recommended)."
           )
           Set-Content -Path (Join-Path $portableStage "README.txt") -Value $readmeLines -Encoding UTF8
           Compress-Archive -Path "$portableStage\*" -DestinationPath "PCController-Portable.zip" -Force
@@ -138,7 +138,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: PC-Controller-Windows-MSI
-          path: windows_app\dist\PCController-v6.2.2.msi
+          path: windows_app\dist\PCController-v6.3.0.msi
 
       - name: Upload Windows Setup Installer
         uses: actions/upload-artifact@v4
@@ -173,16 +173,16 @@ jobs:
         run: ./gradlew assembleDebug --stacktrace
 
       - name: Rename APK for Release
-        run: cp app/build/outputs/apk/debug/app-debug.apk PCRemote-v6.2.2.apk
+        run: cp app/build/outputs/apk/debug/app-debug.apk PCRemote-v6.3.0.apk
 
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
           name: PCRemote-APK
-          path: PCRemote-v6.2.2.apk
+          path: PCRemote-v6.3.0.apk
 
   release:
-    name: Publish GitHub Release v6.2.2
+    name: Publish GitHub Release v6.3.0
     needs: [ build-windows, build-android ]
     runs-on: ubuntu-latest
     if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master'
@@ -213,28 +213,29 @@ jobs:
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v6.2.2
-          name: "PC Controller v6.2.2 — Practical Non-Fullscreen TikTok Remote"
+          tag_name: v6.3.0
+          name: "PC Controller v6.3.0 — TikTok Saved & Collections Picker"
           body: |
-            ### 🎵 PC Controller v6.2.2 — Practical Multitasking TikTok Remote
+            ### 🔖 PC Controller v6.3.0 — TikTok Saved & Collections (Auto-Play Latest)
 
-            * **Removed Fullscreen / Immersive Sticky Mode in `TikTokRemoteDialog`:**
-              * Android status bar & navigation bar (Home / Back / Recents) remain **visible and dark-themed (`#05070D`)** with proper system-bar insets (`fitsSystemWindows="true"`), so you can jump out of the app while music/reels keep playing on PC, return, swipe, and jump right back out.
-              * Removed `FLAG_KEEP_SCREEN_ON` so the screen doesn't stay forced on when listening passively.
-            * **Smart Reopen (Zero Playback Interruption):**
-              * Opening the TikTok remote checks `GET /api/tiktok/status` first: if TikTok is already running on PC, it attaches immediately and syncs volume/pin/mini state without restarting or resetting the active video/mini view.
-              * Launches `Profile → Liked → Latest` automatically only when TikTok isn't already running.
-            * Kept existing `X` (closes phone remote only) and dedicated `✕ PC` (closes TikTok popup on PC) unchanged.
+            * **Saved & Collections Support (Windows + Chrome Bridge + Android):**
+              * Added **`🔖 Saved ▾`** picker right beside **`❤️ Liked`** in the TikTok Remote (clean 2-row dock, zero crowding on narrow phones).
+              * Choose **`All Saved (Latest)`** OR any of your **TikTok Collections** — automatically opens that collection and clicks its **latest (first) video**, then controls Next/Prev/Play/Pause/Volume identically to Liked.
+              * **Direct URL Caching:** Once a collection's `/@username/collection/...` URL is discovered, it's cached in `tiktok_collections.json` on PC so future opens jump **straight** to that collection in 1 hop.
+              * **Zero-Interruption Background Scan:** `Refresh collections` scans your Saved → Collections in a temporary **inactive** Chrome tab and closes it automatically — never pauses or interrupts your currently playing music/reel!
+              * Auto-scans automatically if the collection list is empty when opening the picker.
+            * New API endpoint: `GET /api/tiktok/collections` and extended `POST /api/tiktok/action` (`saved`, `collection`, `collections_refresh`).
+            * Chrome extension `background.js` updated to `v1.2.0` (copy tracked at `windows_app/ares_bridge_background.js`).
 
             #### 📦 Downloads
-            1. **`PCController-v6.2.2.msi`** — Recommended Enterprise Installer (`SYSTEM` Service + Remote Unlock Credential Provider).
+            1. **`PCController-v6.3.0.msi`** — Recommended Enterprise Installer (`SYSTEM` Service + Remote Unlock Credential Provider).
             2. **`PCControllerSetup.exe`** — Standard user-mode Inno Setup Installer.
             3. **`PCController-Portable.zip`** — Portable bundle.
-            4. **`PCRemote-v6.2.2.apk`** — Android app (`versionCode 70`).
+            4. **`PCRemote-v6.3.0.apk`** — Android app (`versionCode 71`).
           files: |
-            PCController-v6.2.2.msi
+            PCController-v6.3.0.msi
             PCControllerSetup.exe
             PCController-Portable.zip
-            PCRemote-v6.2.2.apk
+            PCRemote-v6.3.0.apk
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
