@@ -97,10 +97,10 @@ jobs:
           dotnet tool install --global wix --version 4.0.5
           wix extension add --global WixToolset.Util.wixext/4.0.5
           Push-Location windows_app
-          & wix build -arch x64 -ext WixToolset.Util.wixext -d AppVersion=6.0.1 -o dist\PCController-v6.0.1.msi PCController.wxs
+          & wix build -arch x64 -ext WixToolset.Util.wixext -d AppVersion=6.1.0 -o dist\PCController-v6.1.0.msi PCController.wxs
           if ($LASTEXITCODE -ne 0) { Pop-Location; exit $LASTEXITCODE }
           Pop-Location
-          Get-Item "windows_app\dist\PCController-v6.0.1.msi" | Format-List Name, Length
+          Get-Item "windows_app\dist\PCController-v6.1.0.msi" | Format-List Name, Length
 
       - name: Build All-in-One Windows Setup Wizard (Inno Setup 6)
         shell: pwsh
@@ -111,7 +111,7 @@ jobs:
             $iscc = @("C:\Program Files (x86)\Inno Setup 6\ISCC.exe", "C:\Program Files\Inno Setup 6\ISCC.exe") | Where-Object { Test-Path $_ } | Select-Object -First 1
           }
           if (-not $iscc) { throw "ISCC.exe not found!" }
-          & $iscc "/DAppVersion=6.0.1" "windows_app\installer.iss"
+          & $iscc "/DAppVersion=6.1.0" "windows_app\installer.iss"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Get-Item "windows_app\dist\PCControllerSetup.exe" | Format-List Name, Length
 
@@ -126,10 +126,10 @@ jobs:
           Copy-Item "windows_app\PCController.exe" -Destination $portableStage -Force
           Copy-Item "windows_app\win11_share\*" -Destination $shareDst -Force
           $readmeLines = @(
-            "PC Controller Portable v6.0.1",
+            "PC Controller Portable v6.1.0",
             "==============================",
             "For highest SYSTEM privileges, Lock-Screen control, Boot-before-login & Phone Remote Unlock,",
-            "install PCController-v6.0.1.msi (recommended)."
+            "install PCController-v6.1.0.msi (recommended)."
           )
           Set-Content -Path (Join-Path $portableStage "README.txt") -Value $readmeLines -Encoding UTF8
           Compress-Archive -Path "$portableStage\*" -DestinationPath "PCController-Portable.zip" -Force
@@ -138,7 +138,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: PC-Controller-Windows-MSI
-          path: windows_app\dist\PCController-v6.0.1.msi
+          path: windows_app\dist\PCController-v6.1.0.msi
 
       - name: Upload Windows Setup Installer
         uses: actions/upload-artifact@v4
@@ -173,16 +173,16 @@ jobs:
         run: ./gradlew assembleDebug --stacktrace
 
       - name: Rename APK for Release
-        run: cp app/build/outputs/apk/debug/app-debug.apk PCRemote-v6.0.1.apk
+        run: cp app/build/outputs/apk/debug/app-debug.apk PCRemote-v6.1.0.apk
 
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
           name: PCRemote-APK
-          path: PCRemote-v6.0.1.apk
+          path: PCRemote-v6.1.0.apk
 
   release:
-    name: Publish GitHub Release v6.0.1
+    name: Publish GitHub Release v6.1.0
     needs: [ build-windows, build-android ]
     runs-on: ubuntu-latest
     if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master'
@@ -213,33 +213,32 @@ jobs:
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v6.0.1
-          name: "PC Controller v6.0.1 — Fix MSI Auto-Updater, PC→Phone Outbox & Clipboard Sync"
+          tag_name: v6.1.0
+          name: "PC Controller v6.1.0 — True Live MJPEG Video Screen & Release-to-Click Aim"
           body: |
-            ### 🛠️ PC Controller v6.0.1 — Critical Service-Mode Fixes
+            ### 🎥 PC Controller v6.1.0 — Live Video Stream & Precision Click-on-Release
 
-            * **Fixed PC Update Loop & Added Native MSI Auto-Updater:**
-              * `UpdateManager` now detects `PCController-v*.msi` releases and detects Service Mode (`IsInstalledViaMsi()`).
-              * Stopped the 30-second kill/relaunch loop caused by `PortableZip` trying to overwrite `C:\Program Files\PC Controller\` without elevation.
-              * Added elevated `SYSTEM` service MSI self-updater (`install_msi_update`) with strict GitHub URL, size, and OLE/MSI magic header (`D0 CF 11 E0`) verification.
-              * Fixed `PCController.wxs` so MSI upgrades **preserve `DisableCredentialProvider`** (Remote Unlock stays ON across upgrades!).
-            * **Fixed PC → Phone File Sending (`OutboxManager` IPC Bridge):**
-              * In Service Mode (`AgentMode`), `OutboxManager.EnqueuePaths()` now forwards all files/folders (Drag & Drop, Tray, Dashboard, Right-Click Send To, Windows 11 Share, `--send`) over IPC to `PCControllerService` (Session 0 `SYSTEM`) where TCP `5050` and Bluetooth RFCOMM actually run.
-              * Fixed `PCControllerSvcIpc` pipe ACL (`InteractiveSid`) so the Session 1 interactive agent can communicate with `PCControllerService`, while keeping privileged `unlock_*` commands strictly gated to `SYSTEM` / elevated `Administrators`.
-            * **Fixed PC → Phone Clipboard Sync in Service Mode:**
-              * Added `clipboard_update` IPC bridge so Session 1 clipboard changes sync reliably into `PCControllerService` and `Win+V` history.
-            * **Agent Log Fallback:**
-              * Added `%LOCALAPPDATA%\PCController\agent.log` fallback when unelevated Session 1 agent cannot write to `ProgramData`.
+            * **True Real-Time Live Screen Video (`MJPEG` Streaming):**
+              * Added `GET /api/screen/stream` (`multipart/x-mixed-replace; boundary=frame`) with low-latency frame pacing, fast server-side scaling (`max_w`), reusable GDI+ buffers, and cached JPEG codecs.
+              * **Smart Static-Frame Skipping:** Samples 504 screen pixels + cursor position before JPEG encoding — uses near-0% CPU/bandwidth when idle (with 600ms heartbeat) and jumps instantaneously to **12–24 FPS** whenever anything moves.
+              * **Zero-Disk-I/O Service Mode Streaming:** Added persistent `--screen-stream-pipe` desktop capture helper spawned by `PCControllerService` (`SYSTEM` Session 0) over a `SYSTEM`/Admin-only named pipe, seamlessly restarting across lock/unlock desktop switches (`WinSta0\Default` ↔ `WinSta0\Winlogon`).
+              * **Android Video Player:** Dedicated zero-timeout OkHttp stream client, latest-frame UI coalescing (zero lag backlog), live FPS counter, **Smooth / HD / Full** quality presets, automatic Bluetooth throttling, **● LIVE / ⏸ PAUSED** toggle, instant clicks (`refresh=false` while streaming), and automatic snapshot fallback for older PC servers (`HTTP 404`).
+            * **Precision Click-on-Release Aiming (Live Screen & Direct Tap):**
+              * Fixed `Direct Tap` to **aim while holding** with the 2.6× precision Magnifier Loupe and fire the click **only when lifting your finger (`ACTION_UP`)** — removed the old `<300ms / <24dp` tap restriction.
+              * Added thumb **roll-off jitter stabilization** on release so lifting never drifts off the target pixel.
+              * Placing a 2nd finger naturally **cancels** the click (pinch-to-zoom / two-finger pan).
+              * Added emerald click-flash ripple animation, accurate physical-pixel coordinate readout (even when video is downscaled), and persisted `Direct Tap` / `Live` / `Quality` preferences.
+            * **High-DPI Input Accuracy:** Added `SetProcessDPIAware()` in `--session-input` so Service Mode clicks hit exact physical pixels.
 
             #### 📦 Downloads
-            1. **`PCController-v6.0.1.msi`** — Recommended Enterprise Installer (`SYSTEM` Service + Remote Unlock Credential Provider).
+            1. **`PCController-v6.1.0.msi`** — Recommended Enterprise Installer (`SYSTEM` Service + Remote Unlock Credential Provider).
             2. **`PCControllerSetup.exe`** — Standard user-mode Inno Setup Installer.
             3. **`PCController-Portable.zip`** — Portable bundle.
-            4. **`PCRemote-v6.0.1.apk`** — Android app (`versionCode 65`).
+            4. **`PCRemote-v6.1.0.apk`** — Android app (`versionCode 66`).
           files: |
-            PCController-v6.0.1.msi
+            PCController-v6.1.0.msi
             PCControllerSetup.exe
             PCController-Portable.zip
-            PCRemote-v6.0.1.apk
+            PCRemote-v6.1.0.apk
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

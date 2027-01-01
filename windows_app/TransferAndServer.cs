@@ -1583,6 +1583,12 @@ namespace PCControllerApp
 
                         bool closeConn = headers.ContainsKey("Connection") && headers["Connection"].Equals("close", StringComparison.OrdinalIgnoreCase);
 
+                        if (method == "GET" && pathOnly == "/api/screen/stream")
+                        {
+                            if (!CheckAuth(headers, queryStr)) { SendUnauthorized(ns); break; }
+                            ServeScreenStream(ns, ParseQuery(queryStr));
+                            break;
+                        }
                         if (method == "POST" && (pathOnly == "/upload" || pathOnly == "/api/upload"))
                         {
                             if (!CheckAuth(headers, queryStr)) { SendUnauthorized(ns); break; }
@@ -1906,7 +1912,8 @@ namespace PCControllerApp
                 {
                     string sc = q.ContainsKey("screen") ? q["screen"] : "all";
                     int qual = 70; if (q.ContainsKey("q")) int.TryParse(q["q"], out qual);
-                    ServeScreenFrame(ns, sc, qual);
+                    int maxW = 0; if (q.ContainsKey("max_w")) int.TryParse(q["max_w"], out maxW);
+                    ServeScreenFrame(ns, sc, qual, maxW);
                 }
                 else if (path.StartsWith("/screenshot/"))
                 {
@@ -2297,10 +2304,17 @@ namespace PCControllerApp
             }
         }
 
+        private static int _activeStreamGen = 0;
+
         private static void ServeScreenFrame(Stream ns, string screenTarget, int quality)
         {
+            ServeScreenFrame(ns, screenTarget, quality, 0);
+        }
+
+        private static void ServeScreenFrame(Stream ns, string screenTarget, int quality, int maxWidth)
+        {
             int[] bounds, cursor;
-            byte[] jpg = ScreenCaptureEngine.CaptureJpegBytes(screenTarget, quality, out bounds, out cursor);
+            byte[] jpg = ScreenCaptureEngine.CaptureJpegBytes(screenTarget, quality, maxWidth, out bounds, out cursor);
             if (jpg == null) { SendJson(ns, 500, MakeStatus("error", "Capture failed"), new JavaScriptSerializer()); return; }
             Dictionary<string, string> extra = new Dictionary<string, string>();
             extra["Cache-Control"] = "no-cache";
@@ -2308,6 +2322,103 @@ namespace PCControllerApp
             if (bounds != null && bounds.Length == 4) extra["X-Screen-Bounds"] = string.Format("{0},{1},{2},{3}", bounds[0], bounds[1], bounds[2], bounds[3]);
             if (cursor != null && cursor.Length == 2) extra["X-Cursor-Pos"] = string.Format("{0},{1}", cursor[0], cursor[1]);
             SendResponseBytes(ns, 200, "image/jpeg", jpg, extra);
+        }
+
+        private static void ServeScreenStream(Stream ns, Dictionary<string, string> q)
+        {
+            string screenTarget = q.ContainsKey("screen") ? q["screen"] : "all";
+            int qual = 60; if (q.ContainsKey("q")) int.TryParse(q["q"], out qual);
+            qual = Math.Max(25, Math.Min(88, qual));
+            int fps = 18; if (q.ContainsKey("fps")) int.TryParse(q["fps"], out fps);
+            fps = Math.Max(1, Math.Min(30, fps));
+            int maxW = 1280; if (q.ContainsKey("max_w")) int.TryParse(q["max_w"], out maxW);
+            if (maxW < 0) maxW = 0;
+            if (maxW > 3840) maxW = 3840;
+
+            int myGen = Interlocked.Increment(ref _activeStreamGen);
+            byte[] crlf = Encoding.ASCII.GetBytes("\r\n");
+
+            try
+            {
+                string hdr =
+                    "HTTP/1.1 200 OK\r\n" +
+                    "Access-Control-Allow-Origin: *\r\n" +
+                    "Content-Type: multipart/x-mixed-replace; boundary=frame\r\n" +
+                    "Cache-Control: no-store, no-cache, must-revalidate\r\n" +
+                    "Pragma: no-cache\r\n" +
+                    "X-Accel-Buffering: no\r\n" +
+                    "Connection: close\r\n\r\n";
+                byte[] hb = Encoding.ASCII.GetBytes(hdr);
+                ns.Write(hb, 0, hb.Length);
+                ns.Flush();
+            }
+            catch
+            {
+                return;
+            }
+
+            Func<bool> shouldContinue = delegate
+            {
+                return _running && Thread.VolatileRead(ref _activeStreamGen) == myGen;
+            };
+
+            Func<int[], int[], byte[], int, bool> writeFrame = delegate(int[] bounds, int[] cursor, byte[] jpgBuf, int jpgLen)
+            {
+                if (!shouldContinue()) return false;
+                try
+                {
+                    StringBuilder part = new StringBuilder(160);
+                    part.Append("--frame\r\n");
+                    part.Append("Content-Type: image/jpeg\r\n");
+                    part.Append("Content-Length: ").Append(jpgLen).Append("\r\n");
+                    if (bounds != null && bounds.Length == 4)
+                        part.AppendFormat("X-Screen-Bounds: {0},{1},{2},{3}\r\n", bounds[0], bounds[1], bounds[2], bounds[3]);
+                    if (cursor != null && cursor.Length == 2)
+                        part.AppendFormat("X-Cursor-Pos: {0},{1}\r\n", cursor[0], cursor[1]);
+                    part.Append("\r\n");
+                    byte[] pb = Encoding.ASCII.GetBytes(part.ToString());
+                    ns.Write(pb, 0, pb.Length);
+                    ns.Write(jpgBuf, 0, jpgLen);
+                    ns.Write(crlf, 0, crlf.Length);
+                    ns.Flush();
+                    return true;
+                }
+                catch
+                {
+                    return false;
+                }
+            };
+
+#if SERVICE_HOST
+            if (MachinePaths.IsRunningAsSystem())
+            {
+                WinlogonHelper.StreamDesktopMjpeg(screenTarget, qual, fps, maxW, shouldContinue, writeFrame);
+                return;
+            }
+#endif
+            int targetIntervalMs = Math.Max(33, 1000 / fps);
+            Stopwatch sw = Stopwatch.StartNew();
+            long lastSentMs = -10000;
+            using (ScreenCaptureEngine.CaptureSession session = new ScreenCaptureEngine.CaptureSession())
+            {
+                while (shouldContinue())
+                {
+                    long frameStartMs = sw.ElapsedMilliseconds;
+                    bool forceSend = (frameStartMs - lastSentMs) >= 600;
+                    int[] bounds, cursor;
+                    byte[] jpgBuf;
+                    int jpgLen;
+                    bool gotFrame = session.CaptureFrame(screenTarget, qual, maxW, !forceSend, out bounds, out cursor, out jpgBuf, out jpgLen);
+                    if (gotFrame && jpgBuf != null && jpgLen > 0)
+                    {
+                        if (!writeFrame(bounds, cursor, jpgBuf, jpgLen)) break;
+                        lastSentMs = sw.ElapsedMilliseconds;
+                    }
+                    long elapsedMs = sw.ElapsedMilliseconds - frameStartMs;
+                    int sleepMs = gotFrame ? (int)(targetIntervalMs - elapsedMs) : Math.Min(25, targetIntervalMs);
+                    if (sleepMs > 0) Thread.Sleep(sleepMs);
+                }
+            }
         }
 
         private static void ServeFileDownload(Stream ns, Dictionary<string, string> headers, Dictionary<string, string> q)

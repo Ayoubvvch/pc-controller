@@ -45,10 +45,28 @@
                 android:id="@+id/tvScreenCoords"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:text="Drag to aim with zoom loupe • Tap Click"
+                android:ellipsize="end"
+                android:maxLines="1"
+                android:text="Hold &amp; drag to aim • Release to click"
                 android:textColor="@color/accent"
                 android:textSize="11sp" />
         </LinearLayout>
+
+        <TextView
+            android:id="@+id/btnScreenLiveToggle"
+            android:layout_width="wrap_content"
+            android:layout_height="32dp"
+            android:layout_marginEnd="6dp"
+            android:background="@drawable/bg_chip_small"
+            android:clickable="true"
+            android:focusable="true"
+            android:gravity="center"
+            android:paddingStart="9dp"
+            android:paddingEnd="9dp"
+            android:text="● LIVE"
+            android:textColor="@color/accent_emerald"
+            android:textSize="11sp"
+            android:textStyle="bold" />
 
         <TextView
             android:id="@+id/btnScreenResetZoom"
@@ -66,19 +84,15 @@
 
         <TextView
             android:id="@+id/btnScreenRefreshNow"
-            android:layout_width="wrap_content"
-            android:layout_height="34dp"
+            android:layout_width="34dp"
+            android:layout_height="32dp"
             android:background="@drawable/bg_chip_accent"
             android:clickable="true"
             android:focusable="true"
             android:gravity="center"
-            android:paddingStart="12dp"
-            android:paddingTop="4dp"
-            android:paddingEnd="12dp"
-            android:paddingBottom="4dp"
-            android:text="🔄 Refresh"
+            android:text="🔄"
             android:textColor="@color/accent"
-            android:textSize="12sp"
+            android:textSize="13sp"
             android:textStyle="bold" />
     </LinearLayout>
 
@@ -135,6 +149,19 @@
                 android:text="2️⃣ Mon 2"
                 android:textColor="@color/text_secondary"
                 android:textSize="11.5sp" />
+
+            <TextView
+                android:id="@+id/chipStreamQuality"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginEnd="6dp"
+                android:background="@drawable/bg_chip_small"
+                android:clickable="true"
+                android:focusable="true"
+                android:text="🎬 HD"
+                android:textColor="@color/accent"
+                android:textSize="11.5sp"
+                android:textStyle="bold" />
 
             <TextView
                 android:id="@+id/chipToggleAutoRefresh"

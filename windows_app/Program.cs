@@ -186,6 +186,7 @@ namespace PCControllerApp
                 {
                     try
                     {
+                        try { SetProcessDPIAware(); } catch { }
                         string raw = Encoding.UTF8.GetString(Convert.FromBase64String(args[1]));
                         if (raw.StartsWith("T|")) InputEngine.SendUnicodeText(raw.Substring(2));
                         else if (raw.StartsWith("S|")) InputEngine.SendShortcut(raw.Substring(2));
@@ -218,6 +219,21 @@ namespace PCControllerApp
                                 }
                             }
                         }
+                    }
+                    catch { }
+                    return;
+                }
+                if (args.Length >= 6 && string.Equals(args[0], "--screen-stream-pipe", StringComparison.OrdinalIgnoreCase))
+                {
+                    try
+                    {
+                        try { SetProcessDPIAware(); } catch { }
+                        string pipeName = args[1];
+                        string target = args[2];
+                        int qual = 60; int.TryParse(args[3], out qual);
+                        int fps = 18; int.TryParse(args[4], out fps);
+                        int maxW = 1280; int.TryParse(args[5], out maxW);
+                        ScreenCaptureEngine.RunPipeStreamLoop(pipeName, target, qual, fps, maxW);
                     }
                     catch { }
                     return;

@@ -2,8 +2,10 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
+using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
 using System.IO;
+using System.IO.Pipes;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
@@ -378,6 +380,32 @@ namespace PCControllerApp
 
         private static readonly Dictionary<string, int[]> LastBounds = new Dictionary<string, int[]>();
         private static readonly object BoundsLock = new object();
+        private static ImageCodecInfo _cachedJpegCodec = null;
+        private static bool _jpegCodecLookedUp = false;
+
+        private const int PIPE_MAGIC_MJPG = 0x4D4A5047;
+
+        public static ImageCodecInfo GetJpegCodec()
+        {
+            if (!_jpegCodecLookedUp)
+            {
+                _jpegCodecLookedUp = true;
+                try
+                {
+                    ImageCodecInfo[] encoders = ImageCodecInfo.GetImageEncoders();
+                    for (int i = 0; i < encoders.Length; i++)
+                    {
+                        if (encoders[i].MimeType == "image/jpeg")
+                        {
+                            _cachedJpegCodec = encoders[i];
+                            break;
+                        }
+                    }
+                }
+                catch { }
+            }
+            return _cachedJpegCodec;
+        }
 
         public static int[] GetCachedOrVirtualBounds(string target)
         {
@@ -388,6 +416,15 @@ namespace PCControllerApp
             }
             Rectangle r = GetBounds(target);
             return new int[] { r.Left, r.Top, r.Width, r.Height };
+        }
+
+        public static void UpdateCachedBounds(string target, int[] bounds)
+        {
+            if (bounds == null || bounds.Length != 4) return;
+            lock (BoundsLock)
+            {
+                LastBounds[target ?? "all"] = bounds;
+            }
         }
 
         private static Rectangle GetBounds(string target)
@@ -403,7 +440,291 @@ namespace PCControllerApp
             return SystemInformation.VirtualScreen;
         }
 
+        public sealed class CaptureSession : IDisposable
+        {
+            private Bitmap _rawBmp;
+            private Graphics _rawG;
+            private Bitmap _scaledBmp;
+            private Graphics _scaledG;
+            private MemoryStream _ms = new MemoryStream(131072);
+            private EncoderParameters _encParams;
+            private long _lastQuality = -1;
+            private ulong _lastSig = 0;
+            private int _lastCurX = int.MinValue;
+            private int _lastCurY = int.MinValue;
+            private bool _hasLastFrame = false;
+            private IntPtr _hInput = IntPtr.Zero;
+            private IntPtr _hPrevDesktop = IntPtr.Zero;
+            private long _lastDesktopAttachTick = 0;
+
+            public void AttachDesktopIfNeeded(bool force)
+            {
+                long now = Environment.TickCount;
+                if (!force && _hInput != IntPtr.Zero && unchecked(now - _lastDesktopAttachTick) < 1200) return;
+                _lastDesktopAttachTick = now;
+                DetachDesktop();
+                try
+                {
+                    _hPrevDesktop = GetThreadDesktop(GetCurrentThreadId());
+                    _hInput = OpenInputDesktop(0, false, 0x01FF);
+                    if (_hInput != IntPtr.Zero) SetThreadDesktop(_hInput);
+                }
+                catch { }
+            }
+
+            private void DetachDesktop()
+            {
+                if (_hPrevDesktop != IntPtr.Zero)
+                {
+                    try { SetThreadDesktop(_hPrevDesktop); } catch { }
+                    _hPrevDesktop = IntPtr.Zero;
+                }
+                if (_hInput != IntPtr.Zero)
+                {
+                    try { CloseDesktop(_hInput); } catch { }
+                    _hInput = IntPtr.Zero;
+                }
+            }
+
+            public bool CaptureFrame(
+                string screenTarget,
+                int quality,
+                int maxWidth,
+                bool skipIfUnchanged,
+                out int[] bounds,
+                out int[] cursor,
+                out byte[] jpegBuffer,
+                out int jpegLength)
+            {
+                bounds = null;
+                cursor = null;
+                jpegBuffer = null;
+                jpegLength = 0;
+
+                AttachDesktopIfNeeded(false);
+
+                Rectangle r = GetBounds(screenTarget);
+                if (r.Width < 16 || r.Height < 16) return false;
+
+                bounds = new int[] { r.Left, r.Top, r.Width, r.Height };
+                UpdateCachedBounds(screenTarget, bounds);
+
+                Point cur = Cursor.Position;
+                cursor = new int[] { cur.X, cur.Y };
+
+                if (_rawBmp == null || _rawBmp.Width != r.Width || _rawBmp.Height != r.Height)
+                {
+                    DisposeBitmaps();
+                    _rawBmp = new Bitmap(r.Width, r.Height, PixelFormat.Format32bppPArgb);
+                    _rawG = Graphics.FromImage(_rawBmp);
+                    _rawG.CompositingMode = CompositingMode.SourceCopy;
+                    _hasLastFrame = false;
+                }
+
+                try
+                {
+                    _rawG.CopyFromScreen(r.Location, Point.Empty, r.Size, CopyPixelOperation.SourceCopy);
+                }
+                catch
+                {
+                    AttachDesktopIfNeeded(true);
+                    try
+                    {
+                        _rawG.CopyFromScreen(r.Location, Point.Empty, r.Size, CopyPixelOperation.SourceCopy);
+                    }
+                    catch
+                    {
+                        return false;
+                    }
+                }
+
+                if (skipIfUnchanged && _hasLastFrame)
+                {
+                    ulong sig = ComputeQuickSignature(_rawBmp);
+                    if (sig == _lastSig && cur.X == _lastCurX && cur.Y == _lastCurY)
+                    {
+                        return false; // unchanged
+                    }
+                    _lastSig = sig;
+                }
+                else
+                {
+                    _lastSig = ComputeQuickSignature(_rawBmp);
+                }
+
+                _lastCurX = cur.X;
+                _lastCurY = cur.Y;
+                _hasLastFrame = true;
+
+                Bitmap encodeBmp = _rawBmp;
+                if (maxWidth > 0 && r.Width > maxWidth)
+                {
+                    int outW = maxWidth;
+                    int outH = Math.Max(16, (int)Math.Round((double)r.Height * maxWidth / r.Width));
+                    if (_scaledBmp == null || _scaledBmp.Width != outW || _scaledBmp.Height != outH)
+                    {
+                        if (_scaledG != null) { _scaledG.Dispose(); _scaledG = null; }
+                        if (_scaledBmp != null) { _scaledBmp.Dispose(); _scaledBmp = null; }
+                        _scaledBmp = new Bitmap(outW, outH, PixelFormat.Format24bppRgb);
+                        _scaledG = Graphics.FromImage(_scaledBmp);
+                        _scaledG.CompositingMode = CompositingMode.SourceCopy;
+                        _scaledG.CompositingQuality = CompositingQuality.HighSpeed;
+                        _scaledG.InterpolationMode = InterpolationMode.Bilinear;
+                        _scaledG.PixelOffsetMode = PixelOffsetMode.HighSpeed;
+                        _scaledG.SmoothingMode = SmoothingMode.None;
+                    }
+                    _scaledG.DrawImage(_rawBmp, 0, 0, outW, outH);
+                    encodeBmp = _scaledBmp;
+                }
+
+                long q = Math.Max(25L, Math.Min(95L, quality));
+                if (_encParams == null || _lastQuality != q)
+                {
+                    if (_encParams != null) _encParams.Dispose();
+                    _encParams = new EncoderParameters(1);
+                    _encParams.Param[0] = new EncoderParameter(System.Drawing.Imaging.Encoder.Quality, q);
+                    _lastQuality = q;
+                }
+
+                _ms.SetLength(0);
+                _ms.Position = 0;
+                ImageCodecInfo codec = GetJpegCodec();
+                if (codec != null)
+                {
+                    encodeBmp.Save(_ms, codec, _encParams);
+                }
+                else
+                {
+                    encodeBmp.Save(_ms, ImageFormat.Jpeg);
+                }
+
+                jpegBuffer = _ms.GetBuffer();
+                jpegLength = (int)_ms.Length;
+                return jpegLength > 0;
+            }
+
+            private static ulong ComputeQuickSignature(Bitmap bmp)
+            {
+                ulong hash = 14695981039346656037UL;
+                BitmapData data = null;
+                try
+                {
+                    Rectangle rect = new Rectangle(0, 0, bmp.Width, bmp.Height);
+                    data = bmp.LockBits(rect, ImageLockMode.ReadOnly, PixelFormat.Format32bppPArgb);
+                    int stride = data.Stride;
+                    int rows = 18;
+                    int cols = 28;
+                    int rowStep = Math.Max(1, bmp.Height / rows);
+                    int colStep = Math.Max(1, bmp.Width / cols);
+                    IntPtr scan0 = data.Scan0;
+                    for (int y = rowStep / 2; y < bmp.Height; y += rowStep)
+                    {
+                        int rowOffset = y * stride;
+                        for (int x = colStep / 2; x < bmp.Width; x += colStep)
+                        {
+                            int px = Marshal.ReadInt32(scan0, rowOffset + x * 4);
+                            hash ^= (ulong)(uint)px;
+                            hash *= 1099511628211UL;
+                        }
+                    }
+                }
+                catch { }
+                finally
+                {
+                    if (data != null) try { bmp.UnlockBits(data); } catch { }
+                }
+                return hash;
+            }
+
+            private void DisposeBitmaps()
+            {
+                if (_scaledG != null) { try { _scaledG.Dispose(); } catch { } _scaledG = null; }
+                if (_scaledBmp != null) { try { _scaledBmp.Dispose(); } catch { } _scaledBmp = null; }
+                if (_rawG != null) { try { _rawG.Dispose(); } catch { } _rawG = null; }
+                if (_rawBmp != null) { try { _rawBmp.Dispose(); } catch { } _rawBmp = null; }
+            }
+
+            public void Dispose()
+            {
+                DisposeBitmaps();
+                if (_encParams != null) { try { _encParams.Dispose(); } catch { } _encParams = null; }
+                if (_ms != null) { try { _ms.Dispose(); } catch { } _ms = null; }
+                DetachDesktop();
+            }
+        }
+
+        public static void RunPipeStreamLoop(string pipeName, string screenTarget, int quality, int fps, int maxWidth)
+        {
+            if (string.IsNullOrEmpty(pipeName)) return;
+            fps = Math.Max(1, Math.Min(30, fps));
+            quality = Math.Max(25, Math.Min(88, quality));
+            int targetIntervalMs = Math.Max(33, 1000 / fps);
+
+            NamedPipeClientStream pipe = null;
+            try
+            {
+                pipe = new NamedPipeClientStream(".", pipeName, PipeDirection.Out, PipeOptions.None);
+                pipe.Connect(4000);
+
+                byte[] hdr = new byte[32];
+                Stopwatch sw = Stopwatch.StartNew();
+                long lastSentMs = -10000;
+
+                using (CaptureSession session = new CaptureSession())
+                {
+                    while (pipe.IsConnected)
+                    {
+                        long frameStartMs = sw.ElapsedMilliseconds;
+                        bool forceSend = (frameStartMs - lastSentMs) >= 600;
+                        int[] bounds, cursor;
+                        byte[] jpgBuf;
+                        int jpgLen;
+
+                        bool gotFrame = session.CaptureFrame(screenTarget, quality, maxWidth, !forceSend, out bounds, out cursor, out jpgBuf, out jpgLen);
+                        if (gotFrame && jpgBuf != null && jpgLen > 0)
+                        {
+                            WriteInt32LE(hdr, 0, PIPE_MAGIC_MJPG);
+                            WriteInt32LE(hdr, 4, bounds[0]);
+                            WriteInt32LE(hdr, 8, bounds[1]);
+                            WriteInt32LE(hdr, 12, bounds[2]);
+                            WriteInt32LE(hdr, 16, bounds[3]);
+                            WriteInt32LE(hdr, 20, cursor[0]);
+                            WriteInt32LE(hdr, 24, cursor[1]);
+                            WriteInt32LE(hdr, 28, jpgLen);
+
+                            pipe.Write(hdr, 0, 32);
+                            pipe.Write(jpgBuf, 0, jpgLen);
+                            pipe.Flush();
+                            lastSentMs = sw.ElapsedMilliseconds;
+                        }
+
+                        long elapsedMs = sw.ElapsedMilliseconds - frameStartMs;
+                        int sleepMs = gotFrame ? (int)(targetIntervalMs - elapsedMs) : Math.Min(25, targetIntervalMs);
+                        if (sleepMs > 0) Thread.Sleep(sleepMs);
+                    }
+                }
+            }
+            catch { }
+            finally
+            {
+                if (pipe != null) try { pipe.Dispose(); } catch { }
+            }
+        }
+
+        private static void WriteInt32LE(byte[] buf, int offset, int val)
+        {
+            buf[offset] = (byte)(val & 0xFF);
+            buf[offset + 1] = (byte)((val >> 8) & 0xFF);
+            buf[offset + 2] = (byte)((val >> 16) & 0xFF);
+            buf[offset + 3] = (byte)((val >> 24) & 0xFF);
+        }
+
         public static byte[] CaptureJpegBytes(string screenTarget, int quality, out int[] bounds, out int[] cursor)
+        {
+            return CaptureJpegBytes(screenTarget, quality, 0, out bounds, out cursor);
+        }
+
+        public static byte[] CaptureJpegBytes(string screenTarget, int quality, int maxWidth, out int[] bounds, out int[] cursor)
         {
             bounds = null;
             cursor = null;
@@ -413,60 +734,20 @@ namespace PCControllerApp
                 return WinlogonHelper.CaptureWinlogonJpeg(screenTarget, quality, out bounds, out cursor);
             }
 #endif
-            IntPtr hInput = IntPtr.Zero;
-            IntPtr hPrevDesktop = IntPtr.Zero;
             try
             {
-                try
+                using (CaptureSession session = new CaptureSession())
                 {
-                    hPrevDesktop = GetThreadDesktop(GetCurrentThreadId());
-                    hInput = OpenInputDesktop(0, false, 0x01FF);
-                    if (hInput != IntPtr.Zero) SetThreadDesktop(hInput);
-                }
-                catch { }
-
-                Rectangle r = GetBounds(screenTarget);
-                bounds = new int[] { r.Left, r.Top, r.Width, r.Height };
-                lock (BoundsLock) { LastBounds[screenTarget ?? "all"] = bounds; }
-                Point cur = Cursor.Position;
-                cursor = new int[] { cur.X, cur.Y };
-
-                long q = Math.Max(25L, Math.Min(95L, quality));
-                using (Bitmap bmp = new Bitmap(r.Width, r.Height, PixelFormat.Format24bppRgb))
-                {
-                    using (Graphics g = Graphics.FromImage(bmp))
-                    {
-                        g.CopyFromScreen(r.Location, Point.Empty, r.Size, CopyPixelOperation.SourceCopy);
-                    }
-                    ImageCodecInfo jpegCodec = null;
-                    foreach (ImageCodecInfo c in ImageCodecInfo.GetImageEncoders())
-                    {
-                        if (c.MimeType == "image/jpeg") { jpegCodec = c; break; }
-                    }
-                    using (MemoryStream ms = new MemoryStream())
-                    {
-                        if (jpegCodec != null)
-                        {
-                            using (EncoderParameters ep = new EncoderParameters(1))
-                            {
-                                ep.Param[0] = new EncoderParameter(System.Drawing.Imaging.Encoder.Quality, q);
-                                bmp.Save(ms, jpegCodec, ep);
-                            }
-                        }
-                        else
-                        {
-                            bmp.Save(ms, ImageFormat.Jpeg);
-                        }
-                        return ms.ToArray();
-                    }
+                    byte[] jpgBuf;
+                    int jpgLen;
+                    if (!session.CaptureFrame(screenTarget, quality, maxWidth, false, out bounds, out cursor, out jpgBuf, out jpgLen))
+                        return null;
+                    byte[] result = new byte[jpgLen];
+                    Buffer.BlockCopy(jpgBuf, 0, result, 0, jpgLen);
+                    return result;
                 }
             }
             catch { return null; }
-            finally
-            {
-                if (hPrevDesktop != IntPtr.Zero) try { SetThreadDesktop(hPrevDesktop); } catch { }
-                if (hInput != IntPtr.Zero) try { CloseDesktop(hInput); } catch { }
-            }
         }
     }
 

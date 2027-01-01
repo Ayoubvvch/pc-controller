@@ -2,11 +2,13 @@ package com.remote.pccontroller
 
 import android.content.Context
 import android.graphics.*
+import android.os.SystemClock
 import android.util.AttributeSet
 import android.view.MotionEvent
 import android.view.ScaleGestureDetector
 import android.view.View
 import kotlin.math.abs
+import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
 
@@ -18,8 +20,14 @@ class ScreenControlView @JvmOverloads constructor(
     var onTargetChanged: ((normX: Float, normY: Float, pixelX: Int, pixelY: Int) -> Unit)? = null
     var onDirectTap: ((normX: Float, normY: Float) -> Unit)? = null
     var directTapEnabled: Boolean = false
+        set(value) {
+            field = value
+            invalidate()
+        }
 
     private var bitmap: Bitmap? = null
+    private var virtualWidth: Int = 0
+    private var virtualHeight: Int = 0
     private val imageMatrix = Matrix()
     private val inverseMatrix = Matrix()
     private var minScale = 1f
@@ -35,13 +43,20 @@ class ScreenControlView @JvmOverloads constructor(
     private var isAiming = false
     private var fingerScreenX = 0f
     private var fingerScreenY = 0f
-    private var downScreenX = 0f
-    private var downScreenY = 0f
-    private var downTimeMs = 0L
     private var hadMultiTouch = false
 
     private var lastPanX = 0f
     private var lastPanY = 0f
+
+    // Short rolling history to filter capacitive thumb roll-off jitter on ACTION_UP
+    private data class TouchSample(val timeMs: Long, val x: Float, val y: Float)
+    private val touchHistory = ArrayDeque<TouchSample>(8)
+
+    // Brief ripple flash animation confirming exact clicked pixel on release
+    private var clickFlashNormX = -1f
+    private var clickFlashNormY = -1f
+    private var clickFlashStartMs = 0L
+    private val clickFlashDurationMs = 280L
 
     private val density = resources.displayMetrics.density
 
@@ -65,6 +80,15 @@ class ScreenControlView @JvmOverloads constructor(
         color = Color.parseColor("#F43F5E")
         style = Paint.Style.FILL
     }
+    private val clickFlashPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.parseColor("#10B981")
+        style = Paint.Style.STROKE
+        strokeWidth = 3f * density
+    }
+    private val clickFlashFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.parseColor("#10B981")
+        style = Paint.Style.FILL
+    }
     private val pcCursorPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.parseColor("#F59E0B")
         style = Paint.Style.STROKE
@@ -75,6 +99,11 @@ class ScreenControlView @JvmOverloads constructor(
         style = Paint.Style.STROKE
         strokeWidth = 3f * density
     }
+    private val loupeBorderDirectPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.parseColor("#10B981")
+        style = Paint.Style.STROKE
+        strokeWidth = 3.2f * density
+    }
     private val loupeShadowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.argb(170, 0, 0, 0)
         style = Paint.Style.FILL
@@ -84,12 +113,12 @@ class ScreenControlView @JvmOverloads constructor(
         style = Paint.Style.FILL
     }
     private val badgeBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.argb(220, 15, 23, 42)
+        color = Color.argb(225, 15, 23, 42)
         style = Paint.Style.FILL
     }
     private val badgeTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.WHITE
-        textSize = 11.5f * density
+        textSize = 11f * density
         typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
         textAlign = Paint.Align.CENTER
     }
@@ -108,13 +137,25 @@ class ScreenControlView @JvmOverloads constructor(
         }
     })
 
-    fun setScreenBitmap(newBmp: Bitmap, cursorNormX: Float = -1f, cursorNormY: Float = -1f, keepZoom: Boolean = true) {
+    fun setScreenBitmap(
+        newBmp: Bitmap,
+        cursorNormX: Float = -1f,
+        cursorNormY: Float = -1f,
+        keepZoom: Boolean = true,
+        physicalWidth: Int = 0,
+        physicalHeight: Int = 0
+    ) {
         val oldBmp = bitmap
         bitmap = newBmp
         pcCursorNormX = cursorNormX
         pcCursorNormY = cursorNormY
+        if (physicalWidth > 0 && physicalHeight > 0) {
+            virtualWidth = physicalWidth
+            virtualHeight = physicalHeight
+        }
 
         val sameSize = oldBmp != null && oldBmp.width == newBmp.width && oldBmp.height == newBmp.height
+        val shouldNotify = !hasTarget || !sameSize || oldBmp == null
         if (!keepZoom || !sameSize || oldBmp == null) {
             fitBitmapToView()
         }
@@ -123,8 +164,17 @@ class ScreenControlView @JvmOverloads constructor(
             targetNormY = if (cursorNormY in 0f..1f) cursorNormY else 0.5f
             hasTarget = true
         }
-        notifyTarget()
+        if (shouldNotify) {
+            notifyTarget()
+        }
         invalidate()
+    }
+
+    fun triggerClickFlash(normX: Float = targetNormX, normY: Float = targetNormY) {
+        clickFlashNormX = normX.coerceIn(0f, 1f)
+        clickFlashNormY = normY.coerceIn(0f, 1f)
+        clickFlashStartMs = SystemClock.uptimeMillis()
+        postInvalidateOnAnimation()
     }
 
     fun resetZoom() {
@@ -134,12 +184,23 @@ class ScreenControlView @JvmOverloads constructor(
 
     fun getTargetNorm(): Pair<Float, Float> = Pair(targetNormX, targetNormY)
 
+    fun getTargetPhysicalPixels(): Pair<Int, Int> {
+        val bmp = bitmap ?: return Pair(0, 0)
+        val w = if (virtualWidth > 0) virtualWidth else bmp.width
+        val h = if (virtualHeight > 0) virtualHeight else bmp.height
+        val px = (targetNormX * max(1, w - 1)).toInt()
+        val py = (targetNormY * max(1, h - 1)).toInt()
+        return Pair(px, py)
+    }
+
     fun nudgeTargetPixels(dxPx: Int, dyPx: Int) {
         val bmp = bitmap ?: return
-        val curPxX = (targetNormX * bmp.width) + dxPx
-        val curPxY = (targetNormY * bmp.height) + dyPx
-        targetNormX = (curPxX / bmp.width).coerceIn(0f, 1f)
-        targetNormY = (curPxY / bmp.height).coerceIn(0f, 1f)
+        val w = (if (virtualWidth > 0) virtualWidth else bmp.width).toFloat()
+        val h = (if (virtualHeight > 0) virtualHeight else bmp.height).toFloat()
+        val curPxX = (targetNormX * w) + dxPx
+        val curPxY = (targetNormY * h) + dyPx
+        targetNormX = (curPxX / max(1f, w)).coerceIn(0f, 1f)
+        targetNormY = (curPxY / max(1f, h)).coerceIn(0f, 1f)
         hasTarget = true
         notifyTarget()
         invalidate()
@@ -196,15 +257,15 @@ class ScreenControlView @JvmOverloads constructor(
         val bmp = bitmap ?: return false
         scaleDetector.onTouchEvent(event)
 
+        val nowMs = SystemClock.uptimeMillis()
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
-                downScreenX = event.x
-                downScreenY = event.y
                 fingerScreenX = event.x
                 fingerScreenY = event.y
-                downTimeMs = System.currentTimeMillis()
                 hadMultiTouch = false
                 isAiming = true
+                touchHistory.clear()
+                recordTouchSample(nowMs, event.x, event.y)
                 updateTargetFromScreenPoint(event.x, event.y, bmp)
                 invalidate()
                 return true
@@ -212,6 +273,7 @@ class ScreenControlView @JvmOverloads constructor(
             MotionEvent.ACTION_POINTER_DOWN -> {
                 hadMultiTouch = true
                 isAiming = false
+                touchHistory.clear()
                 lastPanX = getMidX(event)
                 lastPanY = getMidY(event)
                 invalidate()
@@ -236,6 +298,7 @@ class ScreenControlView @JvmOverloads constructor(
                 fingerScreenX = event.x
                 fingerScreenY = event.y
                 isAiming = true
+                recordTouchSample(nowMs, event.x, event.y)
                 updateTargetFromScreenPoint(event.x, event.y, bmp)
                 invalidate()
                 return true
@@ -244,18 +307,39 @@ class ScreenControlView @JvmOverloads constructor(
                 val wasAiming = isAiming
                 isAiming = false
                 if (!hadMultiTouch && wasAiming && event.actionMasked == MotionEvent.ACTION_UP) {
-                    updateTargetFromScreenPoint(event.x, event.y, bmp)
-                    val dist = abs(event.x - downScreenX) + abs(event.y - downScreenY)
-                    val elapsed = System.currentTimeMillis() - downTimeMs
-                    if (directTapEnabled && dist < 24 * density && elapsed < 300) {
+                    val (stableX, stableY) = resolveLiftPoint(nowMs, event.x, event.y)
+                    updateTargetFromScreenPoint(stableX, stableY, bmp)
+                    // Direct Tap fires strictly on finger RELEASE so user can aim with loupe first.
+                    // Placing a 2nd finger cancels aiming (pinch/pan).
+                    if (directTapEnabled) {
+                        triggerClickFlash(targetNormX, targetNormY)
                         onDirectTap?.invoke(targetNormX, targetNormY)
                     }
                 }
+                touchHistory.clear()
                 invalidate()
                 return true
             }
         }
         return super.onTouchEvent(event)
+    }
+
+    private fun recordTouchSample(timeMs: Long, x: Float, y: Float) {
+        touchHistory.addLast(TouchSample(timeMs, x, y))
+        while (touchHistory.size > 6) {
+            touchHistory.removeFirst()
+        }
+    }
+
+    private fun resolveLiftPoint(upTimeMs: Long, upX: Float, upY: Float): Pair<Float, Float> {
+        val last = touchHistory.lastOrNull() ?: return Pair(upX, upY)
+        val dt = upTimeMs - last.timeMs
+        val jump = hypot((upX - last.x).toDouble(), (upY - last.y).toDouble()).toFloat()
+        // If thumb rolled slightly during lift (< 40ms, sudden 2.5..16dp jump), keep the aimed point
+        if (dt in 0..40 && jump > 2.5f * density && jump < 16f * density) {
+            return Pair(last.x, last.y)
+        }
+        return Pair(upX, upY)
     }
 
     private fun getMidX(e: MotionEvent): Float =
@@ -275,9 +359,7 @@ class ScreenControlView @JvmOverloads constructor(
     }
 
     private fun notifyTarget() {
-        val bmp = bitmap ?: return
-        val px = (targetNormX * (bmp.width - 1)).toInt()
-        val py = (targetNormY * (bmp.height - 1)).toInt()
+        val (px, py) = getTargetPhysicalPixels()
         onTargetChanged?.invoke(targetNormX, targetNormY, px, py)
     }
 
@@ -294,6 +376,26 @@ class ScreenControlView @JvmOverloads constructor(
             canvas.drawCircle(curPts[0], curPts[1], 7f * density, pcCursorPaint)
         }
 
+        // Draw expanding emerald click-flash ripple when a click is fired
+        if (clickFlashStartMs > 0L) {
+            val elapsed = SystemClock.uptimeMillis() - clickFlashStartMs
+            if (elapsed < clickFlashDurationMs) {
+                val p = (elapsed.toFloat() / clickFlashDurationMs.toFloat()).coerceIn(0f, 1f)
+                val eased = 1f - (1f - p) * (1f - p)
+                val pts = floatArrayOf(clickFlashNormX * bmp.width, clickFlashNormY * bmp.height)
+                imageMatrix.mapPoints(pts)
+                val alpha = ((1f - p) * 235f).toInt().coerceIn(0, 255)
+                val r = (8f + 34f * eased) * density
+                clickFlashPaint.alpha = alpha
+                clickFlashFillPaint.alpha = (alpha * 0.25f).toInt()
+                canvas.drawCircle(pts[0], pts[1], r, clickFlashFillPaint)
+                canvas.drawCircle(pts[0], pts[1], r, clickFlashPaint)
+                postInvalidateOnAnimation()
+            } else {
+                clickFlashStartMs = 0L
+            }
+        }
+
         // Draw locked precision crosshair target
         if (hasTarget) {
             val pts = floatArrayOf(targetNormX * bmp.width, targetNormY * bmp.height)
@@ -304,7 +406,7 @@ class ScreenControlView @JvmOverloads constructor(
             val gap = 5f * density
 
             canvas.drawCircle(tx, ty, r, targetOuterShadowPaint)
-            canvas.drawCircle(tx, ty, r, targetRingPaint)
+            canvas.drawCircle(tx, ty, r, if (directTapEnabled && isAiming) loupeBorderDirectPaint else targetRingPaint)
             canvas.drawLine(tx - r - 6f * density, ty, tx - gap, ty, targetCrossPaint)
             canvas.drawLine(tx + gap, ty, tx + r + 6f * density, ty, targetCrossPaint)
             canvas.drawLine(tx, ty - r - 6f * density, tx, ty - gap, targetCrossPaint)
@@ -375,18 +477,18 @@ class ScreenControlView @JvmOverloads constructor(
         canvas.drawCircle(cx, cy, 2.5f * density, targetDotPaint)
         canvas.restoreToCount(saveCount)
 
-        // Loupe glowing ring
-        canvas.drawCircle(cx, cy, loupeRadius, loupeBorderPaint)
+        // Loupe glowing ring (emerald when release-to-click Direct Tap is armed)
+        canvas.drawCircle(cx, cy, loupeRadius, if (directTapEnabled) loupeBorderDirectPaint else loupeBorderPaint)
 
         // Live pixel readout badge below loupe
-        val px = (targetNormX * (bmp.width - 1)).toInt()
-        val py = (targetNormY * (bmp.height - 1)).toInt()
-        val label = "$px, $py"
-        val badgeW = 96f * density
+        val (px, py) = getTargetPhysicalPixels()
+        val label = if (directTapEnabled) "$px, $py • Release = Click" else "$px, $py"
+        val badgeW = max(96f * density, badgeTextPaint.measureText(label) + 22f * density)
         val badgeH = 22f * density
         val badgeTop = min(height - badgeH - 4f * density, cy + loupeRadius + 6f * density)
-        val badgeRect = RectF(cx - badgeW / 2f, badgeTop, cx + badgeW / 2f, badgeTop + badgeH)
+        val badgeLeft = (cx - badgeW / 2f).coerceIn(6f * density, max(6f * density, width - badgeW - 6f * density))
+        val badgeRect = RectF(badgeLeft, badgeTop, badgeLeft + badgeW, badgeTop + badgeH)
         canvas.drawRoundRect(badgeRect, 11f * density, 11f * density, badgeBgPaint)
-        canvas.drawText(label, cx, badgeTop + 15f * density, badgeTextPaint)
+        canvas.drawText(label, badgeRect.centerX(), badgeTop + 15f * density, badgeTextPaint)
     }
 }

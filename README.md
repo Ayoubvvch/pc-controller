@@ -1,4 +1,4 @@
-# 🎮 PC Controller (v6.0.1 — MSI Auto-Updater, IPC Outbox & Clipboard Sync Fix)
+# 🎮 PC Controller (v6.1.0 — Live MJPEG Video Screen & Release-to-Click Aim)
 
 > Ultra-lightweight, zero-dependency command center to remotely control, monitor, and share files & links seamlessly between your Windows PC and Android phone over **Wi-Fi OR Direct Bluetooth RFCOMM (100% router-free)**.
 

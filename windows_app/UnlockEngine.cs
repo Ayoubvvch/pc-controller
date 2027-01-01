@@ -752,7 +752,7 @@ namespace PCControllerApp
             }
         }
 
-        private static PipeSecurity BuildSystemAdminPipeSecurity()
+        internal static PipeSecurity BuildSystemAdminPipeSecurity()
         {
             PipeSecurity ps = new PipeSecurity();
             SecurityIdentifier sysSid = new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null);
@@ -1411,6 +1411,188 @@ namespace PCControllerApp
             if (MachinePaths.IsRunningAsSystem())
             {
                 RunAsSystemOnDesktop(@"WinSta0\Winlogon", "--winlogon-dismiss", 2000);
+            }
+        }
+
+        public static Process StartProcessAsSystemOnDesktop(string desktop, string args)
+        {
+            if (!MachinePaths.IsRunningAsSystem()) return null;
+            string exe = GetCompanionExePath();
+            if (string.IsNullOrEmpty(exe)) return null;
+
+            uint sessionId = SessionStateHelper.WTSGetActiveConsoleSessionId();
+            if (sessionId == 0xFFFFFFFFu) return null;
+
+            IntPtr hProcTok = IntPtr.Zero;
+            IntPtr hDupTok = IntPtr.Zero;
+            PROCESS_INFORMATION pi = new PROCESS_INFORMATION();
+            try
+            {
+                if (!OpenProcessToken(GetCurrentProcess(), TOKEN_ALL_ACCESS, out hProcTok)) return null;
+                SECURITY_ATTRIBUTES sa = new SECURITY_ATTRIBUTES { nLength = Marshal.SizeOf(typeof(SECURITY_ATTRIBUTES)) };
+                if (!DuplicateTokenEx(hProcTok, MAXIMUM_ALLOWED, ref sa, SecurityImpersonation, TokenPrimary, out hDupTok)) return null;
+                if (!SetTokenInformation(hDupTok, TokenSessionId, ref sessionId, sizeof(uint))) return null;
+
+                STARTUPINFO si = new STARTUPINFO();
+                si.cb = Marshal.SizeOf(typeof(STARTUPINFO));
+                si.lpDesktop = string.IsNullOrEmpty(desktop) ? @"WinSta0\Default" : desktop;
+                StringBuilder cmd = new StringBuilder("\"" + exe + "\" " + args);
+                if (!CreateProcessAsUserW(hDupTok, exe, cmd, IntPtr.Zero, IntPtr.Zero, false, CREATE_NO_WINDOW, IntPtr.Zero, Path.GetDirectoryName(exe), ref si, out pi))
+                    return null;
+
+                try { return Process.GetProcessById(pi.dwProcessId); } catch { return null; }
+            }
+            catch { return null; }
+            finally
+            {
+                if (pi.hThread != IntPtr.Zero) CloseHandle(pi.hThread);
+                if (pi.hProcess != IntPtr.Zero) CloseHandle(pi.hProcess);
+                if (hDupTok != IntPtr.Zero) CloseHandle(hDupTok);
+                if (hProcTok != IntPtr.Zero) CloseHandle(hProcTok);
+            }
+        }
+
+        private static bool ReadExactPipe(Stream s, byte[] buf, int offset, int count)
+        {
+            int done = 0;
+            while (done < count)
+            {
+                int n = s.Read(buf, offset + done, count - done);
+                if (n <= 0) return false;
+                done += n;
+            }
+            return true;
+        }
+
+        private static int ReadInt32LE(byte[] buf, int offset)
+        {
+            return (buf[offset]) | (buf[offset + 1] << 8) | (buf[offset + 2] << 16) | (buf[offset + 3] << 24);
+        }
+
+        public static void StreamDesktopMjpeg(
+            string screenTarget,
+            int quality,
+            int fps,
+            int maxWidth,
+            Func<bool> shouldContinue,
+            Func<int[], int[], byte[], int, bool> onFrame)
+        {
+            int consecutiveFailures = 0;
+            byte[] hdr = new byte[32];
+            byte[] jpgBuf = new byte[262144];
+            int[] bounds = new int[4];
+            int[] cursor = new int[2];
+
+            while (shouldContinue() && consecutiveFailures < 6)
+            {
+                string desktop = GetActiveSessionDesktop();
+                string pipeName = "PCControllerCap_" + Guid.NewGuid().ToString("N");
+                NamedPipeServerStream pipe = null;
+                Process helper = null;
+                bool receivedAny = false;
+
+                try
+                {
+                    PipeSecurity ps = UnlockPipeServer.BuildSystemAdminPipeSecurity();
+                    pipe = new NamedPipeServerStream(
+                        pipeName,
+                        PipeDirection.In,
+                        1,
+                        PipeTransmissionMode.Byte,
+                        PipeOptions.Asynchronous,
+                        65536,
+                        4096,
+                        ps);
+
+                    string args = string.Format("--screen-stream-pipe \"{0}\" \"{1}\" {2} {3} {4}",
+                        pipeName, screenTarget ?? "all", quality, fps, maxWidth);
+                    helper = StartProcessAsSystemOnDesktop(desktop, args);
+                    if (helper == null)
+                    {
+                        consecutiveFailures++;
+                        Thread.Sleep(350);
+                        continue;
+                    }
+
+                    IAsyncResult ar = pipe.BeginWaitForConnection(null, null);
+                    bool connected = false;
+                    int waitedMs = 0;
+                    while (shouldContinue() && waitedMs < 4500)
+                    {
+                        if (ar.AsyncWaitHandle.WaitOne(120))
+                        {
+                            connected = true;
+                            break;
+                        }
+                        waitedMs += 120;
+                        if (helper.HasExited) break;
+                    }
+                    if (!connected || !shouldContinue())
+                    {
+                        consecutiveFailures++;
+                        continue;
+                    }
+                    pipe.EndWaitForConnection(ar);
+
+                    long lastDesktopCheckMs = Environment.TickCount;
+                    while (shouldContinue() && pipe.IsConnected)
+                    {
+                        if (!ReadExactPipe(pipe, hdr, 0, 32)) break;
+                        int magic = ReadInt32LE(hdr, 0);
+                        if (magic != 0x4D4A5047) break;
+
+                        bounds[0] = ReadInt32LE(hdr, 4);
+                        bounds[1] = ReadInt32LE(hdr, 8);
+                        bounds[2] = ReadInt32LE(hdr, 12);
+                        bounds[3] = ReadInt32LE(hdr, 16);
+                        cursor[0] = ReadInt32LE(hdr, 20);
+                        cursor[1] = ReadInt32LE(hdr, 24);
+                        int jpgLen = ReadInt32LE(hdr, 28);
+                        if (jpgLen <= 0 || jpgLen > 16 * 1024 * 1024) break;
+
+                        if (jpgBuf.Length < jpgLen) jpgBuf = new byte[Math.Max(jpgLen, jpgBuf.Length * 2)];
+                        if (!ReadExactPipe(pipe, jpgBuf, 0, jpgLen)) break;
+
+                        receivedAny = true;
+                        consecutiveFailures = 0;
+                        ScreenCaptureEngine.UpdateCachedBounds(screenTarget, new int[] { bounds[0], bounds[1], bounds[2], bounds[3] });
+
+                        if (!onFrame(bounds, cursor, jpgBuf, jpgLen))
+                        {
+                            return;
+                        }
+
+                        long nowMs = Environment.TickCount;
+                        if (unchecked(nowMs - lastDesktopCheckMs) >= 400)
+                        {
+                            lastDesktopCheckMs = nowMs;
+                            if (!string.Equals(desktop, GetActiveSessionDesktop(), StringComparison.OrdinalIgnoreCase))
+                            {
+                                break; // seamlessly respawn on switched desktop (lock/unlock)
+                            }
+                        }
+                    }
+                }
+                catch { }
+                finally
+                {
+                    if (pipe != null) try { pipe.Dispose(); } catch { }
+                    if (helper != null)
+                    {
+                        try
+                        {
+                            if (!helper.HasExited && !helper.WaitForExit(300))
+                            {
+                                helper.Kill();
+                            }
+                        }
+                        catch { }
+                        try { helper.Dispose(); } catch { }
+                    }
+                }
+
+                if (!receivedAny) consecutiveFailures++;
+                if (shouldContinue()) Thread.Sleep(receivedAny ? 80 : 300);
             }
         }
 
