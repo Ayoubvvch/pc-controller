@@ -15,12 +15,13 @@
         android:clickable="true"
         android:focusable="true">
 
-        <!-- Center ghost hint + live directional feedback -->
+        <!-- Center ghost hint + live directional feedback (shifted upward away from gesture bar) -->
         <LinearLayout
             android:id="@+id/tiktokCenterPulse"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
             android:layout_gravity="center"
+            android:layout_marginBottom="96dp"
             android:gravity="center"
             android:orientation="vertical"
             android:padding="20dp">
@@ -41,7 +42,7 @@
                 android:layout_height="wrap_content"
                 android:layout_marginTop="4dp"
                 android:alpha="0.42"
-                android:text="Swipe up / down • Tap to pause"
+                android:text="Swipe upper area • Tap to pause"
                 android:textColor="#CBD5E1"
                 android:textSize="13sp" />
         </LinearLayout>
@@ -266,16 +267,32 @@
                 android:id="@+id/btnTiktokToggleMini"
                 android:layout_width="wrap_content"
                 android:layout_height="34dp"
-                android:layout_marginEnd="8dp"
+                android:layout_marginEnd="6dp"
                 android:alpha="0.76"
                 android:background="@drawable/bg_tiktok_arrow_pill"
                 android:clickable="true"
                 android:focusable="true"
                 android:gravity="center"
-                android:paddingStart="13dp"
-                android:paddingEnd="13dp"
+                android:paddingStart="11dp"
+                android:paddingEnd="11dp"
                 android:text="📱 Mini"
                 android:textColor="#25F4EE"
+                android:textSize="11.5sp" />
+
+            <TextView
+                android:id="@+id/btnTiktokHwVol"
+                android:layout_width="wrap_content"
+                android:layout_height="34dp"
+                android:layout_marginEnd="6dp"
+                android:alpha="0.88"
+                android:background="@drawable/bg_tiktok_arrow_pill"
+                android:clickable="true"
+                android:focusable="true"
+                android:gravity="center"
+                android:paddingStart="11dp"
+                android:paddingEnd="11dp"
+                android:text="🎚️ HW"
+                android:textColor="#94A3B8"
                 android:textSize="11.5sp" />
 
             <TextView
@@ -287,8 +304,8 @@
                 android:clickable="true"
                 android:focusable="true"
                 android:gravity="center"
-                android:paddingStart="13dp"
-                android:paddingEnd="13dp"
+                android:paddingStart="11dp"
+                android:paddingEnd="11dp"
                 android:text="✕ PC"
                 android:textColor="#94A3B8"
                 android:textSize="11.5sp" />

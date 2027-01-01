@@ -97,10 +97,10 @@ jobs:
           dotnet tool install --global wix --version 4.0.5
           wix extension add --global WixToolset.Util.wixext/4.0.5
           Push-Location windows_app
-          & wix build -arch x64 -ext WixToolset.Util.wixext -d AppVersion=6.3.0 -o dist\PCController-v6.3.0.msi PCController.wxs
+          & wix build -arch x64 -ext WixToolset.Util.wixext -d AppVersion=6.3.1 -o dist\PCController-v6.3.1.msi PCController.wxs
           if ($LASTEXITCODE -ne 0) { Pop-Location; exit $LASTEXITCODE }
           Pop-Location
-          Get-Item "windows_app\dist\PCController-v6.3.0.msi" | Format-List Name, Length
+          Get-Item "windows_app\dist\PCController-v6.3.1.msi" | Format-List Name, Length
 
       - name: Build All-in-One Windows Setup Wizard (Inno Setup 6)
         shell: pwsh
@@ -111,7 +111,7 @@ jobs:
             $iscc = @("C:\Program Files (x86)\Inno Setup 6\ISCC.exe", "C:\Program Files\Inno Setup 6\ISCC.exe") | Where-Object { Test-Path $_ } | Select-Object -First 1
           }
           if (-not $iscc) { throw "ISCC.exe not found!" }
-          & $iscc "/DAppVersion=6.3.0" "windows_app\installer.iss"
+          & $iscc "/DAppVersion=6.3.1" "windows_app\installer.iss"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Get-Item "windows_app\dist\PCControllerSetup.exe" | Format-List Name, Length
 
@@ -126,10 +126,10 @@ jobs:
           Copy-Item "windows_app\PCController.exe" -Destination $portableStage -Force
           Copy-Item "windows_app\win11_share\*" -Destination $shareDst -Force
           $readmeLines = @(
-            "PC Controller Portable v6.3.0",
+            "PC Controller Portable v6.3.1",
             "==============================",
             "For highest SYSTEM privileges, Lock-Screen control, Boot-before-login & Phone Remote Unlock,",
-            "install PCController-v6.3.0.msi (recommended)."
+            "install PCController-v6.3.1.msi (recommended)."
           )
           Set-Content -Path (Join-Path $portableStage "README.txt") -Value $readmeLines -Encoding UTF8
           Compress-Archive -Path "$portableStage\*" -DestinationPath "PCController-Portable.zip" -Force
@@ -138,7 +138,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: PC-Controller-Windows-MSI
-          path: windows_app\dist\PCController-v6.3.0.msi
+          path: windows_app\dist\PCController-v6.3.1.msi
 
       - name: Upload Windows Setup Installer
         uses: actions/upload-artifact@v4
@@ -173,16 +173,16 @@ jobs:
         run: ./gradlew assembleDebug --stacktrace
 
       - name: Rename APK for Release
-        run: cp app/build/outputs/apk/debug/app-debug.apk PCRemote-v6.3.0.apk
+        run: cp app/build/outputs/apk/debug/app-debug.apk PCRemote-v6.3.1.apk
 
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
           name: PCRemote-APK
-          path: PCRemote-v6.3.0.apk
+          path: PCRemote-v6.3.1.apk
 
   release:
-    name: Publish GitHub Release v6.3.0
+    name: Publish GitHub Release v6.3.1
     needs: [ build-windows, build-android ]
     runs-on: ubuntu-latest
     if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master'
@@ -213,29 +213,30 @@ jobs:
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v6.3.0
-          name: "PC Controller v6.3.0 — TikTok Saved & Collections Picker"
+          tag_name: v6.3.1
+          name: "PC Controller v6.3.1 — HW Volume Keys Outside App, Notification Controls & Safe Swipe Zone"
           body: |
-            ### 🔖 PC Controller v6.3.0 — TikTok Saved & Collections (Auto-Play Latest)
+            ### 🎚️ PC Controller v6.3.1 — Background PC Volume Keys + Media Notification + Safe Gesture Zone
 
-            * **Saved & Collections Support (Windows + Chrome Bridge + Android):**
-              * Added **`🔖 Saved ▾`** picker right beside **`❤️ Liked`** in the TikTok Remote (clean 2-row dock, zero crowding on narrow phones).
-              * Choose **`All Saved (Latest)`** OR any of your **TikTok Collections** — automatically opens that collection and clicks its **latest (first) video**, then controls Next/Prev/Play/Pause/Volume identically to Liked.
-              * **Direct URL Caching:** Once a collection's `/@username/collection/...` URL is discovered, it's cached in `tiktok_collections.json` on PC so future opens jump **straight** to that collection in 1 hop.
-              * **Zero-Interruption Background Scan:** `Refresh collections` scans your Saved → Collections in a temporary **inactive** Chrome tab and closes it automatically — never pauses or interrupts your currently playing music/reel!
-              * Auto-scans automatically if the collection list is empty when opening the picker.
-            * New API endpoint: `GET /api/tiktok/collections` and extended `POST /api/tiktok/action` (`saved`, `collection`, `collections_refresh`).
-            * Chrome extension `background.js` updated to `v1.2.0` (copy tracked at `windows_app/ares_bridge_background.js`).
+            * **Option 1 — Hardware Volume Buttons Outside the App (`MediaSessionCompat` + `VolumeProviderCompat`):**
+              * Toggle **`PC Volume`** ON via the new **Quick Settings Tile** (pull-down shade), the **`🎚️ HW`** button inside TikTok Remote, or the notification's `Off` button.
+              * While ON, pressing your phone's **physical Volume Up / Down buttons** adjusts PC volume (±5%) from **outside the app and even with the screen OFF**. (No root, no Accessibility permission!)
+            * **Option 3 — Lock-Screen & Notification Shade Media Controls:**
+              * Native `MediaStyle` card showing PC volume & active TikTok source with **5 instant buttons**: `▲ Prev` • `⏯ Play/Pause` • `▼ Next` • `🔇 Mute` • `✕ Off`.
+              * Tapping `Off` disables HW Volume Mode cleanly without closing TikTok on PC.
+            * **Fixed Bottom-Edge Gesture Navigation Conflict:**
+              * The TikTok swipe zone is now restricted to the **upper-middle safe area** (ignores bottom 30% / 190dp, top 80dp, and 24dp side edges) with density-scaled thresholds (`46dp`) and `ACTION_CANCEL` handling — so swiping up from the bottom edge to go Home/Recents **never** accidentally skips to the next reel!
+              * Center swipe hint shifted higher to match the comfortable swipe area.
 
             #### 📦 Downloads
-            1. **`PCController-v6.3.0.msi`** — Recommended Enterprise Installer (`SYSTEM` Service + Remote Unlock Credential Provider).
+            1. **`PCController-v6.3.1.msi`** — Recommended Enterprise Installer (`SYSTEM` Service + Remote Unlock Credential Provider).
             2. **`PCControllerSetup.exe`** — Standard user-mode Inno Setup Installer.
             3. **`PCController-Portable.zip`** — Portable bundle.
-            4. **`PCRemote-v6.3.0.apk`** — Android app (`versionCode 71`).
+            4. **`PCRemote-v6.3.1.apk`** — Android app (`versionCode 72`).
           files: |
-            PCController-v6.3.0.msi
+            PCController-v6.3.1.msi
             PCControllerSetup.exe
             PCController-Portable.zip
-            PCRemote-v6.3.0.apk
+            PCRemote-v6.3.1.apk
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

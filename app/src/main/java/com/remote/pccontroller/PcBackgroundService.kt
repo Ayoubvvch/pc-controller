@@ -113,14 +113,18 @@ class PcBackgroundService : Service() {
             wakeSyncLoop(resetBackoff = isReadyEvent)
         }
         PhotoVaultSyncEngine.registerMediaObserver(this)
+        PcMediaRemoteManager.restoreIfEnabled(this)
         startSyncWorker()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val subtitle = if (lastSubtitle.isNotEmpty()) lastSubtitle else "Zero-drain background sync ready"
         startForeground(NOTIFICATION_ID, buildNotification(subtitle))
-        if (intent?.action == ACTION_NUDGE) {
+        val act = intent?.action
+        if (act == ACTION_NUDGE) {
             wakeSyncLoop(resetBackoff = true)
+        } else if (PcMediaRemoteManager.handleServiceAction(this, act)) {
+            return START_STICKY
         }
         return START_STICKY
     }
@@ -129,6 +133,7 @@ class PcBackgroundService : Service() {
         running.set(false)
         isServiceRunning.set(false)
         activeInstance = null
+        PcMediaRemoteManager.releaseSession()
         cancelActiveCall()
         try { longPollClient.dispatcher.cancelAll() } catch (_: Exception) {}
         try { longPollClient.connectionPool.evictAll() } catch (_: Exception) {}

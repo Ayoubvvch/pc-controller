@@ -100,7 +100,15 @@ class TikTokRemoteDialog(
         val btnSaved = dialog.findViewById<TextView>(R.id.btnTiktokSaved)
         val btnPin = dialog.findViewById<TextView>(R.id.btnTiktokPin)
         val btnToggleMini = dialog.findViewById<TextView>(R.id.btnTiktokToggleMini)
+        val btnHwVol = dialog.findViewById<TextView>(R.id.btnTiktokHwVol)
         val btnClosePc = dialog.findViewById<TextView>(R.id.btnTiktokClosePc)
+
+        fun renderHwVolUi() {
+            val on = PcMediaRemoteManager.isEnabled(context)
+            btnHwVol.setBackgroundResource(if (on) R.drawable.bg_tiktok_source_active else R.drawable.bg_tiktok_arrow_pill)
+            btnHwVol.setTextColor(Color.parseColor(if (on) "#25F4EE" else "#94A3B8"))
+            btnHwVol.text = if (on) "🎚️ HW ON" else "🎚️ HW"
+        }
 
         fun parseCollections(arr: JSONArray?): List<CollectionItem> {
             if (arr == null) return emptyList()
@@ -137,11 +145,18 @@ class TikTokRemoteDialog(
                 activeSource == "saved" -> "🔖 All Saved ▾"
                 else -> "🔖 Saved ▾"
             }
+            val remoteLabel = when {
+                isCol -> "PC TikTok • $activeCollectionName"
+                activeSource == "saved" -> "PC TikTok • Saved"
+                else -> "PC TikTok • Liked"
+            }
+            PcMediaRemoteManager.onSourceObserved(context, remoteLabel)
         }
 
         fun renderVolumeUi(vol: Int, muted: Boolean) {
             currentVolume = vol.coerceIn(0, 100)
             isMuted = muted
+            PcMediaRemoteManager.onVolumeObserved(context, currentVolume, muted)
             if (!isUserDraggingVolume) {
                 sbVolume.progress = currentVolume
             }
@@ -186,6 +201,7 @@ class TikTokRemoteDialog(
                 if (!alive) return@post
                 renderVolumeUi(vol, muted)
                 renderSourceUi()
+                renderHwVolUi()
                 activeSheetRender?.invoke()
                 btnPin.text = if (topmost) "📌 Pinned" else "📌 Pin"
                 btnPin.setTextColor(Color.parseColor(if (topmost) "#25F4EE" else "#94A3B8"))
@@ -237,7 +253,7 @@ class TikTokRemoteDialog(
                     if (!alive) return@postDelayed
                     tvPulseIcon.text = "⇅"
                     tvPulseIcon.setTextColor(Color.parseColor("#25F4EE"))
-                    tvPulseLabel.text = "Swipe up / down • Tap to pause"
+                    tvPulseLabel.text = "Swipe upper area • Tap to pause"
                 }, 340)
             }
             pulseResetRunnable = r
@@ -372,27 +388,50 @@ class TikTokRemoteDialog(
         }
 
         renderVolumeUi(currentVolume, false)
+        renderHwVolUi()
         setStatusDot("#25F4EE")
         tvStatus.text = "Connecting…"
 
-        // Swipe + Tap Gesture Engine across full screen
+        // Swipe + Tap Gesture Engine strictly inside the UPPER-MIDDLE safe zone
+        // (ignores bottom 30% / 190dp so Android's Home/Recents swipe-up gesture never flips reels!)
+        val density = context.resources.displayMetrics.density
+        val swipeThresholdPx = 46f * density
+        val swipeUpReleasePx = 32f * density
+        val topSafePx = 80f * density
+        val sideSafePx = 24f * density
+        val tapSlopPx = 14f * density
         var downY = 0f
         var downX = 0f
         var handledSwipe = false
+        var touchActive = false
 
-        swipeSurface.setOnTouchListener { _, event ->
+        swipeSurface.setOnTouchListener { v, event ->
             when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
+                    val h = v.height.toFloat()
+                    val w = v.width.toFloat()
+                    val bottomSafePx = maxOf(190f * density, h * 0.30f)
+                    val inSafeZone = event.y >= topSafePx &&
+                        event.y <= (h - bottomSafePx) &&
+                        event.x >= sideSafePx &&
+                        event.x <= (w - sideSafePx)
+                    if (!inSafeZone) {
+                        touchActive = false
+                        handledSwipe = false
+                        return@setOnTouchListener false
+                    }
                     downX = event.x
                     downY = event.y
                     handledSwipe = false
+                    touchActive = true
                     true
                 }
                 MotionEvent.ACTION_MOVE -> {
+                    if (!touchActive) return@setOnTouchListener false
                     if (!handledSwipe) {
                         val dy = event.y - downY
                         val dx = event.x - downX
-                        if (abs(dy) > 90f && abs(dy) > abs(dx) * 1.25f) {
+                        if (abs(dy) > swipeThresholdPx && abs(dy) > abs(dx) * 1.25f) {
                             handledSwipe = true
                             if (dy < 0) triggerNext(swipeSurface) // Swipe UP -> Next (down list)
                             else triggerPrev(swipeSurface)        // Swipe DOWN -> Previous (up list)
@@ -401,18 +440,25 @@ class TikTokRemoteDialog(
                     true
                 }
                 MotionEvent.ACTION_UP -> {
+                    if (!touchActive) return@setOnTouchListener false
+                    touchActive = false
                     val dy = event.y - downY
                     val dx = event.x - downX
                     val elapsed = event.eventTime - event.downTime
                     if (!handledSwipe) {
-                        if (abs(dy) > 55f && abs(dy) > abs(dx) * 1.35f) {
+                        if (abs(dy) > swipeUpReleasePx && abs(dy) > abs(dx) * 1.35f) {
                             if (dy < 0) triggerNext(swipeSurface)
                             else triggerPrev(swipeSurface)
-                        } else if (abs(dy) < 28f && abs(dx) < 28f && elapsed < 260L) {
+                        } else if (abs(dy) < tapSlopPx && abs(dx) < tapSlopPx && elapsed < 260L) {
                             triggerPlayPause(swipeSurface)
                         }
                     }
                     true
+                }
+                MotionEvent.ACTION_CANCEL -> {
+                    touchActive = false
+                    handledSwipe = false
+                    false
                 }
                 else -> false
             }
@@ -711,6 +757,16 @@ class TikTokRemoteDialog(
         btnToggleMini.setOnClickListener {
             btnToggleMini.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
             postTikTokAction("toggle_mini")
+        }
+        btnHwVol.setOnClickListener {
+            btnHwVol.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+            val nowOn = PcMediaRemoteManager.toggle(context)
+            renderHwVolUi()
+            flashPulse(
+                if (nowOn) "🎚️" else "🔕",
+                if (nowOn) "HW Volume ON (outside app)" else "HW Volume OFF",
+                if (nowOn) "#25F4EE" else "#94A3B8"
+            )
         }
         btnClosePc.setOnClickListener {
             btnClosePc.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
