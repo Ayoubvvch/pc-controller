@@ -3,18 +3,22 @@ package com.remote.pccontroller
 import android.app.Dialog
 import android.content.Context
 import android.graphics.Color
+import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.GradientDrawable
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.view.HapticFeedbackConstants
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.View
+import android.view.ViewGroup
 import android.view.Window
 import android.view.WindowManager
 import android.widget.ImageButton
 import android.widget.SeekBar
 import android.widget.TextView
+import androidx.core.view.WindowCompat
 import okhttp3.Call
 import okhttp3.Callback
 import okhttp3.MediaType.Companion.toMediaType
@@ -44,22 +48,25 @@ class TikTokRemoteDialog(
     private var pulseResetRunnable: Runnable? = null
 
     fun show() {
-        val dialog = Dialog(context, android.R.style.Theme_Black_NoTitleBar_Fullscreen)
+        val dialog = Dialog(context, R.style.Theme_PCRemote_RemoteScreen)
         dialog.requestWindowFeature(Window.FEATURE_NO_TITLE)
         dialog.setContentView(R.layout.dialog_tiktok_remote)
 
         dialog.window?.apply {
-            addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-            addFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN)
-            @Suppress("DEPRECATION")
-            decorView.systemUiVisibility = (
-                View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
-                    or View.SYSTEM_UI_FLAG_FULLSCREEN
-                    or View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
-                    or View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
-                    or View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
-                    or View.SYSTEM_UI_FLAG_LAYOUT_STABLE
-                )
+            setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+            setBackgroundDrawable(ColorDrawable(Color.parseColor("#05070D")))
+            clearFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN)
+            addFlags(WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS)
+            statusBarColor = Color.parseColor("#05070D")
+            navigationBarColor = Color.parseColor("#05070D")
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                isNavigationBarContrastEnforced = false
+            }
+            WindowCompat.setDecorFitsSystemWindows(this, true)
+            WindowCompat.getInsetsController(this, decorView).apply {
+                isAppearanceLightStatusBars = false
+                isAppearanceLightNavigationBars = false
+            }
         }
 
         val swipeSurface = dialog.findViewById<View>(R.id.tiktokSwipeSurface)
@@ -288,7 +295,7 @@ class TikTokRemoteDialog(
 
         renderVolumeUi(currentVolume, false)
         setStatusDot("#25F4EE")
-        tvStatus.text = "Launching TikTok…"
+        tvStatus.text = "Connecting…"
 
         // Swipe + Tap Gesture Engine across full screen
         var downY = 0f
@@ -457,9 +464,64 @@ class TikTokRemoteDialog(
             pulseResetRunnable?.let { mainHandler.removeCallbacks(it) }
         }
 
-        // Kick off auto-launch & Liked → latest video flow immediately!
-        postTikTokAction("launch")
-        schedulePoll(1400)
+        // Smart reopen: attach directly if TikTok is already running on PC (keeps music/reel playing undisturbed!)
+        fun attachOrLaunch() {
+            val base = getBaseUrl().trimEnd('/')
+            if (base.isEmpty()) {
+                setStatusDot("#EF4444")
+                tvStatus.text = "PC unreachable"
+                schedulePoll(3000)
+                return
+            }
+            val req = Request.Builder().url("$base/api/tiktok/status").get().build()
+            client.newCall(req).enqueue(object : Callback {
+                override fun onFailure(call: Call, e: IOException) {
+                    mainHandler.post {
+                        if (!alive) return@post
+                        setStatusDot("#EF4444")
+                        tvStatus.text = "PC unreachable"
+                        schedulePoll(3000)
+                    }
+                }
+
+                override fun onResponse(call: Call, response: Response) {
+                    var ok = false
+                    var code = response.code
+                    var alreadyRunning = false
+                    response.use { res ->
+                        code = res.code
+                        val raw = res.body?.string().orEmpty()
+                        if (res.isSuccessful && raw.isNotBlank()) {
+                            ok = true
+                            try {
+                                val obj = JSONObject(raw)
+                                alreadyRunning = obj.optBoolean("running", false)
+                                applyStatusJson(obj)
+                            } catch (_: Exception) {}
+                        }
+                    }
+                    mainHandler.post {
+                        if (!alive) return@post
+                        if (!ok) {
+                            setStatusDot("#EF4444")
+                            tvStatus.text = "PC error ($code)"
+                            schedulePoll(3500)
+                            return@post
+                        }
+                        if (!alreadyRunning) {
+                            setStatusDot("#25F4EE")
+                            tvStatus.text = "Launching TikTok…"
+                            postTikTokAction("launch")
+                            schedulePoll(1400)
+                        } else {
+                            schedulePoll(3500)
+                        }
+                    }
+                }
+            })
+        }
+
+        attachOrLaunch()
         dialog.show()
     }
 }
