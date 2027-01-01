@@ -1,4 +1,4 @@
-// Ares Local Browser Bridge — MV3 Service Worker v1.2.5
+// Ares Local Browser Bridge — MV3 Service Worker v1.2.6
 // Connects strictly to ws://127.0.0.1:47825 using your local token from config.js.
 importScripts('config.js');
 
@@ -75,7 +75,7 @@ function connect() {
 
   ws.onopen = () => {
     setState(true, 'Connected to local bridge');
-    ws.send(JSON.stringify({ type: 'hello', version: '1.2.5' }));
+    ws.send(JSON.stringify({ type: 'hello', version: '1.2.6' }));
     if (keepAliveTimer) clearInterval(keepAliveTimer);
     keepAliveTimer = setInterval(() => {
       if (ws && ws.readyState === WebSocket.OPEN) {
@@ -543,7 +543,8 @@ async function handleCommand(msg) {
       };
 
       // Only extract collections when NOT already inside a specific /collection/... video grid!
-      if (!path.includes('/collection/')) {
+      const hasModalPre = !!document.querySelector('[data-e2e="arrow-right"], [data-e2e="arrow-left"], [data-e2e="browse-close"], [class*="DivBrowserModeContainer"], [data-e2e="browse-video"]');
+      if (!path.includes('/collection/') && !url.includes('/video/') && !hasModalPre) {
       // Method 1: Direct /collection/ links (most reliable & fastest!)
       for (const a of document.querySelectorAll('a[href*="/collection/"]')) {
         if (isExcluded(a)) continue;
