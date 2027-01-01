@@ -194,7 +194,7 @@ namespace PCControllerApp
                     _wsListener = listener;
                     _wsServerRunning = true;
                     string expectedToken = cfg.Token;
-                    Thread t = new Thread(delegate { WsAcceptLoop(listener, expectedToken); });
+                    Thread t = new Thread(new ThreadStart(delegate { WsAcceptLoop(listener, expectedToken); }));
                     t.IsBackground = true;
                     t.Name = "TikTokBridgeWsAccept";
                     t.Start();
